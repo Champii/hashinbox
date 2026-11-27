@@ -7,15 +7,20 @@ mod ahead;
 mod backlog;
 mod boot;
 mod broken;
+mod bumped;
+mod deeper;
 mod deposits;
 mod duplicate;
+mod exhausted;
 mod failover;
 mod finality;
 mod finalized;
 mod forked;
+mod ghost;
 mod lagging;
 mod limited;
 mod lost;
+mod mixed;
 mod outage;
 mod partial;
 mod paused;
@@ -30,6 +35,7 @@ mod skipped;
 mod slow;
 mod split;
 mod stale;
+mod watched;
 
 use base::testing::TestChain;
 use rpc::testing::Fault;
@@ -72,6 +78,18 @@ scenarios! {
     paused: ethereum => chain_ethereum::testing::Ethereum [single];
     skipped: ethereum => chain_ethereum::testing::Ethereum [single];
     split: ethereum => chain_ethereum::testing::Ethereum [single];
+    exhausted: ethereum => chain_ethereum::testing::Ethereum [
+        #[ignore = "finding: a sent payment's job fails attempts-exhausted after 3 refused writes, though it landed final"] single
+    ];
+    deeper: ethereum => chain_ethereum::testing::Ethereum [
+        #[ignore = "finding: a reorg deeper than the confirmations leaves a done send pending for ever; its spend held twice"] single
+    ];
+    ghost: ethereum => chain_ethereum::testing::Ethereum [
+        #[ignore = "finding: one kept wallet of a network not built fails every send of every network (invalid: no wallet factory)"] single
+    ];
+    bumped: ethereum => chain_ethereum::testing::Ethereum [single];
+    watched: ethereum => chain_ethereum::testing::Ethereum [single];
+    mixed: ethereum => chain_ethereum::testing::Ethereum [single];
 }
 
 /// One whole unit of the native currency, in atomic units.

@@ -119,21 +119,21 @@ impl Action<Job> for Transfer {
             };
             let mut jobs = Vec::new();
             for one in each.values() {
-                let mut alone = on.with(each.only(one)?);
-                let amount = send.amount.atomic(&mut alone, &asset).await?;
-                let Some(amount) = amount.filter(|amount| *amount > Decimal::zero()) else {
-                    continue;
-                };
                 let (from, to) = if per_source {
                     (one, other)
                 } else {
                     (other, one)
                 };
-                ensure!(
-                    from.keyed,
-                    "source {} is not keyed here",
-                    from.address.value
-                );
+                // A watch-only source cannot sign: passed over, like a zero
+                // amount.
+                if !from.keyed {
+                    continue;
+                }
+                let mut alone = on.with(each.only(one)?);
+                let amount = send.amount.atomic(&mut alone, &asset).await?;
+                let Some(amount) = amount.filter(|amount| *amount > Decimal::zero()) else {
+                    continue;
+                };
                 jobs.push(Broadcast::job(&SendIntent {
                     chain: network.chain.as_str().to_owned(),
                     network: network.name.clone(),
