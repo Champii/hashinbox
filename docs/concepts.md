@@ -14,6 +14,38 @@
   - **confirmed**: at or below the confirmed line, it has happened. A third party can book it: payment done, money arrived.
 - The confirmed line is the contract. Accounting may trust everything at or below it. Everything above it is information only.
 
+## Blocks, transactions and legs
+
+- Block -> transactions -> legs:
+  - a block holds transactions;
+  - a transaction holds legs: one asset moved for one watched address;
+  - only legs of watched addresses are kept, and only the transactions and blocks that hold them.
+- Leg kinds: received, spent, fee, burned, minted, reward, adjustment.
+- An index is one address and one asset. Each mined leg carries the index's running total after it: `total = previous total + amount`.
+- Example: A sends 10 USDC to B, both watched, fee paid in ETH:
+  ```
+  block 100
+    tx 0xabc
+      A  USDC  spent     -10      total 90
+      A  ETH   fee       -0.001   total 0.499
+      B  USDC  received  +10      total 10
+  ```
+- A balance is the total at a leg. History and balance always agree: the legs sum to the balance.
+- Adjustment: a leg with no block and no transaction.
+  - It sets an index's total to the chain's balance at a confirmed block S: `adjustment = chain balance(S) − stored total(S)`.
+  - Written by a settle, when blocks were not read: a new index, an outage, a reconcile. No difference, no leg.
+  - It says "the balance changed by this much, history unknown".
+
+## Why not just ask the chain for the balance
+
+- A balance answers "how much", not "what happened": no txid, no sender, no amount per payment. Nothing to notify on or book.
+- Nodes disagree: two nodes at different tips, or on different forks, give different balances for the same address. A balance with no block attached cannot be checked against anything.
+- It mixes pending and confirmed: the newest balance may include a block a reorg undoes.
+- It does not know our own payments in flight: funds already promised to a signed payment still show, so spending them again would pay twice.
+- Some chains have no balance call (Bitcoin), or only the latest one (Tron).
+- Asking per address does not scale: one block read covers every watched address.
+- So a balance read is used only where it is safe: at a confirmed block, to correct a total (settle). Never as the source of history.
+
 ## Glossary
 
 - **tip**: the newest block a node reports.
@@ -49,6 +81,25 @@
 - `balance_confirmed_received` / `_sent`: that leg's confirmed sums (USD too, priced when kept). Adjustments count in neither.
 - `balance_confirmed_spendable = confirmed − outgoing pending − outgoing mined above the confirmed line`. Sends and triggers spend only this.
 - `balance_pending = newest mined total (any block) + all pending legs`. Information only: it can still be undone.
+
+## Crediting another ledger (an e-shop example)
+
+- One wallet per customer (or per order), its key held by us. Its `balance_confirmed_received` is everything ever paid into it, final.
+- It only grows:
+  - confirmed legs are not undone;
+  - spending (a sweep to cold storage) does not lower it, sent is counted apart.
+- The e-shop keeps its own number: how much it has already credited for that wallet.
+- Syncing is a difference, not a stream of events:
+  ```
+  received = hashinbox.balance_confirmed_received(wallet, asset)
+  credited = eshop.credited(wallet, asset)
+  if received > credited:
+      eshop.credit(customer, received - credited)   # and credited = received, in one write
+  ```
+- Safe to repeat: run it on a webhook, on a timer, after an outage. A missed or doubled notification changes nothing; the difference is still right.
+- `balance_pending` is for showing "payment on the way", never for crediting.
+- Compare per asset: our own top-ups (gas sent in by a trigger) count as received too, so credit only the assets the customer pays in.
+- An adjustment is not received: a payment inside an unread gap (an outage) shows only as an adjustment. Check adjustments before trusting the difference as complete.
 
 ## Reorgs
 
@@ -106,3 +157,24 @@
 - Routes: one method goes round-robin over its nodes. A broadcast reaches every node.
 - Disagreeing nodes: runs must link, and a kept position holds only one block.
 - Reconcile (Ethereum/BNB/Solana): mined legs above the confirmed line are deleted, and the next step settles the index from the chain's balance.
+
+## Limitations (accepted trade-offs)
+
+- Outage past `max_depth` (Bitcoin, Tron):
+  - indexes jump to the read line, so in-flight payments are `forgotten` and their coins freed;
+  - a freed coin that was in fact spent is refused by every node at broadcast, so nothing is paid twice;
+  - the forgotten payment's history is lost.
+- Outage on Solana past the read depth (about 1000 slots, ~7 min):
+  - the gap is settled from a balance read: one adjustment leg, the transactions in the gap are never kept;
+  - a payment missing only by a node's answer (not by blocks read) ends `expired` and is not renewed, since a node without history answers the same. A human checks it.
+- Old wallets on chains without balance reads (Bitcoin, Tron):
+  - nothing before the index start is known;
+  - spending funds received before it can show a negative balance.
+- ETH (BNB) sent by a contract (an internal call):
+  - not in the transaction's value or logs, so block reading keeps no leg for it;
+  - the balance is off until a balance read settles it with an adjustment.
+- Reorg deeper than `confirmations`:
+  - not expected: the confirmed line exists for this;
+  - Ethereum since the Merge (Sept 2022): reorgs are 1 block, the deepest seen 2 (1406 of 1410 reorgs to Aug 2023 were 1 block). The 7-block beacon chain reorg of 25 May 2022 was before the Merge. No finalized block has ever been reverted. Finality stalled twice (11 and 12 May 2023, ~25 min and ~1 h), with no reorg;
+  - BNB: fast finality since June 2023, a block is final within 2 blocks;
+  - if it happens anyway: a done send goes pending again and nothing watches it, so its funds stay held.
