@@ -2153,9 +2153,7 @@ async fn a_broadcast_job_keeps_its_node_calls_and_steps_under_its_id() {
         ..Script::default()
     });
     let sender = script.keys.keyed("sender");
-    base::WalletStore::insert(&stores, &sender)
-        .await
-        .expect("the wallet kept");
+    super::storage::keep(&db, &sender).await;
     super::storage::watch(&stores, sender.address(), 0).await;
     let container = container(&db, script);
     let queue = crate::usecase::tasks::queue(db.clone());

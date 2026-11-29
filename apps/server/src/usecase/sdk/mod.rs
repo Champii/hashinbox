@@ -1,5 +1,5 @@
 //! `base`'s store traits (`BlockStore`, `WalletIndexStore`,
-//! `TransactionIndexStore`, `InputStore`, `WalletStore`, `Holdings`) on the
+//! `TransactionIndexStore`, `InputStore`, `Holdings`) on the
 //! models, one file per trait, all on [`Stores`]. A store only orchestrates;
 //! every statement is a model's.
 
@@ -8,7 +8,6 @@ mod holdings;
 mod indexes;
 mod inputs;
 pub(crate) mod transaction_indexes;
-mod wallets;
 
 use std::sync::Arc;
 
@@ -37,7 +36,6 @@ impl Stores {
             indexes: stores.clone(),
             transaction_indexes: stores.clone(),
             inputs: stores.clone(),
-            wallets: stores.clone(),
             holdings: stores,
         }
     }

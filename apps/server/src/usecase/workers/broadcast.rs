@@ -66,9 +66,9 @@ use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use anyhow::{Context as _, ensure};
 use base::{
-    Address, Asset, Chain, Decimal, Fee, FeeLevel, IntoIndex as _, Network, Reason, Tracking,
-    TransactionError, TransactionErrorKind, TransactionIndex, TransactionIndexTarget,
-    TransactionStatus, Transfer, WalletError,
+    Address, Asset, Chain, Decimal, Fee, FeeLevel, IntoIndex as _, Network, Reason, Signer,
+    Tracking, TransactionError, TransactionErrorKind, TransactionIndex, TransactionIndexTarget,
+    TransactionStatus, Transfer, WalletError, WalletErrorKind, WalletFactory,
 };
 use diesel::SqliteConnection;
 use serde::{Deserialize, Serialize};
@@ -82,7 +82,8 @@ use crate::{
     models::{
         Task as Row, block, int, network_index, task, transaction,
         transaction::{Transaction, TransactionId},
-        transaction_index,
+        transaction_index, wallet,
+        wallet::WalletId,
     },
     usecase::{NO_ENABLED_ENDPOINT, Served as _, indexes::transaction as transaction_indexes},
 };
@@ -315,11 +316,33 @@ impl Broadcast {
         Ok(progress)
     }
 
+    /// The factory of `sender`'s network and the signer of its kept key.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidAddress` when `sender` is no kept wallet with a key; an
+    /// unbuilt network; the database.
+    async fn keyed(&self, sender: &Address) -> anyhow::Result<(Arc<dyn WalletFactory>, Signer)> {
+        let factory = self.container.service(sender)?.wallets.factory.clone();
+        let id = WalletId::of(sender)?;
+        let signer = self
+            .db
+            .read(move |connection| wallet::db::find_signer(connection, &id))
+            .await?
+            .ok_or_else(|| {
+                WalletError::new(
+                    WalletErrorKind::InvalidAddress,
+                    "no keyed wallet of this address",
+                )
+            })?;
+        Ok((factory, signer))
+    }
+
     /// The payment of `intent`, signed by the kept wallet of its sender at
     /// its fee level, and its builder's state.
     async fn sign(&self, intent: &SendIntent) -> Result<(base::Transaction, Value), Stop> {
         let sender = intent.sender();
-        let wallet = self.container.wallet(&sender).await.map_err(|error| {
+        let (factory, signer) = self.keyed(&sender).await.map_err(|error| {
             match error.downcast_ref::<WalletError>() {
                 Some(wallet) if !wallet.kind.retryable() => {
                     Stop::Fail(format!("invalid: {}", wallet.message))
@@ -332,7 +355,8 @@ impl Broadcast {
             .parse::<Decimal>()
             .map_err(|_| Stop::Fail("invalid: amount is not a decimal".into()))?;
         let to = Address::new(sender.network, intent.to.clone());
-        let mut builder = wallet.transaction(&intent.asset()).map_err(Stop::built)?;
+        let mut builder = factory.transaction(&intent.asset()).map_err(Stop::built)?;
+        builder.with_default_source(signer);
         builder
             .from_transfer(Transfer::new(to, amount))
             .map_err(Stop::built)?;
@@ -662,12 +686,12 @@ impl Broadcast {
         state: &Value,
         cancel: bool,
     ) -> Result<(base::Transaction, Value), TransactionError> {
-        let wallet = self
-            .container
-            .wallet(&intent.sender())
+        let (factory, signer) = self
+            .keyed(&intent.sender())
             .await
             .map_err(TransactionError::unavailable)?;
-        let mut builder = wallet.transaction(&intent.asset())?;
+        let mut builder = factory.transaction(&intent.asset())?;
+        builder.with_default_source(signer);
         builder.load(state)?;
         builder.with_fee(Fee::Set(intent.fee));
         let sender = intent.sender();

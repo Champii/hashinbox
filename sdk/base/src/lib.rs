@@ -17,6 +17,7 @@ mod indexer;
 mod info;
 mod inout;
 mod network;
+mod signer;
 #[cfg(feature = "testing")]
 pub mod testing;
 mod token;
@@ -54,16 +55,16 @@ pub use info::{CachedInfo, InfoClient, NodeInfo};
 
 pub use inout::{Coin, Input, Inputs, Output, Store as InputStore};
 pub use network::{Network, Networked};
+pub use signer::Signer;
 pub use token::Tokens;
 pub use transaction::{
     Broadcaster, Builder, Error as TransactionError, ErrorKind as TransactionErrorKind, Future,
-    Id as TransactionId, Leg, Reason, Replace, Signer, State as TransactionState, Transacted,
-    Transaction, Transactions, Transfer,
+    Id as TransactionId, Leg, Reason, Replace, State as TransactionState, Transacted, Transaction,
+    Transactions, Transfer,
 };
 pub use wallet::{
     Error as WalletError, ErrorKind as WalletErrorKind, Factories as WalletFactories,
-    Factory as WalletFactory, FactoryBroadcaster as WalletFactoryBroadcaster, Store as WalletStore,
-    Wallet,
+    Factory as WalletFactory, FactoryBroadcaster as WalletFactoryBroadcaster, Wallet,
 };
 
 use std::pin::Pin;

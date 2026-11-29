@@ -277,21 +277,3 @@ impl fmt::Display for Error {
 }
 
 impl error::Error for Error {}
-
-/// Where keyed wallets are kept.
-pub trait Store: Send + Sync {
-    /// Keeps `wallet`'s address and key.
-    ///
-    /// # Errors
-    ///
-    /// When the store cannot write.
-    fn insert<'a>(&'a self, wallet: &'a dyn Wallet) -> Future<'a, Result<()>>;
-
-    /// Every kept wallet, restored through `factories`.
-    ///
-    /// # Errors
-    ///
-    /// When the store cannot read or a key does not restore.
-    fn find_all<'a>(&'a self, factories: &'a Factories)
-    -> Future<'a, Result<Vec<Arc<dyn Wallet>>>>;
-}

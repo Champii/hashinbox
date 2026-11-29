@@ -6,17 +6,15 @@ use std::{
 };
 
 use anyhow::Result;
-use crypto::SecretBytes;
 
 use crate::{
     Address, Addressed, BlockHeader, BlockStore, Blocks, Confirmed, Future, Holding, Holdings,
     IndexState, Indexed, InputStore, Inputs, IntoIndex, Kept, Leg, Network, Storage, Transaction,
-    TransactionIndex, TransactionIndexStore, TransactionState, Wallet, WalletFactories,
-    WalletIndex, WalletIndexStore, WalletStore,
+    TransactionIndex, TransactionIndexStore, TransactionState, WalletIndex, WalletIndexStore,
 };
 
 /// The base stores in memory, on one state: kept blocks, the indexes of
-/// both kinds, unspent inputs, sends in flight and wallet keys. It keeps
+/// both kinds, unspent inputs, sends in flight. It keeps
 /// the progress rules the indexer relies on: an insert moves the indexes
 /// its blocks apply to (and notes where a transaction is found), a delete
 /// rewinds both kinds, and the index writes. It keeps no legs, totals,
@@ -31,7 +29,6 @@ struct State {
     transaction_indexes: Vec<TransactionIndex>,
     unspent: Vec<crate::Input>,
     sent: Vec<Transaction>,
-    wallets: Vec<(Network, Vec<u8>)>,
 }
 
 impl Memory {
@@ -49,7 +46,6 @@ impl Memory {
             indexes: self.clone(),
             transaction_indexes: self.clone(),
             inputs: self.clone(),
-            wallets: self.clone(),
             holdings,
         }
     }
@@ -366,33 +362,6 @@ impl InputStore for Memory {
             .iter()
             .filter(|input| addresses.contains(&input.address));
         ready(of.cloned().collect::<Vec<_>>().into())
-    }
-}
-
-impl WalletStore for Memory {
-    fn insert<'a>(&'a self, wallet: &'a dyn Wallet) -> Future<'a, Result<()>> {
-        let (_, secret) = wallet.private_key();
-        let key = (wallet.network().clone(), secret.as_bytes().to_vec());
-        self.state().wallets.push(key);
-        ready(())
-    }
-
-    fn find_all<'a>(
-        &'a self,
-        factories: &'a WalletFactories,
-    ) -> Future<'a, Result<Vec<Arc<dyn Wallet>>>> {
-        let keys = self.state().wallets.clone();
-        Box::pin(async move {
-            let mut wallets = Vec::new();
-            for (network, secret) in keys {
-                wallets.push(
-                    factories
-                        .from_pk(&network, SecretBytes::new(secret))
-                        .await?,
-                );
-            }
-            Ok(wallets)
-        })
     }
 }
 

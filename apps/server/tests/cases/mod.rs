@@ -84,9 +84,7 @@ scenarios! {
     deeper: ethereum => chain_ethereum::testing::Ethereum [
         #[ignore = "finding: a reorg deeper than the confirmations leaves a done send pending for ever; its spend held twice"] single
     ];
-    ghost: ethereum => chain_ethereum::testing::Ethereum [
-        #[ignore = "finding: one kept wallet of a network not built fails every send of every network (invalid: no wallet factory)"] single
-    ];
+    ghost: ethereum => chain_ethereum::testing::Ethereum [single];
     bumped: ethereum => chain_ethereum::testing::Ethereum [single];
     watched: ethereum => chain_ethereum::testing::Ethereum [single];
     mixed: ethereum => chain_ethereum::testing::Ethereum [single];

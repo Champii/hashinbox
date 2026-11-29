@@ -6,12 +6,9 @@ use std::{
     sync::{Arc, PoisonError, RwLock},
 };
 
-use crypto::SecretBytes;
-
 use crate::{
     Address, Addressed, Assets, Network, NetworkConfig, Networked, Service, ServiceFactory, Stats,
-    Storage, Transaction, TransactionError, TransactionErrorKind, Wallet, WalletError,
-    WalletErrorKind, WalletFactories,
+    Storage, Transaction, TransactionError, TransactionErrorKind, WalletError, WalletErrorKind,
 };
 
 /// How a network gets its one client.
@@ -124,48 +121,6 @@ impl<T: Transport> Container<T> {
             .collect()
     }
 
-    /// A new wallet of `network` and its key, kept in the wallet store.
-    ///
-    /// # Errors
-    ///
-    /// An unregistered network, key generation, or the store.
-    pub async fn generate(
-        &self,
-        network: &Network,
-    ) -> anyhow::Result<(Arc<dyn Wallet>, SecretBytes)> {
-        self.service(network)?;
-        let (wallet, secret) = self.factories().generate(network).await?;
-        self.storage.wallets.insert(&*wallet).await?;
-        Ok((wallet, secret))
-    }
-
-    /// The kept wallet of `address`, restored through its network's factory.
-    ///
-    /// # Errors
-    ///
-    /// `InvalidAddress` when no wallet of `address` is kept; an unregistered
-    /// network, or the store.
-    pub async fn wallet(&self, address: &Address) -> anyhow::Result<Arc<dyn Wallet>> {
-        self.service(address)?;
-        let wallets = self.wallets().await?;
-        wallets
-            .into_iter()
-            .find(|wallet| wallet.address() == address)
-            .ok_or_else(|| {
-                WalletError::new(WalletErrorKind::InvalidAddress, "no wallet of this address")
-                    .into()
-            })
-    }
-
-    /// Every kept wallet, restored through its network's factory.
-    ///
-    /// # Errors
-    ///
-    /// When the wallet store cannot read or a key does not restore.
-    pub async fn wallets(&self) -> anyhow::Result<Vec<Arc<dyn Wallet>>> {
-        self.storage.wallets.find_all(&self.factories()).await
-    }
-
     /// `address` in its chain's canonical form: what a stored `Address` holds.
     ///
     /// # Errors
@@ -205,14 +160,6 @@ impl<T: Transport> Container<T> {
             .iter()
             .filter_map(|(network, service)| Some((network.clone(), service.clone().ok()?)))
             .collect()
-    }
-
-    fn factories(&self) -> WalletFactories {
-        let mut factories = WalletFactories::new();
-        for (_, service) in self.built() {
-            factories.set(service.wallets.clone());
-        }
-        factories
     }
 }
 

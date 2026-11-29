@@ -10,10 +10,10 @@ use std::{
 use base::{
     Address, Asset, Birthday, Block, BlockHash, BlockHeader, BlockNotify, BlockParent, BlockStore,
     Blocks, Chain, Coin, Decimal, Holding, IndexState, Indexer, InputStore, Leg, Line, Network,
-    Next, Progress, Reward, Transaction, TransactionId, TransactionState, WalletFactories,
-    WalletFactoryBroadcaster, WalletIndex, WalletIndexStore, WalletIndexTarget, WalletStore,
+    Next, Progress, Reward, Transaction, TransactionId, TransactionState, WalletIndex,
+    WalletIndexStore, WalletIndexTarget,
     testing::{
-        self, Broadcasts, Confirms, Held, Keys, Served,
+        self, Confirms, Held, Keys, Served,
         fixtures::{block, coin, header, payment, quiet, run},
         idle,
     },
@@ -843,27 +843,33 @@ async fn pending_legs_never_count() {
     );
 }
 
+/// Keeps `wallet` with its key, as an import does.
+pub(super) async fn keep(db: &Db, wallet: &dyn base::Wallet) {
+    let row = crate::models::Wallet::try_from(wallet).expect("a wallet row");
+    db.write(move |connection| Ok(crate::models::wallet::db::insert(connection, &row)?))
+        .await
+        .expect("the wallet kept");
+}
+
 #[tokio::test]
-async fn wallets_round_trip_through_their_factory() {
-    let (storage, _db, _directory) = seeded().await;
+async fn a_kept_key_signs_and_a_watched_address_does_not() {
+    use crate::models::wallet::{WalletId, db::find_signer};
+    let (_storage, db, _directory) = seeded().await;
     let network = network();
     let keys = Keys::new(network.clone());
-    let mut factories = WalletFactories::new();
-    factories.set(WalletFactoryBroadcaster {
-        network: network.clone(),
-        factory: Arc::new(keys.clone()),
-        broadcaster: Arc::new(Broadcasts::default()),
-    });
-    WalletStore::insert(&storage, &keys.keyed("alice"))
+    keep(&db, &keys.keyed("alice")).await;
+    let watched = crate::models::Wallet::from_address(&address(&network, "bob")).unwrap();
+    db.write(move |connection| Ok(crate::models::wallet::db::insert(connection, &watched)?))
         .await
         .unwrap();
-    WalletStore::insert(&storage, &keys.keyed("bob"))
-        .await
-        .unwrap();
-    let restored = WalletStore::find_all(&storage, &factories).await.unwrap();
-    let mut addresses: Vec<_> = restored.iter().map(|w| w.address().value.clone()).collect();
-    addresses.sort();
-    assert_eq!(addresses, ["alice", "bob"]);
+    let signer = |name: &str| {
+        let id = WalletId::of(&address(&network, name)).unwrap();
+        db.read(move |connection| find_signer(connection, &id))
+    };
+    let alice = signer("alice").await.unwrap().expect("alice signs");
+    assert_eq!(alice.address, address(&network, "alice"));
+    assert!(signer("bob").await.unwrap().is_none(), "watch-only");
+    assert!(signer("carol").await.unwrap().is_none(), "not kept");
 }
 
 #[tokio::test]

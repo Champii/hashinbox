@@ -127,7 +127,7 @@ impl Fixture {
         let script = Arc::new(script);
         // Keyed: a bump signs as alice.
         let keyed = script.keys.keyed("alice");
-        base::WalletStore::insert(&storage, &keyed).await.unwrap();
+        super::storage::keep(&db, &keyed).await;
         let queue = crate::usecase::tasks::queue(db.clone());
         let intent = SendIntent {
             chain: network.chain.to_string(),

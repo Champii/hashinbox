@@ -113,8 +113,13 @@ impl WalletFactory for Keys {
         Ok(Address::new(self.0.network.clone(), text))
     }
 
+    /// Signs as the default source it is given.
     fn transaction(&self, _asset: &Asset) -> Result<Box<dyn Builder>, TransactionError> {
-        Err(TransactionError::failed("Keys build through their wallets"))
+        Ok(Box::new(Building {
+            wallet: self.keyed(""),
+            state: None,
+            cancel: false,
+        }))
     }
 
     /// Up to `u64::MAX` atomic units, as most chains.
@@ -169,7 +174,9 @@ struct Building {
 }
 
 impl Builder for Building {
-    fn with_default_source(&mut self, _source: Signer) {}
+    fn with_default_source(&mut self, source: Signer) {
+        self.wallet.address = source.address;
+    }
 
     fn from_transfer(&mut self, _transfer: Transfer) -> Result<(), TransactionError> {
         Ok(())

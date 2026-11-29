@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use base::{
-    Addressed as _, TransactionErrorKind, WalletStore as _,
+    Addressed as _, TransactionErrorKind,
     testing::{
         Broadcasts, Keys,
         fixtures::{block, run},
@@ -65,7 +65,7 @@ impl Fixture {
             ..Script::default()
         });
         let sender = script.keys.keyed("sender");
-        stores.insert(&sender).await.expect("the wallet kept");
+        super::storage::keep(&db, &sender).await;
         watch(&stores, sender.address(), 0).await;
         let mut jobs = Vec::new();
         for amount in amounts {

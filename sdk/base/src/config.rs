@@ -9,7 +9,6 @@ use serde_json::Value;
 use crate::{
     Assets, Balances, BlockStore, Chain, Confirmer, Dated, FeeRateProvider, Holdings, Indexer,
     InputStore, Network, TransactionIndexStore, WalletFactoryBroadcaster, WalletIndexStore,
-    WalletStore,
 };
 
 /// One network as an application stores it, whatever its chain: the facts
@@ -80,8 +79,6 @@ pub struct Storage {
     pub transaction_indexes: Arc<dyn TransactionIndexStore>,
     /// Unspent inputs, which UTXO wallets spend.
     pub inputs: Arc<dyn InputStore>,
-    /// Keyed wallets.
-    pub wallets: Arc<dyn WalletStore>,
     /// Who holds what, so fees are priced for their recipients.
     pub holdings: Arc<dyn Holdings>,
 }

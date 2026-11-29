@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::bail;
-use base::{Address, Addressed, Chain, Network, Networked};
+use base::{Address, Addressed, Chain, Network, Networked, Signer};
 use crypto::{Curve, SecretBytes};
 use diesel::{deserialize::FromSqlRow, expression::AsExpression};
 use serde::Serialize;
@@ -169,6 +169,21 @@ impl Wallet {
             Some(_) => bail!("a stored wallet curve is unknown"),
         })
     }
+
+    /// Who signs for it; `None` for a watch-only wallet.
+    ///
+    /// # Errors
+    ///
+    /// When the stored curve is unknown.
+    pub(crate) fn into_signer(self) -> anyhow::Result<Option<Signer>> {
+        let Some(curve) = self.curve()? else {
+            return Ok(None);
+        };
+        let Some(secret) = self.secret.0 else {
+            return Ok(None);
+        };
+        Ok(Some(Signer::new(self.id.address().clone(), curve, secret)))
+    }
 }
 
 /// A wallet with its key, as kept: its address, curve and key bytes.
@@ -179,11 +194,6 @@ impl TryFrom<&dyn base::Wallet> for Wallet {
         let (curve, secret) = wallet.private_key();
         Self::new(wallet.address(), curve, secret)
     }
-}
-
-collection! {
-    /// Wallets, ordered by id.
-    Wallets(Wallet)
 }
 
 impl Networked for Wallet {
@@ -221,7 +231,7 @@ pub(crate) mod db {
         sqlite::Sqlite,
     };
 
-    use super::{Json, Secret, Wallet, WalletId, Wallets, is_tag};
+    use super::{Json, Secret, Wallet, WalletId, is_tag};
     use crate::{
         db::Page,
         models::{
@@ -495,14 +505,26 @@ pub(crate) mod db {
         Ok(created)
     }
 
-    /// Every wallet whose key is kept, indexes not read.
-    pub(crate) fn find_keyed(connection: &mut SqliteConnection) -> QueryResult<Wallets> {
-        let rows = wallet::table
-            .filter(wallet::secret.is_not_null())
-            .order(wallet::id)
+    /// The signer of wallet `id`; `None` when no such wallet is kept or it
+    /// is watch-only.
+    ///
+    /// # Errors
+    ///
+    /// When the database fails or the stored curve is unknown.
+    pub(crate) fn find_signer(
+        connection: &mut SqliteConnection,
+        id: &WalletId,
+    ) -> anyhow::Result<Option<base::Signer>> {
+        let row = wallet::table
+            .find(id.as_ref())
             .select(Row::as_select())
-            .load(connection)?;
-        Ok(rows.into_iter().map(Wallet::from).collect())
+            .first(connection)
+            .optional()?;
+        Ok(row
+            .map(Wallet::from)
+            .map(Wallet::into_signer)
+            .transpose()?
+            .flatten())
     }
 
     /// Whether wallet `id` is kept with its key.
