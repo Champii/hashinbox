@@ -14,11 +14,8 @@ use base::{
     Container, NetworkConfig,
     testing::{TestChain, Topology},
 };
-use diesel::{
-    RunQueryDsl as _,
-    connection::SimpleConnection as _,
-    sql_types::{BigInt, Bool, Integer, Nullable, Text},
-};
+use diesel::sql_types::{BigInt, Bool, Integer, Nullable, Text};
+use dsql::prelude::{RunQueryDsl as _, SimpleAsyncConnection as _};
 
 use crate::{api::AppState, usecase, usecase::workers};
 use tasks::Executor;
@@ -132,21 +129,20 @@ impl App {
     /// Runs `sql` on the server's file: a fault planted under the API
     /// (a SQLite trigger refusing a write).
     pub(crate) async fn sql(&self, sql: &'static str) {
-        self.db
-            .write(move |connection| Ok(connection.batch_execute(sql)?))
-            .await
-            .expect("the statement runs");
+        let mut conn = self.db.conn().await.expect("a connection");
+        conn.batch_execute(sql).await.expect("the statement runs");
     }
 }
 
 /// Deletes the seeded networks.
 async fn clear(db: &crate::db::Db) {
-    db.write(|connection| {
-        connection.batch_execute(
+    let mut conn = db.conn().await.expect("a connection");
+    dsql::begin(&mut conn, async |tx| {
+        tx.batch_execute(
             "DELETE FROM network_endpoint; DELETE FROM network_asset; \
              DELETE FROM network_index; DELETE FROM network;",
-        )?;
-        Ok(())
+        )
+        .await
     })
     .await
     .expect("the seeded networks are deleted");
@@ -154,7 +150,8 @@ async fn clear(db: &crate::db::Db) {
 
 /// Adds `network`, reached at `urls`.
 async fn seed(db: &crate::db::Db, network: NetworkConfig, urls: Vec<String>) {
-    db.write(move |connection| {
+    let mut conn = db.conn().await.expect("a connection");
+    dsql::begin(&mut conn, async |tx| {
         let (chain, name) = (network.network.chain.to_string(), network.network.name);
         diesel::sql_query(
             "INSERT INTO network (chain, network, chain_id, testnet, enabled, block_time_ms, \
@@ -167,7 +164,8 @@ async fn seed(db: &crate::db::Db, network: NetworkConfig, urls: Vec<String>) {
         .bind::<BigInt, _>(i64::try_from(network.block_time.as_millis())?)
         .bind::<BigInt, _>(i64::try_from(network.confirmations)?)
         .bind::<Text, _>(network.settings.to_string())
-        .execute(connection)?;
+        .execute(tx)
+        .await?;
         for asset in &network.assets {
             let kind = match asset.kind {
                 base::AssetKind::Native => "native",
@@ -184,7 +182,8 @@ async fn seed(db: &crate::db::Db, network: NetworkConfig, urls: Vec<String>) {
             .bind::<Nullable<Text>, _>(&asset.contract)
             .bind::<Text, _>(&asset.ticker)
             .bind::<Integer, _>(i32::try_from(asset.decimals)?)
-            .execute(connection)?;
+            .execute(tx)
+            .await?;
         }
         for (position, url) in urls.iter().enumerate() {
             diesel::sql_query(
@@ -194,9 +193,10 @@ async fn seed(db: &crate::db::Db, network: NetworkConfig, urls: Vec<String>) {
             .bind::<Text, _>(&name)
             .bind::<Text, _>(url)
             .bind::<BigInt, _>(i64::try_from(position)?)
-            .execute(connection)?;
+            .execute(tx)
+            .await?;
         }
-        Ok(())
+        anyhow::Ok(())
     })
     .await
     .expect("the test network is seeded");

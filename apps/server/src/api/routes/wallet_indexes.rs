@@ -90,8 +90,10 @@ async fn create(
     scope::require!(caller, "com.hashinbox.wallets[{id}].indexes", id = path.id);
     let Json(request) = request?;
     let id = WalletId::parse(&path.id)?;
-    let (container, db) = (&state.container, &state.db);
-    let index = wallets::create_index(container, db, &id, &request.asset, request.start);
+    let container = &state.container;
+    let index = dsql::with_conn(&state.db, async |c| {
+        wallets::create_index(container, c, &id, &request.asset, request.start).await
+    });
     let (created, index) = index.await?;
     Ok((create_status(created), Json(index)))
 }
@@ -168,7 +170,9 @@ async fn update(
     let Json(request) = request?;
     let index_state = request.index_state()?;
     let id = path.wallet()?;
-    let index = wallets::set_index_state(&state.container, &state.db, &id, path.asset, index_state);
+    let index = dsql::with_conn(&state.db, async |c| {
+        wallets::set_index_state(&state.container, c, &id, path.asset, index_state).await
+    });
     Ok(Json(index.await?))
 }
 
@@ -197,7 +201,10 @@ async fn remove(
 ) -> Result<StatusCode, Error> {
     scope::require!(caller, "com.hashinbox.wallets[{id}].indexes", id = path.id);
     let id = path.wallet()?;
-    wallets::delete_index(&state.container, &state.db, &id, &path.asset).await?;
+    dsql::with_conn(&state.db, async |c| {
+        wallets::delete_index(&state.container, c, &id, &path.asset).await
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -233,6 +240,9 @@ async fn reconcile(
 ) -> Result<(StatusCode, Json<WalletIndex>), Error> {
     scope::require!(caller, "com.hashinbox.wallets[{id}].indexes", id = path.id);
     let id = path.wallet()?;
-    let index = wallets::reconcile(&state.container, &state.db, &id, &path.asset).await?;
+    let index = dsql::with_conn(&state.db, async |c| {
+        wallets::reconcile(&state.container, c, &id, &path.asset).await
+    })
+    .await?;
     Ok((StatusCode::ACCEPTED, Json(index)))
 }

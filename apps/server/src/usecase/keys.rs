@@ -3,6 +3,7 @@
 //! once; listed without secrets; revoked; rotated (every session it signed
 //! until now refused).
 
+use dsql::{Conn, Page};
 use scope::Scopes;
 
 use super::{
@@ -10,7 +11,6 @@ use super::{
     sessions::{Packed, narrowed},
 };
 use crate::{
-    db::{Db, Page},
     error::Error,
     events,
     models::{
@@ -36,7 +36,7 @@ pub(crate) struct NewKey {
 ///
 /// Invalid or denied scopes; the OS's random bytes; the store.
 pub(crate) async fn create(
-    db: &Db,
+    conn: &mut Conn,
     user: &User,
     within: &Scopes,
     new: NewKey,
@@ -54,9 +54,7 @@ pub(crate) async fn create(
         &secret,
         now(),
     )?;
-    let kept = key.clone();
-    db.write(move |connection| Ok(user_key::db::insert(connection, &kept)?))
-        .await?;
+    user_key::db::insert(conn, &key).await?;
     tracing::info!(target: events::AUTH_KEY_CREATED, key = key.id, user = user.id);
     Ok((key, secret.reveal().to_owned()))
 }
@@ -67,33 +65,29 @@ pub(crate) async fn create(
 ///
 /// The store.
 pub(crate) async fn list_page(
-    db: &Db,
+    conn: &mut Conn,
     user_id: &str,
     page: Page<String>,
 ) -> Result<Vec<UserKey>, Error> {
-    let user_id = user_id.to_owned();
-    Ok(db
-        .read(move |connection| Ok(user_key::db::find_page_of_user(connection, &user_id, page)?))
-        .await?)
+    Ok(user_key::db::find_page_of_user(conn, user_id, page).await?)
 }
 
 /// Runs `change` (revoke or invalidate) on `user`'s key `id` at now: the
 /// key, changed.
 async fn change(
-    db: &Db,
+    conn: &mut Conn,
     user: &User,
     id: &str,
-    change: fn(&mut diesel::SqliteConnection, &str, &str, i64) -> diesel::QueryResult<usize>,
+    change: impl AsyncFnOnce(&mut Conn, &str, &str, i64) -> diesel::QueryResult<usize>,
 ) -> Result<UserKey, Error> {
-    let (user_id, id, at) = (user.id.clone(), id.to_owned(), now());
-    let changed = db
-        .write(move |connection| {
-            if change(connection, &user_id, &id, at)? == 0 {
-                return Ok(None);
-            }
-            Ok(user_key::db::find(connection, &id)?)
-        })
-        .await?;
+    let at = now();
+    let changed = dsql::begin(conn, async |tx| {
+        if change(tx, &user.id, id, at).await? == 0 {
+            return Ok(None);
+        }
+        user_key::db::find(tx, id).await
+    })
+    .await?;
     changed.ok_or_else(|| Error::not_found("no such key, or revoked already"))
 }
 
@@ -103,8 +97,8 @@ async fn change(
 /// # Errors
 ///
 /// Not found when `user` has no such key, or it is revoked; the store.
-pub(crate) async fn revoke(db: &Db, user: &User, id: &str) -> Result<(), Error> {
-    change(db, user, id, user_key::db::revoke).await?;
+pub(crate) async fn revoke(conn: &mut Conn, user: &User, id: &str) -> Result<(), Error> {
+    change(conn, user, id, user_key::db::revoke).await?;
     tracing::info!(target: events::AUTH_KEY_REVOKED, key = id, user = user.id);
     Ok(())
 }
@@ -115,6 +109,6 @@ pub(crate) async fn revoke(db: &Db, user: &User, id: &str) -> Result<(), Error> 
 /// # Errors
 ///
 /// Not found when `user` has no such key; the store.
-pub(crate) async fn rotate(db: &Db, user: &User, id: &str) -> Result<UserKey, Error> {
-    change(db, user, id, user_key::db::invalidate).await
+pub(crate) async fn rotate(conn: &mut Conn, user: &User, id: &str) -> Result<UserKey, Error> {
+    change(conn, user, id, user_key::db::invalidate).await
 }

@@ -130,25 +130,18 @@ impl Fixture {
     /// `broadcasted_at` (this server's send: always set).
     async fn recorded(&self, txid: &str) -> Option<Option<i64>> {
         let id = TransactionId::new(&network(), txid).expect("an id");
-        self.db
-            .read(move |connection| {
-                let kept = transaction::db::get(connection, &id)?;
-                Ok(kept
-                    .filter(|kept| kept.block.is_none())
-                    .map(|kept| kept.broadcasted_at))
-            })
-            .await
-            .expect("a read")
+        let mut conn = self.db.conn().await.expect("a connection");
+        let kept = transaction::db::get(&mut conn, &id).await.expect("a read");
+        kept.filter(|kept| kept.block.is_none())
+            .map(|kept| kept.broadcasted_at)
     }
 
     /// Pauses the sender's native index, as `PATCH …/indexes/native` does.
     async fn pause(&self) {
         let sender = base::Address::new(network(), "sender");
-        self.db
-            .write(move |connection| {
-                let paused = base::IndexState::Paused;
-                wallet_index::db::set_state(connection, &sender, Some("native"), paused, None)
-            })
+        let mut conn = self.db.conn().await.expect("a connection");
+        let paused = base::IndexState::Paused;
+        wallet_index::db::set_state(&mut conn, &sender, Some("native"), paused, None)
             .await
             .expect("a write");
     }

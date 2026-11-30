@@ -16,11 +16,11 @@ impl BlockStore for Stores {
     /// reverted`, info).
     fn insert<'a>(&'a self, blocks: &'a Blocks) -> Future<'a, anyhow::Result<Kept>> {
         Box::pin(async move {
-            let (run, candles) = (blocks.to_vec(), self.candles.clone());
-            let kept = self
-                .db
-                .write(move |connection| blocks::keep(connection, &run, &candles))
-                .await?;
+            let mut conn = self.db.conn().await?;
+            let kept = dsql::begin(&mut conn, async |tx| {
+                blocks::keep(tx, blocks, &self.candles).await
+            })
+            .await?;
             let mut summary = Kept::default();
             for block in &kept {
                 let (position, transactions, matched) =
@@ -55,21 +55,24 @@ impl BlockStore for Stores {
         &'a self,
         network: &'a Network,
     ) -> Future<'a, anyhow::Result<Option<BlockHeader>>> {
-        let network = network.clone();
-        Box::pin(self.db.read(move |connection| {
-            block::db::find_below(connection, &network, i64::MAX)?
-                .map(|block| BlockHeader::try_from(&block))
-                .transpose()
-        }))
+        Box::pin(async move {
+            dsql::with_conn(&self.db, async |c| {
+                block::db::find_below(c, network, i64::MAX).await
+            })
+            .await?
+            .map(|block| BlockHeader::try_from(&block))
+            .transpose()
+        })
     }
 
     fn delete<'a>(&'a self, network: &'a Network, from: u64) -> Future<'a, anyhow::Result<()>> {
-        let network = network.clone();
         Box::pin(async move {
             let from = int(from)?;
-            self.db
-                .write(move |connection| blocks::delete_from(connection, &network, from))
-                .await
+            let mut conn = self.db.conn().await?;
+            dsql::begin(&mut conn, async |tx| {
+                blocks::delete_from(tx, network, from).await
+            })
+            .await
         })
     }
 }

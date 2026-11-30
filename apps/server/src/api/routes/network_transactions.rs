@@ -2,6 +2,7 @@
 //! transactions, pending (the mempool as this server knows it) and mined.
 //! Only transactions of indexed addresses are kept.
 
+use dsql::Paged as _;
 use std::sync::Arc;
 
 use axum::{
@@ -15,12 +16,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use crate::models::Session;
 
 use super::networks::NetworkPath;
-use crate::{
-    api::AppState,
-    db::Paged as _,
-    models::transaction::{self, Transaction},
-    usecase::networks,
-};
+use crate::{api::AppState, models::transaction::Transaction, usecase::networks};
 use crate::{api::IndexParams, error::Error};
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
@@ -74,11 +70,13 @@ async fn list(
     scope::require!(session, "com.hashinbox.networks.transactions:read");
     let Query(query) = query?;
     let Query(index) = index?;
-    let page = index.page("transactions", transaction::parse_key)?;
+    let page = index.page("transactions")?;
     let limit = page.limit;
-    let (container, db, pending) = (&state.container, &state.db, query.pending == Some(true));
-    let transactions = networks::transactions_page(container, db, path.network(), pending, page);
-    let transactions = transactions.await?;
+    let (container, pending) = (&state.container, query.pending == Some(true));
+    let transactions = dsql::with_conn(&state.db, async |c| {
+        networks::transactions_page(container, c, path.network(), pending, page).await
+    })
+    .await?;
     Ok(Json(ListResponse {
         next_cursor: transactions.cursor(limit),
         transactions,

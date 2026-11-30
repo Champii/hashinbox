@@ -143,6 +143,7 @@ pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
     use diesel::{prelude::*, sqlite::Sqlite};
+    use dsql::{Conn, prelude::RunQueryDsl};
 
     use crate::models::{
         Endpoint, EndpointFailure, EndpointStats, Json, int, network_asset,
@@ -225,11 +226,12 @@ pub(crate) mod db {
     ///
     /// The read, or a row that does not check; the refusal never quotes the
     /// stored endpoints.
-    pub(crate) fn find_all(connection: &mut SqliteConnection) -> anyhow::Result<Vec<Network>> {
+    pub(crate) async fn find_all(conn: &mut Conn) -> anyhow::Result<Vec<Network>> {
         let rows = network_state::table
             .select(Row::as_select())
             .order((network_state::chain, network_state::network))
-            .load(connection)?;
+            .load(conn)
+            .await?;
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
@@ -238,29 +240,27 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// The read, or a row that does not check.
-    pub(crate) fn find(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find(
+        conn: &mut Conn,
         network: &base::Network,
     ) -> anyhow::Result<Option<Network>> {
         let row = network_state::table
             .filter(network_state::chain.eq(network.chain.as_str()))
             .filter(network_state::network.eq(&network.name))
             .select(Row::as_select())
-            .first(connection)
+            .first(conn)
+            .await
             .optional()?;
         row.map(TryInto::try_into).transpose()
     }
 
-    /// Keeps `network`'s row and its assets (its nodes, routes and index
-    /// are not written); `false`: its chain and name are stored already.
+    /// Keeps `network`'s row and its assets (its nodes, routes and index are
+    /// not written); `false`: its chain and name are stored already.
     ///
     /// # Errors
     ///
     /// A value above SQLite's range, or the write.
-    pub(crate) fn insert(
-        connection: &mut SqliteConnection,
-        network: &Network,
-    ) -> anyhow::Result<bool> {
+    pub(crate) async fn insert(conn: &mut Conn, network: &Network) -> anyhow::Result<bool> {
         let added = diesel::insert_into(table::table)
             .values((
                 table::chain.eq(&network.chain),
@@ -275,7 +275,8 @@ pub(crate) mod db {
                 table::explorer_transaction.eq(&network.explorer_transaction),
                 table::settings.eq(network.settings.to_string()),
             ))
-            .execute(connection);
+            .execute(conn)
+            .await;
         match added {
             Err(diesel::result::Error::DatabaseError(
                 diesel::result::DatabaseErrorKind::UniqueViolation,
@@ -283,9 +284,7 @@ pub(crate) mod db {
             )) => return Ok(false),
             added => added?,
         };
-        for asset in &network.assets {
-            network_asset::db::insert(connection, &network.chain, &network.network, asset)?;
-        }
+        network_asset::db::insert(conn, &network.chain, &network.network, &network.assets).await?;
         Ok(true)
     }
 }

@@ -2,6 +2,7 @@
 //! creator's, the secret shown once), list (never a secret), revoke, and
 //! rotate (every session the key signed until now refused).
 
+use dsql::Paged as _;
 use std::sync::Arc;
 
 use axum::{
@@ -18,7 +19,6 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
     api::{AppState, IndexParams},
-    db::Paged as _,
     error::Error,
     models::{Caller, UserKey},
     usecase::{
@@ -70,9 +70,12 @@ async fn list(
 ) -> Result<Json<ListResponse>, Error> {
     scope::require!(caller, "com.hashinbox.users.keys:read");
     let Query(index) = index?;
-    let page = index.page("key list", |cursor| Some(cursor.to_owned()))?;
+    let page = index.page("key list")?;
     let limit = page.limit;
-    let keys = keys::list_page(&state.db, &caller.user.id, page).await?;
+    let keys = dsql::with_conn(&state.db, async |c| {
+        keys::list_page(c, &caller.user.id, page).await
+    })
+    .await?;
     Ok(Json(ListResponse {
         next_cursor: keys.cursor(limit),
         keys,
@@ -144,7 +147,10 @@ async fn create(
         expires_at: request.expires_at,
     };
     let (user, within) = (&caller.user, &caller.session.scopes);
-    let (key, secret) = keys::create(&state.db, user, within, new).await?;
+    let (key, secret) = dsql::with_conn(&state.db, async |c| {
+        keys::create(c, user, within, new).await
+    })
+    .await?;
     Ok((StatusCode::CREATED, Json(CreateResponse { key, secret })))
 }
 
@@ -188,7 +194,10 @@ async fn revoke(
     Path(path): Path<KeyPath>,
 ) -> Result<StatusCode, Error> {
     scope::require!(caller, "com.hashinbox.users.keys");
-    keys::revoke(&state.db, &caller.user, &path.key_id()).await?;
+    dsql::with_conn(&state.db, async |c| {
+        keys::revoke(c, &caller.user, &path.key_id()).await
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -215,6 +224,9 @@ async fn rotate(
     Path(path): Path<KeyPath>,
 ) -> Result<Json<UserKey>, Error> {
     scope::require!(caller, "com.hashinbox.users.keys");
-    let key = keys::rotate(&state.db, &caller.user, &path.key_id()).await?;
+    let key = dsql::with_conn(&state.db, async |c| {
+        keys::rotate(c, &caller.user, &path.key_id()).await
+    })
+    .await?;
     Ok(Json(key))
 }

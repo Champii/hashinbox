@@ -43,6 +43,9 @@ serde_path_to_error = "=0.1.20"
 # The one SQLite file: every table's model (`src/models`) and the SDK storage
 # traits implemented on them (`src/usecase/sdk`).
 diesel.workspace = true
+# The pool and its transactions, over diesel-async; code not yet async runs
+# through `dsql::blocking`.
+dsql = { path = "../../packages/dsql" }
 libsqlite3-sys.workspace = true
 # The job queue contract and runner; its SQLite store is `src/usecase/tasks.rs`.
 tasks = { path = "../../packages/tasks", features = ["runner"] }

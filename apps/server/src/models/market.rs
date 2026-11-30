@@ -39,46 +39,48 @@ pub(crate) struct Quote {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
+    use dsql::{Conn, prelude::RunQueryDsl};
 
     /// Every market, by name.
-    pub(crate) fn find_all(connection: &mut SqliteConnection) -> QueryResult<Vec<Market>> {
+    pub(crate) async fn find_all(conn: &mut Conn) -> QueryResult<Vec<Market>> {
         market::table
             .order(market::name)
             .select(Market::as_select())
-            .load(connection)
+            .load(conn)
+            .await
     }
 
     /// Market `name`, if kept.
-    pub(crate) fn find(
-        connection: &mut SqliteConnection,
-        name: &str,
-    ) -> QueryResult<Option<Market>> {
+    pub(crate) async fn find(conn: &mut Conn, name: &str) -> QueryResult<Option<Market>> {
         market::table
             .find(name)
             .select(Market::as_select())
-            .first(connection)
+            .first(conn)
+            .await
             .optional()
     }
 
     /// The names of the markets asked for quotes, sorted.
-    pub(crate) fn find_feeds(connection: &mut SqliteConnection) -> QueryResult<Vec<String>> {
+    pub(crate) async fn find_feeds(conn: &mut Conn) -> QueryResult<Vec<String>> {
         market::table
             .filter(market::feed.eq(true))
             .order(market::name)
             .select(market::name)
-            .load(connection)
+            .load(conn)
+            .await
     }
 
     /// Sets market `name`'s `feed` at `at` (Unix ms); how many (0: no such
     /// market).
-    pub(crate) fn set_feed(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn set_feed(
+        conn: &mut Conn,
         name: &str,
         feed: bool,
         at: i64,
     ) -> QueryResult<usize> {
         diesel::update(market::table.find(name))
             .set((market::feed.eq(feed), market::updated_at.eq(at)))
-            .execute(connection)
+            .execute(conn)
+            .await
     }
 }

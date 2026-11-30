@@ -417,8 +417,7 @@ async fn root_login_keys_pay_form_revocation_and_two_factor() {
             .is_some_and(|uri| uri.starts_with("otpauth://totp/"))
     );
     let id = user["user"]["id"].as_str().expect("an id").to_owned();
-    let row = db
-        .read(move |connection| Ok(user_2fa::db::find(connection, &id)?))
+    let row = user_2fa::db::find(&mut db.conn().await.unwrap(), &id)
         .await
         .unwrap()
         .expect("a two-factor row");
@@ -656,8 +655,7 @@ async fn the_recovery_passphrase_its_logins_and_a_new_password() {
     )
     .await;
     let id = user["user"]["id"].as_str().expect("an id").to_owned();
-    let row = db
-        .read(move |connection| Ok(user_2fa::db::find(connection, &id)?))
+    let row = user_2fa::db::find(&mut db.conn().await.unwrap(), &id)
         .await
         .unwrap()
         .expect("a two-factor row");

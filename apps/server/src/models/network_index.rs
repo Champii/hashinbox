@@ -59,68 +59,72 @@ pub(crate) mod db {
         prelude::*,
         sql_types::{BigInt, Nullable, Text},
     };
+    use dsql::{Conn, prelude::RunQueryDsl};
 
     use crate::models::{int, schema::network_index};
 
-    /// Writes one step ([`NetworkIndex::step`]) to `network`'s row, the
-    /// row made by the first. `tip` and `confirmed` only move forward,
-    /// unless the step reorged blocks (a reorg, which may shorten the
-    /// chain): a step read from a node behind the last one (a failover)
-    /// keeps them. `indexed` takes a known position. `checked_at` moves
-    /// only when the tip does (a node that stopped producing does not look
-    /// fresh), and the counters add up.
+    /// The `INSERT` of one step: `?1`..`?7` its tip, confirmed, indexed,
+    /// `checked_at` and counters, `?8`, `?9` its network ([`save`]).
+    const SAVE: &str = "
+        INSERT INTO network_index
+            (chain, network, tip, confirmed, indexed, checked_at, blocks, reorgs, failures)
+        VALUES (?8, ?9, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        ON CONFLICT (chain, network) DO UPDATE
+        SET checked_at = IIF(
+                ?1 > tip OR (?6 > 0 AND ?1 IS NOT tip),
+                ?4,
+                checked_at
+            ),
+            tip = IIF(?1 > tip OR ?6 > 0, ?1, tip),
+            confirmed = IIF(?2 > confirmed OR ?6 > 0, ?2, confirmed),
+            indexed = COALESCE(?3, indexed),
+            blocks = blocks + ?5,
+            reorgs = reorgs + ?6,
+            failures = failures + ?7";
+
+    /// Writes one step ([`NetworkIndex::step`]) to `network`'s row, the row
+    /// made by the first. `tip` and `confirmed` only move forward, unless the
+    /// step reorged blocks (a reorg, which may shorten the chain): a step read
+    /// from a node behind the last one (a failover) keeps them. `indexed` takes
+    /// a known position. `checked_at` moves only when the tip does (a node
+    /// that stopped producing does not look fresh), and the counters add up.
     ///
     /// # Errors
     ///
     /// When a value is out of range or the write fails.
-    pub(crate) fn save(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn save(
+        conn: &mut Conn,
         network: &base::Network,
         step: &NetworkIndex,
     ) -> anyhow::Result<()> {
         let position = |value: Option<u64>| value.map(int).transpose();
-        diesel::sql_query(
-            "
-            INSERT INTO network_index
-                (chain, network, tip, confirmed, indexed, checked_at, blocks, reorgs, failures)
-            VALUES (?8, ?9, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
-            ON CONFLICT (chain, network) DO UPDATE
-            SET checked_at = IIF(
-                    ?1 > tip OR (?6 > 0 AND ?1 IS NOT tip),
-                    ?4,
-                    checked_at
-                ),
-                tip = IIF(?1 > tip OR ?6 > 0, ?1, tip),
-                confirmed = IIF(?2 > confirmed OR ?6 > 0, ?2, confirmed),
-                indexed = COALESCE(?3, indexed),
-                blocks = blocks + ?5,
-                reorgs = reorgs + ?6,
-                failures = failures + ?7",
-        )
-        .bind::<BigInt, _>(int(step.tip)?)
-        .bind::<BigInt, _>(int(step.confirmed)?)
-        .bind::<Nullable<BigInt>, _>(position(step.indexed)?)
-        .bind::<Nullable<BigInt>, _>(position(step.checked_at)?)
-        .bind::<BigInt, _>(int(step.blocks)?)
-        .bind::<BigInt, _>(int(step.reorgs)?)
-        .bind::<BigInt, _>(int(step.failures)?)
-        .bind::<Text, _>(network.chain.as_str())
-        .bind::<Text, _>(&network.name)
-        .execute(connection)?;
+        diesel::sql_query(SAVE)
+            .bind::<BigInt, _>(int(step.tip)?)
+            .bind::<BigInt, _>(int(step.confirmed)?)
+            .bind::<Nullable<BigInt>, _>(position(step.indexed)?)
+            .bind::<Nullable<BigInt>, _>(position(step.checked_at)?)
+            .bind::<BigInt, _>(int(step.blocks)?)
+            .bind::<BigInt, _>(int(step.reorgs)?)
+            .bind::<BigInt, _>(int(step.failures)?)
+            .bind::<Text, _>(network.chain.as_str())
+            .bind::<Text, _>(&network.name)
+            .execute(conn)
+            .await?;
         Ok(())
     }
 
     /// `network`'s confirmed position; `None` while unknown (no row: no tip
     /// yet).
-    pub(crate) fn find_confirmed(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_confirmed(
+        conn: &mut Conn,
         network: &base::Network,
     ) -> QueryResult<Option<i64>> {
         network_index::table
             .filter(network_index::chain.eq(network.chain.as_str()))
             .filter(network_index::network.eq(&network.name))
             .select(network_index::confirmed)
-            .first::<i64>(connection)
+            .first::<i64>(conn)
+            .await
             .optional()
     }
 }

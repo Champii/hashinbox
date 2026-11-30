@@ -11,7 +11,7 @@ use super::{
     json::{PackedScopes, serialize_is_some, serialize_packed},
     schema::users,
 };
-use crate::{auth, db::Page, error::Error};
+use crate::{auth, error::Error};
 
 /// The fewest characters a password has.
 const MIN_PASSWORD: usize = 8;
@@ -116,7 +116,9 @@ impl User {
 }
 
 /// A page's key: its id.
-impl crate::db::Keyed for User {
+impl dsql::Keyed for User {
+    type Key = String;
+
     fn key(&self) -> String {
         self.id.clone()
     }
@@ -126,30 +128,32 @@ impl crate::db::Keyed for User {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
+    use dsql::{Conn, Page, prelude::RunQueryDsl};
 
     /// Whether any user is kept (`SELECT EXISTS(SELECT 1 FROM "user")`).
-    pub(crate) fn any(connection: &mut SqliteConnection) -> QueryResult<bool> {
-        diesel::select(diesel::dsl::exists(users::table.select(users::id))).get_result(connection)
+    pub(crate) async fn any(conn: &mut Conn) -> QueryResult<bool> {
+        diesel::select(diesel::dsl::exists(users::table.select(users::id)))
+            .get_result(conn)
+            .await
     }
 
     /// User `id`, if kept.
-    pub(crate) fn find(connection: &mut SqliteConnection, id: &str) -> QueryResult<Option<User>> {
+    pub(crate) async fn find(conn: &mut Conn, id: &str) -> QueryResult<Option<User>> {
         users::table
             .find(id)
             .select(User::as_select())
-            .first(connection)
+            .first(conn)
+            .await
             .optional()
     }
 
     /// The user whose login is `email`, if kept.
-    pub(crate) fn find_by_email(
-        connection: &mut SqliteConnection,
-        email: &str,
-    ) -> QueryResult<Option<User>> {
+    pub(crate) async fn find_by_email(conn: &mut Conn, email: &str) -> QueryResult<Option<User>> {
         users::table
             .filter(users::email.eq(email))
             .select(User::as_select())
-            .first(connection)
+            .first(conn)
+            .await
             .optional()
     }
 
@@ -158,7 +162,7 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// A unique violation when its email is taken.
-    pub(crate) fn insert(connection: &mut SqliteConnection, user: &User) -> QueryResult<()> {
+    pub(crate) async fn insert(conn: &mut Conn, user: &User) -> QueryResult<()> {
         diesel::insert_into(users::table)
             .values((
                 users::id.eq(&user.id),
@@ -169,67 +173,66 @@ pub(crate) mod db {
                 users::session_secret.eq(&user.session_secret),
                 users::created_at.eq(user.created_at),
             ))
-            .execute(connection)
+            .execute(conn)
+            .await
             .map(drop)
     }
 
     /// At most `page.limit` users with an id after `page.after`, by id.
-    pub(crate) fn find_page(
-        connection: &mut SqliteConnection,
-        page: Page<String>,
-    ) -> QueryResult<Vec<User>> {
+    pub(crate) async fn find_page(conn: &mut Conn, page: Page<String>) -> QueryResult<Vec<User>> {
         users::table
             .filter(users::id.gt(page.after.unwrap_or_default()))
             .order(users::id)
             .limit(page.limit)
             .select(User::as_select())
-            .load(connection)
+            .load(conn)
+            .await
     }
 
     /// Sets user `id`'s scopes; how many (0: no such user).
-    pub(crate) fn set_scopes(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn set_scopes(
+        conn: &mut Conn,
         id: &str,
         scopes: &Scopes,
     ) -> QueryResult<usize> {
         diesel::update(users::table.find(id))
             .set(users::scopes.eq(PackedScopes(scopes.clone())))
-            .execute(connection)
+            .execute(conn)
+            .await
     }
 
     /// Sets user `id`'s `disabled_at` (`None`: enabled); how many.
-    pub(crate) fn set_disabled_at(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn set_disabled_at(
+        conn: &mut Conn,
         id: &str,
         at: Option<i64>,
     ) -> QueryResult<usize> {
         diesel::update(users::table.find(id))
             .set(users::disabled_at.eq(at))
-            .execute(connection)
+            .execute(conn)
+            .await
     }
 
     /// Sets user `id`'s password hash, invalidating its sessions at `at`;
     /// how many.
-    pub(crate) fn set_password_hash(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn set_password_hash(
+        conn: &mut Conn,
         id: &str,
         hash: &str,
         at: i64,
     ) -> QueryResult<usize> {
         diesel::update(users::table.find(id))
             .set((users::password_hash.eq(hash), users::invalidated_at.eq(at)))
-            .execute(connection)
+            .execute(conn)
+            .await
     }
 
     /// Invalidates every session user `id` and its keys issued up to `at`
     /// (Unix ms); how many.
-    pub(crate) fn invalidate(
-        connection: &mut SqliteConnection,
-        id: &str,
-        at: i64,
-    ) -> QueryResult<usize> {
+    pub(crate) async fn invalidate(conn: &mut Conn, id: &str, at: i64) -> QueryResult<usize> {
         diesel::update(users::table.find(id))
             .set(users::invalidated_at.eq(at))
-            .execute(connection)
+            .execute(conn)
+            .await
     }
 }

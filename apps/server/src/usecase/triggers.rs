@@ -13,16 +13,14 @@ use ::trigger::{
 };
 use base::Container;
 use diesel::OptionalExtension as _;
+use dsql::{Conn, Page};
 
 use super::Transport;
 use crate::error::Error;
-use crate::{
-    db::{Db, Page},
-    models::{
-        self, Trigger,
-        trigger::{self as triggers, Check, Filter},
-        trigger_run::{self, Run},
-    },
+use crate::models::{
+    self, Trigger,
+    trigger::{self as triggers, Check, Filter},
+    trigger_run::{self, Run},
 };
 
 /// A trigger as written: its rules on one network, and the id a create
@@ -65,10 +63,8 @@ impl Definition {
 /// # Errors
 ///
 /// The read.
-pub(crate) async fn list_page(db: &Db, page: Page<String>) -> Result<Vec<Trigger>, Error> {
-    Ok(db
-        .read(move |connection| Ok(triggers::db::find_page(connection, page)?))
-        .await?)
+pub(crate) async fn list_page(conn: &mut Conn, page: Page<String>) -> Result<Vec<Trigger>, Error> {
+    Ok(triggers::db::find_page(conn, page).await?)
 }
 
 /// Stores `definitions` as one group, all or none: 1 to 16 triggers, each
@@ -81,7 +77,7 @@ pub(crate) async fn list_page(db: &Db, page: Page<String>) -> Result<Vec<Trigger
 /// an action's input names; already exists for an id taken; the store.
 pub(crate) async fn create(
     container: &Container<Transport>,
-    db: &Db,
+    conn: &mut Conn,
     actions: &Registry<tasks::Job>,
     definitions: Vec<Definition>,
 ) -> Result<Vec<Trigger>, Error> {
@@ -113,24 +109,21 @@ pub(crate) async fn create(
         check(container, actions, &row)?;
         rows.push(row);
     }
-    let kept = rows.clone();
-    let taken = db
-        .write(move |connection| {
-            // Every id is checked before any is written: all or none.
-            for row in &kept {
-                if triggers::db::get_by_id(connection, &row.id)
-                    .optional()?
-                    .is_some()
-                {
-                    return Ok(Some(row.id.clone()));
-                }
+    let taken = dsql::begin(conn, async |tx| {
+        // Every id is checked before any is written: all or none.
+        for row in &rows {
+            if triggers::db::get_by_id(tx, &row.id)
+                .await
+                .optional()?
+                .is_some()
+            {
+                return anyhow::Ok(Some(row.id.clone()));
             }
-            for row in &kept {
-                triggers::db::insert(connection, row)?;
-            }
-            Ok(None)
-        })
-        .await?;
+        }
+        triggers::db::insert(tx, rows.clone()).await?;
+        Ok(None)
+    })
+    .await?;
     if let Some(taken) = taken {
         return Err(Error::already_exists(format!(
             "a trigger with id {taken} exists"
@@ -144,9 +137,10 @@ pub(crate) async fn create(
 /// # Errors
 ///
 /// Not found for no such trigger; the read.
-pub(crate) async fn read(db: &Db, id: String) -> Result<Trigger, Error> {
-    db.read(move |connection| Ok(triggers::db::get_by_id(connection, &id).optional()?))
-        .await?
+pub(crate) async fn read(conn: &mut Conn, id: String) -> Result<Trigger, Error> {
+    triggers::db::get_by_id(conn, &id)
+        .await
+        .optional()?
         .ok_or_else(|| Error::not_found("no such trigger"))
 }
 
@@ -160,7 +154,7 @@ pub(crate) async fn read(db: &Db, id: String) -> Result<Trigger, Error> {
 /// the store.
 pub(crate) async fn replace(
     container: &Container<Transport>,
-    db: &Db,
+    conn: &mut Conn,
     actions: &Registry<tasks::Job>,
     id: String,
     definition: Definition,
@@ -168,17 +162,14 @@ pub(crate) async fn replace(
     if definition.id.is_some() {
         return Err(Error::invalid_argument("a trigger's id never changes"));
     }
-    let kept = read(db, id.clone()).await?;
+    let kept = read(conn, id.clone()).await?;
     let definition = Definition {
         enabled: definition.enabled.or(Some(kept.enabled)),
         ..definition
     };
     let row = definition.trigger(id, kept.group_id, kept.created_at, now()?);
     check(container, actions, &row)?;
-    let replaced = row.clone();
-    let changed = db
-        .write(move |connection| Ok(triggers::db::update(connection, &replaced)?))
-        .await?;
+    let changed = triggers::db::update(conn, &row).await?;
     if changed == 0 {
         return Err(Error::not_found("no such trigger"));
     }
@@ -190,10 +181,8 @@ pub(crate) async fn replace(
 /// # Errors
 ///
 /// Not found for no such trigger; the store.
-pub(crate) async fn delete(db: &Db, id: String) -> Result<(), Error> {
-    let deleted = db
-        .write(move |connection| Ok(triggers::db::delete(connection, &id)?))
-        .await?;
+pub(crate) async fn delete(conn: &mut Conn, id: String) -> Result<(), Error> {
+    let deleted = triggers::db::delete(conn, &id).await?;
     if deleted == 0 {
         return Err(Error::not_found("no such trigger"));
     }
@@ -205,10 +194,12 @@ pub(crate) async fn delete(db: &Db, id: String) -> Result<(), Error> {
 /// # Errors
 ///
 /// The read.
-pub(crate) async fn runs_page(db: &Db, id: String, page: Page<i64>) -> Result<Vec<Run>, Error> {
-    Ok(db
-        .read(move |connection| Ok(trigger_run::db::find_page(connection, &id, page)?))
-        .await?)
+pub(crate) async fn runs_page(
+    conn: &mut Conn,
+    id: String,
+    page: Page<i64>,
+) -> Result<Vec<Run>, Error> {
+    Ok(trigger_run::db::find_page(conn, &id, page).await?)
 }
 
 /// `trigger` before it is ever kept: its network configured, then the

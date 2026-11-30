@@ -1,5 +1,5 @@
 //! Every asset of a network as stored: the `network_asset` table, read with its
-//! network (`network::db`).
+//! network (`network`).
 
 use serde::{Deserialize, Serialize};
 
@@ -52,6 +52,7 @@ impl From<&NetworkAsset> for base::AssetConfig {
 /// network, `network::db`).
 pub(crate) mod db {
     use diesel::{prelude::*, sqlite::Sqlite};
+    use dsql::{Conn, InsertAll as _, prelude::RunQueryDsl};
 
     use super::{NetworkAsset, NetworkAssetKind};
     use crate::models::schema::network_asset;
@@ -68,20 +69,19 @@ pub(crate) mod db {
         display_decimals: Option<i64>,
     }
 
-    /// One asset of each ticker (the first by network), sorted by ticker:
-    /// what the market job prices.
+    /// One asset of each ticker (the first by network), sorted by ticker: what
+    /// the market job prices.
     ///
     /// # Errors
     ///
     /// When the read fails, or a row does not decode.
-    pub(crate) fn find_one_per_ticker(
-        connection: &mut SqliteConnection,
-    ) -> anyhow::Result<Vec<NetworkAsset>> {
+    pub(crate) async fn find_one_per_ticker(conn: &mut Conn) -> anyhow::Result<Vec<NetworkAsset>> {
         use network_asset::dsl;
         let rows: Vec<Row> = dsl::network_asset
             .select(Row::as_select())
             .order((dsl::ticker, dsl::chain, dsl::network, dsl::asset))
-            .load(connection)?;
+            .load(conn)
+            .await?;
         let mut assets = Vec::with_capacity(rows.len());
         for row in rows {
             if assets
@@ -100,8 +100,8 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When the read fails, or a row does not decode.
-    pub(crate) fn find_of_network(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_of_network(
+        conn: &mut Conn,
         chain: &str,
         network: &str,
     ) -> anyhow::Result<Vec<NetworkAsset>> {
@@ -110,37 +110,42 @@ pub(crate) mod db {
             .filter(dsl::chain.eq(chain))
             .filter(dsl::network.eq(network))
             .select(Row::as_select())
-            .load(connection)?;
+            .load(conn)
+            .await?;
         rows.into_iter().map(decoded).collect()
     }
 
-    /// Keeps `asset` of network `chain`/`network`.
+    /// Keeps `assets` of network `chain`/`network`, in one statement.
     ///
     /// # Errors
     ///
     /// The write.
-    pub(crate) fn insert(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn insert(
+        conn: &mut Conn,
         chain: &str,
         network: &str,
-        asset: &NetworkAsset,
+        assets: &[NetworkAsset],
     ) -> anyhow::Result<()> {
-        let kind = match asset.kind {
-            NetworkAssetKind::Native => "native",
-            NetworkAssetKind::Contract => "contract",
-        };
-        diesel::insert_into(network_asset::table)
-            .values((
-                network_asset::chain.eq(chain),
-                network_asset::network.eq(network),
-                network_asset::asset.eq(&asset.asset),
-                network_asset::kind.eq(kind),
-                network_asset::contract.eq(&asset.contract),
-                network_asset::ticker.eq(&asset.ticker),
-                network_asset::decimals.eq(i64::from(asset.decimals)),
-                network_asset::display_decimals.eq(asset.display_decimals.map(i64::from)),
-            ))
-            .execute(connection)?;
+        let rows: Vec<_> = assets
+            .iter()
+            .map(|asset| {
+                let kind = match asset.kind {
+                    NetworkAssetKind::Native => "native",
+                    NetworkAssetKind::Contract => "contract",
+                };
+                (
+                    network_asset::chain.eq(chain.to_owned()),
+                    network_asset::network.eq(network.to_owned()),
+                    network_asset::asset.eq(asset.asset.clone()),
+                    network_asset::kind.eq(kind),
+                    network_asset::contract.eq(asset.contract.clone()),
+                    network_asset::ticker.eq(asset.ticker.clone()),
+                    network_asset::decimals.eq(i64::from(asset.decimals)),
+                    network_asset::display_decimals.eq(asset.display_decimals.map(i64::from)),
+                )
+            })
+            .collect();
+        network_asset::table.insert_all(conn, rows).await?;
         Ok(())
     }
 

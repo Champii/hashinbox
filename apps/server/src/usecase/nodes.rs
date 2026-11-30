@@ -452,10 +452,10 @@ impl NodeSwitch {
             failure.kind.clone(),
             failure.message.clone(),
         );
-        let stored = self
-            .db
-            .write(move |connection| Ok(endpoint_failure::db::insert(connection, &failure)?))
-            .await;
+        let stored = dsql::with_conn(&self.db, async |c| {
+            endpoint_failure::db::insert(c, &failure).await
+        });
+        let stored = stored.await;
         let Err(error) = stored else {
             tracing::warn!(target: crate::events::ENDPOINT_DISABLED, node, kind, reason);
             return;

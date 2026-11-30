@@ -41,11 +41,10 @@ impl<C> Counter<C> {
         let (db, id, at) = (self.db.clone(), self.endpoint_id, now());
         // Not waited for: the call answers at once, the count lands after.
         let count = async move {
-            let written = db
-                .write(move |connection| {
-                    Ok(endpoint_stats::db::add_call(connection, id, failed, at)?)
-                })
-                .await;
+            let written = dsql::with_conn(&db, async |c| {
+                endpoint_stats::db::add_call(c, id, failed, at).await
+            });
+            let written = written.await;
             if let Err(error) = written {
                 let error = format!("{error:#}");
                 tracing::error!(target: crate::events::ENDPOINT_UNCOUNTED, node = id, error);

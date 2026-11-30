@@ -4,7 +4,7 @@
 //! table, the order lives here.
 
 use base::{Block as BaseBlock, Network};
-use diesel::SqliteConnection;
+use dsql::Conn;
 
 use crate::models::{
     Block, block, leg, market_candle_1h::MarketCandles1hExchangeAssetMapCached, network_asset,
@@ -36,16 +36,16 @@ pub(crate) struct Kept {
 /// # Errors
 ///
 /// When a block does not decode or a write fails.
-pub(crate) fn keep(
-    connection: &mut SqliteConnection,
+pub(crate) async fn keep(
+    conn: &mut Conn,
     run: &[BaseBlock],
     candles: &MarketCandles1hExchangeAssetMapCached,
 ) -> anyhow::Result<Vec<Kept>> {
     let mut kept = Vec::with_capacity(run.len());
     for base in run {
         let mut block = Block::try_from(base)?;
-        block::db::save(connection, &mut block)?;
-        kept.push(apply(connection, block, candles)?);
+        block::db::save(conn, &mut block).await?;
+        kept.push(apply(conn, block, candles).await?);
     }
     Ok(kept)
 }
@@ -66,17 +66,17 @@ pub(crate) fn keep(
 /// # Errors
 ///
 /// When a value does not decode or a write fails (a seq an index holds).
-fn apply(
-    connection: &mut SqliteConnection,
+async fn apply(
+    conn: &mut Conn,
     mut block: Block,
     candles: &MarketCandles1hExchangeAssetMapCached,
 ) -> anyhow::Result<Kept> {
     let transactions = block.transactions.len();
-    let ours = wallet_index::db::advance(connection, &block)?;
-    transaction_index::db::set_indexed_at(connection, &block)?;
-    let watched = transaction_index::db::set_found_at(connection, &block, &block.txids())?;
+    let ours = wallet_index::db::advance(conn, &block).await?;
+    transaction_index::db::set_indexed_at(conn, &block).await?;
+    let watched = transaction_index::db::set_found_at(conn, &block, &block.txids()).await?;
     let senders = block.indexes_of(&watched);
-    let behind = wallet_index::db::find_behind_block(connection, &block, &senders)?;
+    let behind = wallet_index::db::find_behind_block(conn, &block, &senders).await?;
     block.keep(&ours, &watched, &behind);
     let found = block.transactions.iter();
     let found = found.filter(|transaction| watched.contains(transaction.id.as_ref()));
@@ -84,14 +84,14 @@ fn apply(
 
     let found = found.collect();
     let mut legs = block.take_legs();
-    leg::db::delete_in(connection, &block.id, block.position, &legs.indexes())?;
+    leg::db::delete_in(conn, &block.id, block.position, &legs.indexes()).await?;
     for transaction in &block.transactions {
-        transaction::db::upsert(connection, transaction)?;
-        leg::db::delete_moved(connection, &block.id, &transaction.id)?;
+        transaction::db::upsert(conn, transaction).await?;
+        leg::db::delete_moved(conn, &block.id, &transaction.id).await?;
     }
-    let assets = network_asset::db::find_of_network(connection, &block.chain, &block.network)?;
+    let assets = network_asset::db::find_of_network(conn, &block.chain, &block.network).await?;
     legs.price(&assets, candles)?;
-    leg::db::append(connection, &mut legs, block.position)?;
+    leg::db::append(conn, &mut legs, block.position).await?;
     Ok(Kept {
         position: block.position,
         transactions,
@@ -110,19 +110,19 @@ fn apply(
 /// # Errors
 ///
 /// When a write fails.
-pub(crate) fn delete_from(
-    connection: &mut SqliteConnection,
+pub(crate) async fn delete_from(
+    conn: &mut Conn,
     network: &Network,
     from: i64,
 ) -> anyhow::Result<()> {
     let to = from - 1;
-    transaction::db::delete_unbroadcast_from(connection, network, from)?;
-    leg::db::delete_kind_from(connection, network, from, leg::ADJUSTMENT)?;
-    leg::db::set_pending_from(connection, network, from)?;
-    transaction::db::set_pending_from(connection, network, from)?;
-    block::db::delete_from(connection, network, from)?;
-    wallet_index::db::cap_indexed_at(connection, network, to)?;
-    transaction_index::db::cap_indexed_at(connection, network, to)?;
-    transaction_index::db::clear_found_from(connection, network, from)?;
+    transaction::db::delete_unbroadcast_from(conn, network, from).await?;
+    leg::db::delete_kind_from(conn, network, from, leg::ADJUSTMENT).await?;
+    leg::db::set_pending_from(conn, network, from).await?;
+    transaction::db::set_pending_from(conn, network, from).await?;
+    block::db::delete_from(conn, network, from).await?;
+    wallet_index::db::cap_indexed_at(conn, network, to).await?;
+    transaction_index::db::cap_indexed_at(conn, network, to).await?;
+    transaction_index::db::clear_found_from(conn, network, from).await?;
     Ok(())
 }

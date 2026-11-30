@@ -7,27 +7,23 @@ use ::trigger::{
     selection::{Index, Selector},
 };
 use base::{Address, Asset, Future, Network};
-use diesel::SqliteConnection;
+use dsql::Conn;
 
 use crate::models::wallet_index;
 
 /// [`Store`] over one read transaction of `network` at its confirmed
 /// position.
 pub(crate) struct Sqlite<'c> {
-    connection: &'c mut SqliteConnection,
+    conn: &'c mut Conn,
     network: Network,
     confirmed: i64,
 }
 
 impl<'c> Sqlite<'c> {
-    /// `network`'s indexes over `connection`, read at `confirmed`.
-    pub(crate) const fn new(
-        connection: &'c mut SqliteConnection,
-        network: Network,
-        confirmed: i64,
-    ) -> Self {
+    /// `network`'s indexes over `conn`, read at `confirmed`.
+    pub(crate) const fn new(conn: &'c mut Conn, network: Network, confirmed: i64) -> Self {
         Self {
-            connection,
+            conn,
             network,
             confirmed,
         }
@@ -36,16 +32,23 @@ impl<'c> Sqlite<'c> {
 
 impl Store for Sqlite<'_> {
     fn select<'a>(&'a mut self, selector: &'a Selector) -> Future<'a, anyhow::Result<Vec<Index>>> {
-        let found =
-            wallet_index::db::select(self.connection, &self.network, selector, self.confirmed);
-        Box::pin(std::future::ready(found))
+        Box::pin(wallet_index::db::select(
+            self.conn,
+            &self.network,
+            selector,
+            self.confirmed,
+        ))
     }
 
     fn find<'a>(
         &'a mut self,
         wanted: &'a [(Address, Asset)],
     ) -> Future<'a, anyhow::Result<Vec<Index>>> {
-        let found = wallet_index::db::find(self.connection, &self.network, wanted, self.confirmed);
-        Box::pin(std::future::ready(found))
+        Box::pin(wallet_index::db::find(
+            self.conn,
+            &self.network,
+            wanted,
+            self.confirmed,
+        ))
     }
 }

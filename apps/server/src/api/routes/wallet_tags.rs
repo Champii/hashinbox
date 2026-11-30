@@ -2,6 +2,7 @@
 //! wallets (kept on the wallet row) that trigger selectors pick by
 //! (`{"tag": "…"}`).
 
+use dsql::Paged as _;
 use std::sync::Arc;
 
 use axum::{
@@ -16,7 +17,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use crate::models::Caller;
 use crate::models::Session;
 
-use crate::{api::AppState, db::Paged as _, models::wallet::WalletId, usecase::wallets};
+use crate::{api::AppState, models::wallet::WalletId, usecase::wallets};
 use crate::{api::IndexParams, error::Error};
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
@@ -60,9 +61,9 @@ async fn list(
 ) -> Result<Json<ListResponse>, Error> {
     scope::require!(session, "com.hashinbox.wallets.tags:read");
     let Query(index) = index?;
-    let page = index.page("tags", |cursor| Some(cursor.to_owned()))?;
+    let page = index.page("tags")?;
     let limit = page.limit;
-    let tags = wallets::tags_page(&state.db, page).await?;
+    let tags = dsql::with_conn(&state.db, async |c| wallets::tags_page(c, page).await).await?;
     Ok(Json(ListResponse {
         next_cursor: tags.cursor(limit),
         tags,
@@ -104,7 +105,10 @@ async fn add(
 ) -> Result<StatusCode, Error> {
     scope::require!(caller, "com.hashinbox.wallets[{id}].tags", id = path.id);
     let id = WalletId::parse(&path.id)?;
-    wallets::set_tag(&state.container, &state.db, &id, path.tag, true).await?;
+    dsql::with_conn(&state.db, async |c| {
+        wallets::set_tag(&state.container, c, &id, path.tag, true).await
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -133,6 +137,9 @@ async fn remove(
 ) -> Result<StatusCode, Error> {
     scope::require!(caller, "com.hashinbox.wallets[{id}].tags", id = path.id);
     let id = WalletId::parse(&path.id)?;
-    wallets::set_tag(&state.container, &state.db, &id, path.tag, false).await?;
+    dsql::with_conn(&state.db, async |c| {
+        wallets::set_tag(&state.container, c, &id, path.tag, false).await
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }

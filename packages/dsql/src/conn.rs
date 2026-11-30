@@ -1,7 +1,8 @@
 //! The backend's connection and the pool lending it.
 
 #[cfg(feature = "sqlite")]
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
+use std::time::Duration;
 
 use diesel_async::pooled_connection::{
     AsyncDieselConnectionManager, ManagerConfig, RecyclingMethod, deadpool,
@@ -40,6 +41,11 @@ pub struct Config {
     pub url: String,
     /// Connections open at most.
     pub max_size: usize,
+    /// How long [`Pool::conn`] waits for a free connection before it
+    /// returns an error; a caller that holds one while asking for another
+    /// fails instead of waiting forever. Needs Tokio's time driver
+    /// (`enable_time`) on the runtime that asks.
+    pub wait_timeout: Duration,
     /// SQLite: how long a statement waits for another connection's lock.
     #[cfg(feature = "sqlite")]
     pub busy_timeout: Duration,
@@ -49,13 +55,14 @@ pub struct Config {
 }
 
 impl Config {
-    /// `url`, at most 4 connections; SQLite waits 5 s for a lock and runs
-    /// nothing of the application's own on connect.
+    /// `url`, at most 4 connections, waited for 5 s; SQLite waits 5 s for a
+    /// lock and runs nothing of the application's own on connect.
     #[must_use]
     pub fn new(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
             max_size: 4,
+            wait_timeout: Duration::from_secs(5),
             #[cfg(feature = "sqlite")]
             busy_timeout: Duration::from_secs(5),
             #[cfg(feature = "sqlite")]
@@ -65,9 +72,10 @@ impl Config {
 }
 
 /// The pool: connections opened as they are asked for, up to
-/// [`Config::max_size`]. Clones share it.
+/// [`Config::max_size`], each waited for at most [`Config::wait_timeout`].
+/// Clones share it.
 #[derive(Clone)]
-pub struct Pool(deadpool::Pool<Conn>);
+pub struct Pool(deadpool::Pool<Conn>, Duration);
 
 impl Pool {
     /// The pool of `config`; opens no connection yet. Each SQLite connection
@@ -91,18 +99,50 @@ impl Pool {
         let manager = AsyncDieselConnectionManager::new_with_config(config.url, manager);
         let pool = deadpool::Pool::builder(manager)
             .max_size(config.max_size)
+            .wait_timeout(Some(config.wait_timeout))
+            .runtime(::deadpool::Runtime::Tokio1)
             .build()?;
-        Ok(Self(pool))
+        Ok(Self(pool, config.wait_timeout))
     }
 
     /// A connection, opened if none is free.
     ///
     /// # Errors
     ///
-    /// When a new connection does not open or set up.
+    /// When none is free within [`Config::wait_timeout`], or a new
+    /// connection does not open or set up.
     pub async fn conn(&self) -> anyhow::Result<Pooled> {
-        Ok(self.0.get().await?)
+        self.0.get().await.map_err(|error| match error {
+            ::deadpool::managed::PoolError::Timeout(_) => {
+                anyhow::anyhow!("no connection within {:?}", self.1)
+            }
+            error => anyhow::anyhow!("no connection: {error}"),
+        })
     }
+}
+
+impl AsRef<Self> for Pool {
+    fn as_ref(&self) -> &Self {
+        self
+    }
+}
+
+/// Borrows a connection from `pool`, runs `work` on it and gives it back,
+/// with no transaction (run [`crate::begin`] or [`crate::read`] inside for
+/// one): `dsql::with_conn(&pool, model::db::find_all)`.
+///
+/// # Errors
+///
+/// When no connection is lent ([`Pool::conn`]), or `work`'s.
+pub async fn with_conn<T, E>(
+    pool: impl AsRef<Pool>,
+    work: impl AsyncFnOnce(&mut Conn) -> Result<T, E>,
+) -> anyhow::Result<T>
+where
+    E: Into<anyhow::Error>,
+{
+    let mut conn = pool.as_ref().conn().await?;
+    work(&mut conn).await.map_err(Into::into)
 }
 
 #[cfg(feature = "sqlite")]

@@ -44,16 +44,17 @@ impl Store for Sqlite {
     fn enqueue(&self, job: Job, unique: bool) -> StoreFuture<'_, Admission> {
         Box::pin(async move {
             let (row, now) = (row(&job)?, stored(tasks::now())?);
-            let admitted = self.db.write(move |connection| {
-                let held = unique
-                    .then(|| task::db::find_unfinished(connection, &row.kind, &row.topic))
-                    .transpose()?
-                    .flatten();
+            let mut conn = self.db.conn().await.map_err(backend)?;
+            let admitted = dsql::begin(&mut conn, async |tx| {
+                let held = match unique {
+                    true => task::db::find_unfinished(tx, &row.kind, &row.topic).await?,
+                    false => None,
+                };
                 if let Some(held) = held {
                     return Ok(Admission::Duplicate(Id(u64::try_from(held)?)));
                 }
-                let id = task::db::insert(connection, &row, now)?;
-                Ok(Admission::Queued(Id(u64::try_from(id)?)))
+                let id = task::db::insert(tx, &row, now).await?;
+                anyhow::Ok(Admission::Queued(Id(u64::try_from(id)?)))
             });
             admitted.await.map_err(backend)
         })
@@ -65,30 +66,28 @@ impl Store for Sqlite {
             let (now, until) = (stored(claim.now)?, stored(claim.until)?);
             let limit = claim.limit;
             let skip = claim.on_lock == OnLock::Skip;
+            let mut conn = self.db.conn().await.map_err(backend)?;
             // A read first: most looks find nothing due, and a write would
             // queue behind every other writer of the file.
-            let looked = kind.clone();
-            let due = self
-                .db
-                .read(move |connection| Ok(task::db::any_due(connection, &looked, now)?));
-            if !due.await.map_err(backend)? {
+            let due = task::db::any_due(&mut conn, &kind, now).await;
+            if !due.map_err(|error| backend(error.into()))? {
                 return Ok(Vec::new());
             }
             // In one write, so no job is claimed twice.
-            let rows = self.db.write(move |connection| {
-                task::db::expire(connection, &kind, now)?;
+            let rows = dsql::begin(&mut conn, async |tx| {
+                task::db::expire(tx, &kind, now).await?;
                 let mut ids = Vec::new();
-                for (id, blocker) in task::db::due(connection, &kind, now)? {
+                for (id, blocker) in task::db::due(tx, &kind, now).await? {
                     match blocker {
                         Some(holder) if skip => {
-                            task::db::skip(connection, id, holder, now)?;
+                            task::db::skip(tx, id, holder, now).await?;
                         }
                         Some(_) => {}
                         None if ids.len() < limit => ids.push(id),
                         None => {}
                     }
                 }
-                Ok(task::db::lease(connection, &ids, now, until)?)
+                anyhow::Ok(task::db::lease(tx, &ids, now, until).await?)
             });
             rows.await
                 .map_err(backend)?
@@ -103,9 +102,10 @@ impl Store for Sqlite {
             let (row, now) = (row(&job)?, stored(tasks::now())?);
             let id = stored(job.id.0)?;
             let attempt = i32::try_from(attempt).map_err(|_| StoreError::Stale)?;
-            let written = self
-                .db
-                .write(move |connection| Ok(task::db::update(connection, id, attempt, &row, now)?));
+            let mut conn = self.db.conn().await.map_err(backend)?;
+            let written = dsql::begin(&mut conn, async |tx| {
+                anyhow::Ok(task::db::update(tx, id, attempt, &row, now).await?)
+            });
             if !written.await.map_err(backend)? {
                 return Err(StoreError::Stale);
             }
@@ -116,9 +116,7 @@ impl Store for Sqlite {
     fn get(&self, id: Id) -> StoreFuture<'_, Option<Job>> {
         Box::pin(async move {
             let id = stored(id.0)?;
-            let row = self
-                .db
-                .read(move |connection| Ok(task::db::find_by_id(connection, id)?));
+            let row = dsql::with_conn(&self.db, async |c| task::db::find_by_id(c, id).await);
             row.await
                 .map_err(backend)?
                 .map(|(id, row, _, _)| row.into_job(id).map_err(backend))
@@ -164,9 +162,11 @@ mod tests {
         let prune = |before: i64| {
             let db = db.clone();
             async move {
-                db.write(move |c| Ok(task::db::delete_done_before(c, &["k"], before)?))
-                    .await
-                    .unwrap()
+                dsql::with_conn(&db, async |c| {
+                    task::db::delete_done_before(c, &["k"], before).await
+                })
+                .await
+                .unwrap()
             }
         };
         assert_eq!(prune(0).await, 0, "written now, not before the epoch");

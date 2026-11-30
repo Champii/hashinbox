@@ -85,7 +85,7 @@ async fn main() -> Result<(), AnyError> {
                 Ok(Arc::new(chain_tron::Rest::new(url, endpoint)?))
             }),
     );
-    usecase::Networks::new(db.clone())
+    usecase::Networks::new(&mut *db.conn().await?, db.clone())
         .await?
         .register(&chains, &container);
     // Whether a user exists, once `--config` has seeded an empty file:

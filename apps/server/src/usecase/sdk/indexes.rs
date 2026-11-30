@@ -24,12 +24,12 @@ impl WalletIndexStore for Stores {
     ) -> Future<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let index = index.index().await?;
-            self.db
-                .write(move |connection| {
-                    wallet::db::insert(connection, &Wallet::from_address(&index.address)?)?;
-                    wallet_index::db::insert(connection, &index)
-                })
-                .await
+            let mut conn = self.db.conn().await?;
+            dsql::begin(&mut conn, async |tx| {
+                wallet::db::insert(tx, &Wallet::from_address(&index.address)?).await?;
+                wallet_index::db::insert(tx, &index).await
+            })
+            .await
         })
     }
 
@@ -39,18 +39,16 @@ impl WalletIndexStore for Stores {
         from: u64,
         through: Option<u64>,
     ) -> Future<'a, anyhow::Result<Option<u64>>> {
-        let network = network.clone();
         Box::pin(async move {
             let from = int(from)?;
             // Above SQLite's range bounds nothing.
             let through = through.map(|through| int(through).unwrap_or(i64::MAX));
-            self.db
-                .read(move |connection| {
-                    wallet_index::db::find_next(connection, &network, from, through)?
-                        .map(uint)
-                        .transpose()
-                })
-                .await
+            dsql::with_conn(&self.db, async |c| {
+                wallet_index::db::find_next(c, network, from, through).await
+            })
+            .await?
+            .map(uint)
+            .transpose()
         })
     }
 
@@ -58,11 +56,12 @@ impl WalletIndexStore for Stores {
         &'a self,
         network: &'a Network,
     ) -> Future<'a, anyhow::Result<Vec<WalletIndex>>> {
-        let network = network.clone();
-        Box::pin(
-            self.db
-                .read(move |connection| wallet_index::db::find_all(connection, &network)),
-        )
+        Box::pin(async move {
+            dsql::with_conn(&self.db, async |c| {
+                wallet_index::db::find_all(c, network).await
+            })
+            .await
+        })
     }
 
     fn find_behind<'a>(
@@ -71,13 +70,15 @@ impl WalletIndexStore for Stores {
         below: u64,
         limit: usize,
     ) -> Future<'a, anyhow::Result<Vec<WalletIndex>>> {
-        let network = network.clone();
         // Above SQLite's range: every index is below it; take them all.
         let below = int(below).unwrap_or(i64::MAX);
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        Box::pin(self.db.read(move |connection| {
-            wallet_index::db::find_behind(connection, &network, below, limit)
-        }))
+        Box::pin(async move {
+            dsql::with_conn(&self.db, async |c| {
+                wallet_index::db::find_behind(c, network, below, limit).await
+            })
+            .await
+        })
     }
 
     fn move_start<'a>(
@@ -85,11 +86,12 @@ impl WalletIndexStore for Stores {
         index: &'a WalletIndex,
         start: u64,
     ) -> Future<'a, anyhow::Result<()>> {
-        let index = index.clone();
-        Box::pin(
-            self.db
-                .write(move |connection| wallet_index::db::move_start(connection, &index, start)),
-        )
+        Box::pin(async move {
+            dsql::with_conn(&self.db, async |c| {
+                wallet_index::db::move_start(c, index, start).await
+            })
+            .await
+        })
     }
 
     fn set_state<'a>(
@@ -98,17 +100,14 @@ impl WalletIndexStore for Stores {
         state: IndexState,
         reason: Option<&'a str>,
     ) -> Future<'a, anyhow::Result<()>> {
-        let (index, reason) = (index.clone(), reason.map(str::to_owned));
-        Box::pin(self.db.write(move |connection| {
-            wallet_index::db::set_state(
-                connection,
-                &index.address,
-                Some(&index.asset.id),
-                state,
-                reason.as_deref(),
-            )?;
+        Box::pin(async move {
+            let (address, asset) = (&index.address, Some(index.asset.id.as_str()));
+            dsql::with_conn(&self.db, async |c| {
+                wallet_index::db::set_state(c, address, asset, state, reason).await
+            })
+            .await?;
             Ok(())
-        }))
+        })
     }
     /// One write, no block kept: the adjustment at `S` (already kept:
     /// `false`; none when it would be zero), the index continuing from
@@ -121,21 +120,21 @@ impl WalletIndexStore for Stores {
         index: &'a WalletIndex,
         holding: &'a Holding,
     ) -> Future<'a, anyhow::Result<bool>> {
-        let (written, held) = (index.clone(), holding.clone());
         Box::pin(async move {
-            let settled = self.db.write(move |connection| {
-                let id = WalletIndexId::of(&written.address, &written.asset)?;
-                let position = int(held.position)?;
-                let stored = leg::db::find_total(connection, &id, position)?;
-                let amount = &held.amount - &stored;
+            let mut conn = self.db.conn().await?;
+            let settled = dsql::begin(&mut conn, async |tx| {
+                let id = WalletIndexId::of(&index.address, &index.asset)?;
+                let position = int(holding.position)?;
+                let stored = leg::db::find_total(tx, &id, position).await?;
+                let amount = &holding.amount - &stored;
                 if amount != base::Decimal::zero() {
                     let adjustment = Leg::adjustment(position, &id, 0, &amount)?;
-                    if leg::db::is_kept(connection, &adjustment.id)? {
-                        return Ok(None);
+                    if leg::db::is_kept(tx, &adjustment.id).await? {
+                        return anyhow::Ok(None);
                     }
-                    leg::db::append(connection, &mut Legs::from(vec![adjustment]), position)?;
+                    leg::db::append(tx, &mut Legs::from(vec![adjustment]), position).await?;
                 }
-                wallet_index::db::settle(connection, &id, position)?;
+                wallet_index::db::settle(tx, &id, position).await?;
                 Ok(Some((stored, amount)))
             });
             let Some((stored_total, adjustment)) = settled.await? else {
@@ -168,16 +167,19 @@ impl WalletIndexStore for Stores {
         index: &'a WalletIndex,
         birthday: u64,
     ) -> Future<'a, anyhow::Result<()>> {
-        let index = index.clone();
-        Box::pin(self.db.write(move |connection| {
-            let id = WalletIndexId::of(&index.address, &index.asset)?;
-            if let Some(at) = index.progress.indexed_at {
-                wallets::write_off(connection, &id, at, birthday)?;
-            }
-            wallet_index::db::restart(connection, &id, birthday)?;
-            let sent = transaction::db::find_sent(connection, &id)?;
-            transactions::forget(connection, &sent, Why::Jump)?;
-            Ok(())
-        }))
+        Box::pin(async move {
+            let mut conn = self.db.conn().await?;
+            dsql::begin(&mut conn, async |tx| {
+                let id = WalletIndexId::of(&index.address, &index.asset)?;
+                if let Some(at) = index.progress.indexed_at {
+                    wallets::write_off(tx, &id, at, birthday).await?;
+                }
+                wallet_index::db::restart(tx, &id, birthday).await?;
+                let sent = transaction::db::find_sent(tx, &id).await?;
+                transactions::forget(tx, &sent, Why::Jump).await?;
+                Ok(())
+            })
+            .await
+        })
     }
 }

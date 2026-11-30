@@ -14,8 +14,9 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::models::Session;
 
-use crate::{api::AppState, db::Paged as _, usecase::jobs};
+use crate::{api::AppState, usecase::jobs};
 use crate::{api::IndexParams, error::Error};
+use dsql::Paged as _;
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
     OpenApiRouter::new()
@@ -193,13 +194,13 @@ async fn list(
     scope::require!(session, "com.hashinbox.jobs:read");
     let Query(query) = query?;
     let Query(index) = index?;
-    let page = index.page("jobs", |cursor| {
-        let (updated_at, id) = cursor.split_once(':')?;
-        Some((updated_at.parse().ok()?, id.parse().ok()?))
-    })?;
+    let page = index.page("jobs")?;
     let limit = page.limit;
     let (network, status) = (query.network()?, query.state.map(Into::into));
-    let jobs = jobs::list_page(&state.db, network, query.kind, status, page).await?;
+    let jobs = dsql::with_conn(&state.db, async |c| {
+        jobs::list_page(c, network, query.kind, status, page).await
+    })
+    .await?;
     let next_cursor = jobs.cursor(limit);
     let jobs = jobs.into_iter().map(Job::from).collect();
     Ok(Json(ListResponse { jobs, next_cursor }))
@@ -236,5 +237,9 @@ async fn read(
     Path(path): Path<JobPath>,
 ) -> Result<Json<Job>, Error> {
     scope::require!(session, "com.hashinbox.jobs:read");
-    Ok(Json(jobs::read(&state.db, &path.id).await?.into()))
+    Ok(Json(
+        dsql::with_conn(&state.db, async |c| jobs::read(c, &path.id).await)
+            .await?
+            .into(),
+    ))
 }

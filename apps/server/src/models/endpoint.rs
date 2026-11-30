@@ -1,6 +1,6 @@
 //! Every network's RPC nodes, one `network_endpoint` row each, in failover
 //! order (seeded by `seed.sql`), changed by verified edits. A node with its
-//! counts and state is read with its network (`network::db`).
+//! counts and state is read with its network (`network`).
 
 use super::{EndpointFailure, EndpointStats, schema::network_endpoint};
 use base::Network;
@@ -88,16 +88,18 @@ impl RpcEndpoints {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
+    use dsql::{Conn, prelude::RunQueryDsl};
 
-    /// Makes `endpoints` the stored ones of `network`, in their order: a
-    /// URL already stored keeps its id (and routes), one no longer listed is
-    /// deleted with its routes.
+    /// Makes `endpoints` the stored ones of `network`, in their order: a URL
+    /// already stored keeps its id (and routes), one no longer listed is
+    /// deleted with its routes. Upserts, one statement each (SQLite takes no
+    /// batch upsert from diesel), in the caller's transaction.
     ///
     /// # Errors
     ///
     /// When a write fails.
-    pub(crate) fn replace(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn replace(
+        conn: &mut Conn,
         network: &Network,
         endpoints: &RpcEndpoints,
     ) -> anyhow::Result<()> {
@@ -108,7 +110,8 @@ pub(crate) mod db {
         diesel::delete(network_endpoint::table)
             .filter(of_network)
             .filter(network_endpoint::url.ne_all(&urls))
-            .execute(connection)?;
+            .execute(conn)
+            .await?;
         for (position, url) in urls.iter().enumerate() {
             diesel::insert_into(network_endpoint::table)
                 .values((
@@ -124,7 +127,8 @@ pub(crate) mod db {
                 ))
                 .do_update()
                 .set(network_endpoint::position.eq(excluded(network_endpoint::position)))
-                .execute(connection)?;
+                .execute(conn)
+                .await?;
         }
         Ok(())
     }

@@ -5,9 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use base::Decimal;
+use dsql::Conn;
 
 use crate::{
-    db::Db,
     error::Error,
     models::{
         market::{self, Market},
@@ -31,17 +31,17 @@ pub(crate) struct Quoted {
 /// # Errors
 ///
 /// The read.
-pub(crate) async fn list(db: &Db) -> Result<Vec<Quoted>, Error> {
-    Ok(db
-        .read(|connection| {
-            let markets = market::db::find_all(connection)?;
-            let quoted = markets.into_iter().map(|market| {
-                let last_at = market_candle_1h::db::find_last_at(connection, &market.name)?;
-                Ok(Quoted { market, last_at })
-            });
-            quoted.collect()
-        })
-        .await?)
+pub(crate) async fn list(conn: &mut Conn) -> Result<Vec<Quoted>, Error> {
+    let quoted = dsql::read(conn, async |tx| {
+        let markets = market::db::find_all(tx).await?;
+        let mut quoted = Vec::with_capacity(markets.len());
+        for market in markets {
+            let last_at = market_candle_1h::db::find_last_at(tx, &market.name).await?;
+            quoted.push(Quoted { market, last_at });
+        }
+        anyhow::Ok(quoted)
+    });
+    Ok(quoted.await?)
 }
 
 /// Each asset's latest USD price in `candles`, by ticker
@@ -62,18 +62,16 @@ pub(crate) fn prices(candles: &MarketCandles1hExchangeAssetMapCached) -> BTreeMa
 /// # Errors
 ///
 /// Not found for no such market; the write.
-pub(crate) async fn set_feed(db: &Db, name: &str, feed: bool) -> Result<Quoted, Error> {
-    let named = name.to_owned();
-    let quoted = db
-        .write(move |connection| {
-            if market::db::set_feed(connection, &named, feed, now())? == 0 {
-                return Ok(None);
-            }
-            let market = market::db::find(connection, &named)?;
-            let last_at = market_candle_1h::db::find_last_at(connection, &named)?;
-            Ok(market.map(|market| Quoted { market, last_at }))
-        })
-        .await?;
+pub(crate) async fn set_feed(conn: &mut Conn, name: &str, feed: bool) -> Result<Quoted, Error> {
+    let quoted = dsql::begin(conn, async |tx| {
+        if market::db::set_feed(tx, name, feed, now()).await? == 0 {
+            return anyhow::Ok(None);
+        }
+        let market = market::db::find(tx, name).await?;
+        let last_at = market_candle_1h::db::find_last_at(tx, name).await?;
+        Ok(market.map(|market| Quoted { market, last_at }))
+    })
+    .await?;
     let quoted = quoted.ok_or_else(|| Error::not_found("no such market"))?;
     tracing::info!(target: crate::events::MARKET_FEED_SET, market = name, feed);
     Ok(quoted)
@@ -86,21 +84,19 @@ pub(crate) async fn set_feed(db: &Db, name: &str, feed: bool) -> Result<Quoted, 
 ///
 /// Not found for no such market; the read.
 pub(crate) async fn candles(
-    db: &Db,
+    conn: &mut Conn,
     name: &str,
     asset: &str,
     after: Option<i64>,
 ) -> Result<MarketCandles1h, Error> {
-    let (name, asset) = (name.to_owned(), asset.to_owned());
     let from = after.unwrap_or(0).max(now() / 1000 - WEEK_S);
-    let candles = db
-        .read(move |connection| {
-            if market::db::find(connection, &name)?.is_none() {
-                return Ok(None);
-            }
-            let candles = market_candle_1h::db::find_of_market(connection, &name, &asset, from)?;
-            Ok(Some(candles))
-        })
-        .await?;
+    let candles = dsql::read(conn, async |tx| {
+        if market::db::find(tx, name).await?.is_none() {
+            return anyhow::Ok(None);
+        }
+        let candles = market_candle_1h::db::find_of_market(tx, name, asset, from).await?;
+        Ok(Some(candles))
+    })
+    .await?;
     candles.ok_or_else(|| Error::not_found("no such market"))
 }

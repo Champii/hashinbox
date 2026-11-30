@@ -166,33 +166,23 @@ pub(crate) struct Transaction {
     pub(crate) legs: Vec<Leg>,
 }
 
-/// `"{position}:{order}:{broadcasted_at}:{txid}"`, a null as `0` (position
-/// `i64::MAX`): one key every list reads the parts it sorts by from.
-impl crate::db::Keyed for Transaction {
-    fn key(&self) -> String {
-        format!(
-            "{}:{}:{}:{}",
+/// A page key: (block position, `i64::MAX` while pending; `order`;
+/// `broadcasted_at`; `txid`), nulls as `0`, written
+/// `"{position}:{order}:{broadcasted_at}:{txid}"`.
+pub(crate) type Key = (i64, i64, i64, String);
+
+/// One key every list reads the parts it sorts by from.
+impl dsql::Keyed for Transaction {
+    type Key = Key;
+
+    fn key(&self) -> Key {
+        (
             self.position.unwrap_or(i64::MAX),
             self.order.unwrap_or(0),
             self.broadcasted_at.unwrap_or(0),
-            self.txid
+            self.txid.clone(),
         )
     }
-}
-
-/// A page key: (block position, `i64::MAX` while pending; `order`;
-/// `broadcasted_at`; `txid`), nulls as `0`.
-pub(crate) type Key = (i64, i64, i64, String);
-
-/// The key cursor `text` names, as [`Keyed`](crate::db::Keyed) wrote it.
-pub(crate) fn parse_key(text: &str) -> Option<Key> {
-    let mut parts = text.splitn(4, ':');
-    Some((
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-        parts.next()?.to_owned(),
-    ))
 }
 
 impl Networked for Transaction {
@@ -284,7 +274,7 @@ impl std::error::Error for Refused {}
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
-    use crate::db::Page;
+    use dsql::{Conn, Page, prelude::RunQueryDsl};
 
     /// Keeps pending `transaction`, this server's send, with its legs of kept wallet indexes (the others are dropped
     /// from it); a no-op when its txid is kept, pending or mined. Its
@@ -298,8 +288,8 @@ pub(crate) mod db {
     /// kept or not) is not kept, or cannot spend what it takes beyond what
     /// is in flight (the caller's write must roll back: the row is already
     /// inserted); when a value does not decode or the write fails.
-    pub(crate) fn save_pending(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn save_pending(
+        conn: &mut Conn,
         transaction: &mut Transaction,
         at: i64,
     ) -> anyhow::Result<()> {
@@ -307,7 +297,8 @@ pub(crate) mod db {
         let added = diesel::insert_into(transactions::table)
             .values(&*transaction)
             .on_conflict_do_nothing()
-            .execute(connection)?;
+            .execute(conn)
+            .await?;
         if added == 0 {
             return Ok(());
         }
@@ -320,7 +311,8 @@ pub(crate) mod db {
                 .or_insert_with(Decimal::zero) += leg.signed()?;
         }
         let ours: BTreeMap<String, wallet_index::db::Spending> =
-            wallet_index::db::find_spending(connection, takes.keys().collect())?
+            wallet_index::db::find_spending(conn, takes.keys().collect())
+                .await?
                 .into_iter()
                 .map(|index| (index.id.clone(), index))
                 .collect();
@@ -335,7 +327,7 @@ pub(crate) mod db {
         // A counterparty this server does not index leaves no leg.
         let ours = ours.into_keys().collect();
         transaction.keep(&ours);
-        leg::db::insert(connection, transaction.legs.iter().collect())?;
+        leg::db::insert(conn, transaction.legs.clone()).await?;
         Ok(())
     }
 
@@ -362,8 +354,8 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When a value is out of range or the write fails.
-    pub(crate) fn set_mined(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn set_mined(
+        conn: &mut Conn,
         id: impl AsRef<str>,
         position: u64,
         reverted: bool,
@@ -377,7 +369,8 @@ pub(crate) mod db {
             transactions::position.eq(int(position)?),
             transactions::state.eq(if reverted { 2 } else { 1 }),
         ))
-        .execute(connection)?;
+        .execute(conn)
+        .await?;
         Ok(())
     }
 
@@ -388,10 +381,7 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When a write fails.
-    pub(crate) fn upsert(
-        connection: &mut SqliteConnection,
-        transaction: &Transaction,
-    ) -> anyhow::Result<()> {
+    pub(crate) async fn upsert(conn: &mut Conn, transaction: &Transaction) -> anyhow::Result<()> {
         anyhow::ensure!(
             transaction.block.is_some() && transaction.position.is_some(),
             "a mined transaction has no block"
@@ -401,7 +391,8 @@ pub(crate) mod db {
             .on_conflict(transactions::id)
             .do_update()
             .set(transaction)
-            .execute(connection)?;
+            .execute(conn)
+            .await?;
         Ok(())
     }
 
@@ -419,21 +410,22 @@ pub(crate) mod db {
     /// server did not broadcast (`broadcasted_at` NULL): a reorg's, their
     /// legs with them (the `leg.transaction` cascade); they come back when
     /// the new fork is read. How many.
-    pub(crate) fn delete_unbroadcast_from(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn delete_unbroadcast_from(
+        conn: &mut Conn,
         network: &Network,
         from: i64,
     ) -> QueryResult<usize> {
         diesel::delete(mined_from!(network, from).filter(transactions::broadcasted_at.is_null()))
-            .execute(connection)
+            .execute(conn)
+            .await
     }
 
     /// Sets `network`'s transactions mined at or above `from` pending (no
     /// block, position or order, state pending): a reorg's, once only this
     /// server's sends are left there, so their spend stays counted while
     /// they may land in the new fork. How many.
-    pub(crate) fn set_pending_from(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn set_pending_from(
+        conn: &mut Conn,
         network: &Network,
         from: i64,
     ) -> QueryResult<usize> {
@@ -445,23 +437,25 @@ pub(crate) mod db {
                 transactions::state.eq(0),
                 transactions::reason.eq(None::<String>),
             ))
-            .execute(connection)
+            .execute(conn)
+            .await
     }
 
     /// Transaction `id` with its kept legs, if kept.
-    pub(crate) fn get(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn get(
+        conn: &mut Conn,
         id: impl AsRef<str>,
     ) -> QueryResult<Option<Transaction>> {
         transaction_with_legs::table
             .find(id.as_ref())
-            .get_result(connection)
+            .get_result(conn)
+            .await
             .optional()
     }
 
     /// Of every network: how many transactions are kept mined, how many
     /// of those reverted, and how many are pending.
-    pub(crate) fn count(connection: &mut SqliteConnection) -> QueryResult<(i64, i64, i64)> {
+    pub(crate) async fn count(conn: &mut Conn) -> QueryResult<(i64, i64, i64)> {
         transactions::table
             .select(diesel::dsl::sql::<(BigInt, BigInt, BigInt)>(
                 r#"
@@ -469,16 +463,14 @@ pub(crate) mod db {
                 COALESCE(SUM(block IS NOT NULL AND state = 2), 0),
                 COALESCE(SUM(block IS NULL), 0)"#,
             ))
-            .get_result(connection)
+            .get_result(conn)
+            .await
     }
 
     /// How many kept transactions of every network are mined in blocks
     /// stamped in each hour from `since` (Unix seconds) on, as
     /// (hour, count); hour 0 starts at `since`.
-    pub(crate) fn count_by_hour(
-        connection: &mut SqliteConnection,
-        since: i64,
-    ) -> QueryResult<Vec<(i64, i64)>> {
+    pub(crate) async fn count_by_hour(conn: &mut Conn, since: i64) -> QueryResult<Vec<(i64, i64)>> {
         use crate::models::schema::block;
         transactions::table
             .inner_join(block::table.on(block::id.nullable().eq(transactions::block)))
@@ -490,14 +482,15 @@ pub(crate) mod db {
                     .sql(") / 3600 AS hour"),
                 diesel::dsl::count_star(),
             ))
-            .load(connection)
+            .load(conn)
+            .await
     }
 
     /// At most `page.limit` transactions of `network`, pending or mined,
     /// with their legs, newest first: pending by `broadcasted_at`,
     /// then mined by (position, `order`); after `page.after` when given.
-    pub(crate) fn find_page(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_page(
+        conn: &mut Conn,
         network: &Network,
         page: Page<Key>,
     ) -> QueryResult<Vec<Transaction>> {
@@ -532,14 +525,15 @@ pub(crate) mod db {
         .bind::<BigInt, _>(broadcasted_at)
         .bind::<Nullable<Text>, _>(txid)
         .bind::<BigInt, _>(page.limit)
-        .load(connection)
+        .load(conn)
+        .await
     }
 
     /// At most `page.limit` pending transactions of `network` (its mempool),
     /// with their legs, oldest broadcast first; after `page.after` when
     /// given.
-    pub(crate) fn find_pending_page(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_pending_page(
+        conn: &mut Conn,
         network: &Network,
         page: Page<Key>,
     ) -> QueryResult<Vec<Transaction>> {
@@ -567,13 +561,14 @@ pub(crate) mod db {
         .bind::<BigInt, _>(broadcasted_at)
         .bind::<Nullable<Text>, _>(txid)
         .bind::<BigInt, _>(page.limit)
-        .load(connection)
+        .load(conn)
+        .await
     }
 
     /// At most `page.limit` transactions of block `block` (an id), with
     /// their legs, in block order; after `page.after` when given.
-    pub(crate) fn find_by_block_page(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_by_block_page(
+        conn: &mut Conn,
         block: impl AsRef<str>,
         page: Page<Key>,
     ) -> QueryResult<Vec<Transaction>> {
@@ -596,13 +591,14 @@ pub(crate) mod db {
         .bind::<BigInt, _>(order)
         .bind::<Nullable<Text>, _>(txid)
         .bind::<BigInt, _>(page.limit)
-        .load(connection)
+        .load(conn)
+        .await
     }
 
     /// The pending transactions `sender` pays from (a leg of it spent,
     /// burned or a fee), with their legs.
-    pub(crate) fn find_sent_by(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_sent_by(
+        conn: &mut Conn,
         sender: &base::Address,
     ) -> QueryResult<Vec<Transaction>> {
         diesel::sql_query(
@@ -624,14 +620,15 @@ pub(crate) mod db {
         .bind::<Text, _>(sender.network.chain.as_str())
         .bind::<Text, _>(&sender.network.name)
         .bind::<Text, _>(&sender.value)
-        .load(connection)
+        .load(conn)
+        .await
     }
 
     /// Deletes the pending transactions `ids`, their legs with them (the
     /// schema's cascade): their funds and coins are free again. A mined one
     /// is kept. The ids it deleted.
-    pub(crate) fn delete_pending(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn delete_pending(
+        conn: &mut Conn,
         ids: &[impl AsRef<str>],
     ) -> QueryResult<Vec<String>> {
         let ids: Vec<&str> = ids.iter().map(AsRef::as_ref).collect();
@@ -641,14 +638,15 @@ pub(crate) mod db {
                 .filter(transactions::block.is_null()),
         )
         .returning(transactions::id)
-        .load(connection)
+        .load(conn)
+        .await
     }
 
     /// The ids of the pending transactions wallet index `index` sends (a
     /// leg of it spent, burned or a fee): what a jump forgets, as one mined
     /// in its gap is never read.
-    pub(crate) fn find_sent(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_sent(
+        conn: &mut Conn,
         index: impl AsRef<str>,
     ) -> QueryResult<Vec<String>> {
         schema::leg::table
@@ -657,7 +655,8 @@ pub(crate) mod db {
             .filter(schema::leg::kind.eq_any([1, 2, 4]))
             .select(schema::leg::transaction.assume_not_null())
             .distinct()
-            .load(connection)
+            .load(conn)
+            .await
     }
 }
 

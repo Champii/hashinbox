@@ -207,7 +207,9 @@ impl Trigger {
 }
 
 /// Its id.
-impl crate::db::Keyed for Trigger {
+impl dsql::Keyed for Trigger {
+    type Key = String;
+
     fn key(&self) -> String {
         self.id.clone()
     }
@@ -221,65 +223,59 @@ impl crate::db::Keyed for Trigger {
 pub(crate) mod db {
     use ::trigger::{Enabled, LastRound};
     use base::Network;
-    use diesel::{prelude::*, sql_types::BigInt};
+    use diesel::prelude::*;
+    use dsql::{Conn, InsertAll as _, prelude::RunQueryDsl};
 
     use super::{Check, Filter, Trigger};
-    use crate::{
-        db::Page,
-        models::{
-            TriggerRun,
-            schema::{trigger_run, triggers},
-            uint,
-        },
+    use crate::models::{
+        TriggerRun,
+        schema::{trigger_run, triggers},
+        uint,
     };
 
-    /// Stores `trigger`; an existing id is refused.
-    pub(crate) fn insert(
-        connection: &mut SqliteConnection,
-        trigger: &Trigger,
-    ) -> QueryResult<usize> {
-        diesel::insert_into(triggers::table)
-            .values(trigger)
-            .execute(connection)
+    /// Stores `rows` in one statement; an existing id is refused.
+    pub(crate) async fn insert(conn: &mut Conn, rows: Vec<Trigger>) -> QueryResult<usize> {
+        triggers::table.insert_all(conn, rows).await
     }
 
     /// How many triggers are kept, and how many of them are enabled.
-    pub(crate) fn count(connection: &mut SqliteConnection) -> QueryResult<(i64, i64)> {
+    pub(crate) async fn count(conn: &mut Conn) -> QueryResult<(i64, i64)> {
         triggers::table
-            .select(diesel::dsl::sql::<(BigInt, BigInt)>(
-                "COUNT(*), COALESCE(SUM(enabled), 0)",
-            ))
-            .get_result(connection)
+            .select(diesel::dsl::sql::<(
+                diesel::sql_types::BigInt,
+                diesel::sql_types::BigInt,
+            )>("COUNT(*), COALESCE(SUM(enabled), 0)"))
+            .get_result(conn)
+            .await
     }
 
     /// The trigger `id`.
-    pub(crate) fn get_by_id(connection: &mut SqliteConnection, id: &str) -> QueryResult<Trigger> {
+    pub(crate) async fn get_by_id(conn: &mut Conn, id: &str) -> QueryResult<Trigger> {
         triggers::table
             .find(id)
             .select(Trigger::as_select())
-            .first(connection)
+            .first(conn)
+            .await
     }
 
-    /// At most `page.limit` triggers with an id after `page.after` when
-    /// given, by id.
-    pub(crate) fn find_page(
-        connection: &mut SqliteConnection,
-        page: Page<String>,
+    /// At most `page.limit` triggers with an id after `page.after` when given,
+    /// by id.
+    pub(crate) async fn find_page(
+        conn: &mut Conn,
+        page: dsql::Page<String>,
     ) -> QueryResult<Vec<Trigger>> {
         triggers::table
             .filter(triggers::id.gt(page.after.unwrap_or_default()))
             .order(triggers::id)
             .limit(page.limit)
             .select(Trigger::as_select())
-            .load(connection)
+            .load(conn)
+            .await
     }
 
-    /// Replaces trigger `trigger.id` with `trigger`, keeping its
-    /// `created_at`; how many changed (0 or 1).
-    pub(crate) fn update(
-        connection: &mut SqliteConnection,
-        trigger: &Trigger,
-    ) -> QueryResult<usize> {
+    /// Replaces trigger `trigger.id` with `trigger`, keeping its `created_at`;
+    /// how many changed (0 or 1).
+    pub(crate) async fn update(conn: &mut Conn, trigger: &Trigger) -> QueryResult<usize> {
         diesel::update(triggers::table.find(&trigger.id))
             .set((
                 triggers::chain.eq(&trigger.chain),
@@ -291,7 +287,8 @@ pub(crate) mod db {
                 triggers::enabled.eq(trigger.enabled),
                 triggers::updated_at.eq(trigger.updated_at),
             ))
-            .execute(connection)
+            .execute(conn)
+            .await
     }
 
     /// The enabled triggers of `network`, by id, each with when its latest
@@ -300,8 +297,8 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When the read fails or a stored start is negative.
-    pub(crate) fn find_enabled(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_enabled(
+        conn: &mut Conn,
         network: &Network,
     ) -> anyhow::Result<Vec<Enabled<Filter, Check>>> {
         let rows: Vec<(Trigger, Option<TriggerRun>)> = triggers::table
@@ -311,7 +308,8 @@ pub(crate) mod db {
             .filter(triggers::enabled.eq(true))
             .order(triggers::id)
             .select((Trigger::as_select(), Option::<TriggerRun>::as_select()))
-            .load(connection)?;
+            .load(conn)
+            .await?;
         rows.into_iter()
             .map(|(row, run)| {
                 Ok(Enabled {
@@ -324,18 +322,19 @@ pub(crate) mod db {
     }
 
     /// Keeps `round` as trigger `id`'s last.
-    pub(crate) fn set_last_round(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn set_last_round(
+        conn: &mut Conn,
         id: &str,
         round: &LastRound,
     ) -> QueryResult<usize> {
         diesel::update(triggers::table.find(id))
             .set(triggers::last_round.eq(Some(super::Json(round.clone()))))
-            .execute(connection)
+            .execute(conn)
+            .await
     }
 
     /// Removes trigger `id` and its runs; how many triggers went (0 or 1).
-    pub(crate) fn delete(connection: &mut SqliteConnection, id: &str) -> QueryResult<usize> {
-        diesel::delete(triggers::table.find(id)).execute(connection)
+    pub(crate) async fn delete(conn: &mut Conn, id: &str) -> QueryResult<usize> {
+        diesel::delete(triggers::table.find(id)).execute(conn).await
     }
 }

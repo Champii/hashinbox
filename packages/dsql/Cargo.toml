@@ -18,6 +18,8 @@ decimal = ["dep:decimal", "decimal/diesel"]
 anyhow.workspace = true
 diesel = { version = "=2.3.14", default-features = false }
 diesel-async = { version = "0.9", default-features = false, features = ["deadpool"] }
+# diesel-async's pool, with a runtime so `Pool::conn` can time out.
+deadpool = { version = "0.13", default-features = false, features = ["managed", "rt_tokio_1"] }
 decimal = { path = "../decimal", optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

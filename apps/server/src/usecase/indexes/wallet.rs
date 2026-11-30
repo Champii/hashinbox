@@ -2,7 +2,7 @@
 //! changes; each model writes its own table, the order lives here.
 
 use base::Decimal;
-use diesel::SqliteConnection;
+use dsql::Conn;
 
 use crate::models::{
     Leg, int,
@@ -19,18 +19,18 @@ use crate::models::{
 /// # Errors
 ///
 /// When a value does not fit or decode, or a write fails.
-pub(crate) fn write_off(
-    connection: &mut SqliteConnection,
+pub(crate) async fn write_off(
+    conn: &mut Conn,
     id: &WalletIndexId,
     at: u64,
     birthday: u64,
 ) -> anyhow::Result<()> {
     let line = int(birthday)?;
-    let Some(archived) = leg::db::archive(connection, id, line)? else {
+    let Some(archived) = leg::db::archive(conn, id, line).await? else {
         return Ok(());
     };
-    let last = leg::db::find_last_position(connection, id, line)?;
+    let last = leg::db::find_last_position(conn, id, line).await?;
     let position = int(at)?.max(last.unwrap_or(i64::MIN));
     let adjustment = Leg::adjustment(position, id, 1, &(Decimal::zero() - archived))?;
-    leg::db::append(connection, &mut Legs::from(vec![adjustment]), position)
+    leg::db::append(conn, &mut Legs::from(vec![adjustment]), position).await
 }

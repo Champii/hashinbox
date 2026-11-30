@@ -2,6 +2,7 @@
 //! `Authorization`; else scopes covered by the creator's), change scopes,
 //! disable.
 
+use dsql::Paged as _;
 use std::sync::Arc;
 
 use axum::{
@@ -18,7 +19,6 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
     api::{AppState, IndexParams},
-    db::Paged as _,
     error::Error,
     models::{Caller, User},
     usecase::{
@@ -68,9 +68,9 @@ async fn list(
 ) -> Result<Json<ListResponse>, Error> {
     scope::require!(caller, "com.hashinbox.users:read");
     let Query(index) = index?;
-    let page = index.page("user list", |cursor| Some(cursor.to_owned()))?;
+    let page = index.page("user list")?;
     let limit = page.limit;
-    let users = users::list_page(&state.db, page).await?;
+    let users = dsql::with_conn(&state.db, async |c| users::list_page(c, page).await).await?;
     Ok(Json(ListResponse {
         next_cursor: users.cursor(limit),
         users,
@@ -152,7 +152,11 @@ async fn create(
     request: Result<Json<CreateRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<CreateResponse>), Error> {
     let Some(caller) = caller else {
-        if users::root_exists(&state.db, &state.root_exists).await? {
+        if dsql::with_conn(&state.db, async |c| {
+            users::root_exists(c, &state.root_exists).await
+        })
+        .await?
+        {
             return Err(bearer_required());
         }
         let Json(request) = request?;
@@ -160,7 +164,12 @@ async fn create(
         if new.password.is_none() {
             return Err(Error::invalid_argument("the root user needs a password"));
         }
-        let (user, issued) = users::create_root(&state.db, &state.root_exists, new).await?;
+        // Hashed before the connection is taken.
+        let root = users::root_of(new).await?;
+        let (user, issued) = dsql::with_conn(&state.db, async |c| {
+            users::create_root(c, &state.root_exists, root).await
+        })
+        .await?;
         let created = CreateResponse {
             user,
             token: Some(issued.token),
@@ -171,7 +180,8 @@ async fn create(
     scope::require!(caller, "com.hashinbox.users");
     let Json(request) = request?;
     let (user, within) = (&caller.user, &caller.session.scopes);
-    let user = users::create(&state.db, user, within, request.user()?).await?;
+    let new = users::user_within(request.user()?, within).await?;
+    let user = dsql::with_conn(&state.db, async |c| users::create(c, user, new).await).await?;
     let created = CreateResponse {
         user,
         token: None,
@@ -237,6 +247,9 @@ async fn update(
     };
     let within = &caller.session.scopes;
     Ok(Json(
-        users::update(&state.db, &path.id, within, change).await?,
+        dsql::with_conn(&state.db, async |c| {
+            users::update(c, &path.id, within, change).await
+        })
+        .await?,
     ))
 }

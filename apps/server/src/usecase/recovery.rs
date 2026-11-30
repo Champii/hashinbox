@@ -7,25 +7,19 @@
 use std::time::Duration;
 
 use crypto::{mnemonic::Mnemonic, password};
+use dsql::Conn;
 use serde_json::json;
 
 use super::now;
-use crate::{db::Db, error::Error, events, models::setting};
+use crate::{error::Error, events, models::setting};
 
 /// When the passphrase was set (Unix ms), if one is.
 ///
 /// # Errors
 ///
 /// The store.
-pub(crate) async fn set_at(db: &Db) -> Result<Option<i64>, Error> {
-    Ok(db
-        .read(|connection| {
-            Ok(setting::db::updated_at(
-                connection,
-                setting::RECOVERY_PASSPHRASE,
-            )?)
-        })
-        .await?)
+pub(crate) async fn set_at(conn: &mut Conn) -> Result<Option<i64>, Error> {
+    Ok(setting::db::updated_at(conn, setting::RECOVERY_PASSPHRASE).await?)
 }
 
 /// `mnemonic`'s argon2id hash, of its normal form (what a login checks),
@@ -42,28 +36,36 @@ pub(crate) async fn hashed(mnemonic: &Mnemonic) -> Result<String, Error> {
     Ok(hash)
 }
 
-/// A new passphrase, its hash kept in place of any one set, made by user
-/// `by`: the words, shown once. They are answered once the second they
-/// were set in is over, so every session they make is issued after it
-/// (the old words' sessions, issued in it or before, are ended).
+/// New words and their hash ([`hashed`]): what [`create`] keeps.
+///
+/// # Errors
+///
+/// The OS's random bytes; the hash.
+pub(crate) async fn generate() -> Result<(Mnemonic, String), Error> {
+    let mnemonic = Mnemonic::generate()?;
+    let hash = hashed(&mnemonic).await?;
+    Ok((mnemonic, hash))
+}
+
+/// A new passphrase (`mnemonic` and its `hash`, from [`generate`]), its
+/// hash kept in place of any one set, made by user `by`: the words, shown
+/// once. They are answered once the second they were set in is over, so
+/// every session they make is issued after it (the old words' sessions,
+/// issued in it or before, are ended).
 ///
 /// # Errors
 ///
 /// The store.
-pub(crate) async fn create(db: &Db, by: &str) -> Result<Mnemonic, Error> {
-    let mnemonic = Mnemonic::generate()?;
-    let hash = hashed(&mnemonic).await?;
+pub(crate) async fn create(
+    conn: &mut Conn,
+    by: &str,
+    (mnemonic, hash): (Mnemonic, String),
+) -> Result<Mnemonic, Error> {
     let at = now();
-    let replaced = db
-        .write(move |connection| {
-            Ok(setting::put(
-                connection,
-                setting::RECOVERY_PASSPHRASE,
-                json!(hash),
-                at,
-            ))
-        })
-        .await??;
+    let replaced = dsql::begin(conn, async |tx| {
+        setting::put(tx, setting::RECOVERY_PASSPHRASE, json!(hash), at).await
+    })
+    .await?;
     if replaced {
         tracing::info!(target: events::AUTH_RECOVERY_REPLACED, user = by);
     } else {
@@ -81,15 +83,8 @@ pub(crate) async fn create(db: &Db, by: &str) -> Result<Mnemonic, Error> {
 /// # Errors
 ///
 /// The store.
-pub(crate) async fn remove(db: &Db, by: &str) -> Result<(), Error> {
-    let removed = db
-        .write(|connection| {
-            Ok(setting::db::delete(
-                connection,
-                setting::RECOVERY_PASSPHRASE,
-            )?)
-        })
-        .await?;
+pub(crate) async fn remove(conn: &mut Conn, by: &str) -> Result<(), Error> {
+    let removed = setting::db::delete(conn, setting::RECOVERY_PASSPHRASE).await?;
     if removed {
         tracing::info!(target: events::AUTH_RECOVERY_REMOVED, user = by);
     }

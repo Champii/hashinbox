@@ -84,7 +84,10 @@ async fn list(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<ListResponse>, Error> {
     scope::require!(session, "com.hashinbox.networks:read");
-    let networks = networks::overview(&state.container, &state.db).await?;
+    let networks = dsql::with_conn(&state.db, async |c| {
+        networks::overview(&state.container, c).await
+    })
+    .await?;
     let networks = networks.into_iter().map(Into::into).collect();
     let chains = state.chains.names();
     Ok(Json(ListResponse { networks, chains }))
@@ -183,7 +186,10 @@ async fn create(
     scope::require!(caller, "com.hashinbox.networks");
     let Json(request) = request?;
     let (container, db, chains) = (&state.container, &state.db, &state.chains);
-    let network = networks::create(container, db, chains, request.into()).await?;
+    let network = dsql::with_conn(db, async |c| {
+        networks::create(container, c, db, chains, request.into()).await
+    })
+    .await?;
     Ok((StatusCode::CREATED, Json((network, None).into())))
 }
 

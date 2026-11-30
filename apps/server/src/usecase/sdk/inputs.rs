@@ -16,13 +16,17 @@ impl InputStore for Stores {
                 .or_default()
                 .push(address.value.clone());
         }
-        Box::pin(self.db.read(move |connection| {
-            let mut inputs = Vec::new();
-            for (network, values) in &by_network {
-                let values: Vec<&str> = values.iter().map(String::as_str).collect();
-                inputs.extend(leg::db::find_unspent(connection, network, &values)?);
-            }
-            Ok(Inputs::from(inputs))
-        }))
+        Box::pin(async move {
+            let mut conn = self.db.conn().await?;
+            dsql::read(&mut conn, async |tx| {
+                let mut inputs = Vec::new();
+                for (network, values) in &by_network {
+                    let values: Vec<&str> = values.iter().map(String::as_str).collect();
+                    inputs.extend(leg::db::find_unspent(tx, network, &values).await?);
+                }
+                Ok(Inputs::from(inputs))
+            })
+            .await
+        })
     }
 }

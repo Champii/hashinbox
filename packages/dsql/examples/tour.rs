@@ -5,7 +5,7 @@ use std::{fmt, str::FromStr};
 
 use decimal::Decimal;
 use diesel::sql_types::{BigInt, Text};
-use dsql::{Conn, Json, Page, begin, prelude::*, read};
+use dsql::{Conn, Cursor, Json, Keyed, Page, Paged as _, begin, prelude::*, read};
 
 #[allow(missing_docs, reason = "diesel's generated schema")]
 mod schema {
@@ -32,6 +32,17 @@ dsql::text!(NoteId);
 impl fmt::Display for NoteId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// An id is a cursor as it is.
+impl Cursor for NoteId {
+    fn encode(&self) -> String {
+        self.0.clone()
+    }
+
+    fn decode(text: &str) -> Option<Self> {
+        Some(Self(text.to_owned()))
     }
 }
 
@@ -69,6 +80,15 @@ impl Note {
     fn priced(mut self, price: &str) -> Self {
         self.price = Some(price.parse().expect("a decimal"));
         self
+    }
+}
+
+/// Its place in the list: `(at, id)`.
+impl Keyed for Note {
+    type Key = (i64, NoteId);
+
+    fn key(&self) -> Self::Key {
+        (self.at, self.id.clone())
     }
 }
 
@@ -203,28 +223,27 @@ async fn main() -> anyhow::Result<()> {
         c.map(|note| note.tags.0)
     );
 
-    // 5. Keyset pages of 2.
-    let mut page = Page {
-        after: None,
-        limit: 2,
-    };
+    // 5. Keyset pages of 2, as an API pages: a cursor out, the same key back.
+    let mut cursor: Option<String> = None;
     loop {
-        let notes = find_page(&mut conn, page.clone()).await?;
+        let page = Page::parse(cursor.as_deref(), Some(2))?;
+        let notes = find_page(&mut conn, page).await?;
         println!(
-            "page: {:?}",
+            "page {cursor:?}: {:?}",
             notes.iter().map(|note| &note.id.0).collect::<Vec<_>>()
         );
-        let Some(last) = notes.last().filter(|_| notes.len() as i64 == page.limit) else {
+        cursor = notes.cursor(2);
+        if cursor.is_none() {
             break;
-        };
-        page.after = Some((last.at, last.id.clone()));
+        }
     }
 
     // 6. The backend's own SQL, behind one name.
     println!("tagged blue: {}", count_tagged(&mut conn, "blue").await?);
 
     // 7. Exact amounts: 0.1 + 0.2 is 0.3, not 0.30000000000000004.
-    let total = total_price(&mut conn).await?;
+    // A connection borrowed for one call, a plain async fn passed as it is.
+    let total = dsql::with_conn(&pool, total_price).await?;
     println!("total price: {total}");
     assert_eq!(total, "0.3".parse::<Decimal>()?);
 

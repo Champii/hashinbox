@@ -6,7 +6,6 @@
 //! timeout) is only logged (`rpc.http`).
 
 use super::schema::network_endpoint_failure;
-use crate::db::{Keyed, Page};
 use diesel::{prelude::*, sqlite::Sqlite};
 use serde::{Deserialize, Serialize};
 
@@ -70,9 +69,11 @@ collection! {
 }
 
 /// A record's key is its id.
-impl Keyed for EndpointFailure {
-    fn key(&self) -> String {
-        self.id.to_string()
+impl dsql::Keyed for EndpointFailure {
+    type Key = i64;
+
+    fn key(&self) -> i64 {
+        self.id
     }
 }
 
@@ -80,16 +81,14 @@ impl Keyed for EndpointFailure {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
+    use dsql::{Conn, Page, prelude::RunQueryDsl};
 
     /// Stores `failure`.
     ///
     /// # Errors
     ///
     /// When the write fails.
-    pub(crate) fn insert(
-        connection: &mut SqliteConnection,
-        failure: &EndpointFailure,
-    ) -> QueryResult<usize> {
+    pub(crate) async fn insert(conn: &mut Conn, failure: &EndpointFailure) -> QueryResult<usize> {
         diesel::insert_into(network_endpoint_failure::table)
             .values((
                 network_endpoint_failure::endpoint_id.eq(failure.endpoint_id),
@@ -97,12 +96,13 @@ pub(crate) mod db {
                 network_endpoint_failure::kind.eq(&failure.kind),
                 network_endpoint_failure::message.eq(&failure.message),
             ))
-            .execute(connection)
+            .execute(conn)
+            .await
     }
 
     /// A page of node `endpoint_id`'s records, newest first.
-    pub(crate) fn find_page(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_page(
+        conn: &mut Conn,
         endpoint_id: i64,
         page: Page<i64>,
     ) -> QueryResult<EndpointFailures> {
@@ -116,7 +116,8 @@ pub(crate) mod db {
             .order(network_endpoint_failure::id.desc())
             .limit(page.limit)
             .select(EndpointFailure::as_select())
-            .load(connection)
+            .load(conn)
+            .await
             .map(Into::into)
     }
 }

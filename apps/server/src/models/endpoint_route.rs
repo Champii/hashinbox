@@ -62,6 +62,7 @@ impl Routes {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
+    use dsql::{Conn, InsertAll as _, prelude::RunQueryDsl};
 
     /// Makes `routes` the stored ones of the network whose nodes are
     /// `endpoint_ids`.
@@ -69,24 +70,28 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When a write fails.
-    pub(crate) fn replace(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn replace(
+        conn: &mut Conn,
         endpoint_ids: &[i64],
         routes: &Routes,
     ) -> anyhow::Result<()> {
         diesel::delete(network_endpoint_route::table)
             .filter(network_endpoint_route::endpoint_id.eq_any(endpoint_ids))
-            .execute(connection)?;
-        for route in &routes.0 {
-            for id in &route.endpoint_ids {
-                diesel::insert_into(network_endpoint_route::table)
-                    .values((
-                        network_endpoint_route::endpoint_id.eq(id),
-                        network_endpoint_route::method.eq(&route.method),
-                    ))
-                    .execute(connection)?;
-            }
-        }
+            .execute(conn)
+            .await?;
+        let rows: Vec<_> = routes
+            .0
+            .iter()
+            .flat_map(|route| {
+                route.endpoint_ids.iter().map(|id| {
+                    (
+                        network_endpoint_route::endpoint_id.eq(*id),
+                        network_endpoint_route::method.eq(route.method.clone()),
+                    )
+                })
+            })
+            .collect();
+        network_endpoint_route::table.insert_all(conn, rows).await?;
         Ok(())
     }
 }

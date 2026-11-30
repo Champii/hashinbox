@@ -1,40 +1,24 @@
-//! The one SQLite file as one bounded pool ([`Db`]): the pragmas every
-//! connection runs, the read and write transactions, executing schemas, and
-//! keyset paging ([`Page`], [`Keyed`], [`Paged`]).
+//! The one SQLite file as one bounded pool ([`Db`], over `dsql`): the
+//! pragmas and SQL functions every connection has, and executing schemas.
 //! It knows no model, no schema and no queue; anything may use it.
 //!
-//! Diesel is synchronous: every operation runs on Tokio's blocking pool with
-//! one pooled connection, inside one transaction (`BEGIN IMMEDIATE` for
-//! writes). There are no migrations: a new file gets the schema once
+//! Code takes a connection ([`Db::conn`]) and runs `dsql`'s transactions on
+//! it. There are no migrations: a new file gets the schema once
 //! ([`Db::open_or_create`]).
 
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context as _, ensure};
-use diesel::{
-    connection::SimpleConnection as _,
-    prelude::*,
-    r2d2::{ConnectionManager, CustomizeConnection, Pool},
-};
+use diesel::{connection::SimpleConnection as _, prelude::*};
 
 /// How long a statement waits for another connection's lock.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The pragmas every connection runs when it opens.
-#[derive(Debug)]
-struct Pragmas;
-
-impl CustomizeConnection<SqliteConnection, diesel::r2d2::Error> for Pragmas {
-    fn on_acquire(&self, connection: &mut SqliteConnection) -> Result<(), diesel::r2d2::Error> {
-        connection
-            .batch_execute(&format!(
-                "PRAGMA busy_timeout = {}; PRAGMA journal_mode = WAL; \
-                 PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;",
-                BUSY_TIMEOUT.as_millis()
-            ))
-            .map_err(diesel::r2d2::Error::QueryError)?;
-        register(connection).map_err(diesel::r2d2::Error::QueryError)
-    }
+/// The server's own setup of every connection, after `dsql`'s
+/// (`busy_timeout`, WAL, foreign keys): its pragmas and SQL functions.
+fn on_connect(connection: &mut SqliteConnection) -> QueryResult<()> {
+    connection.batch_execute("PRAGMA synchronous = FULL; PRAGMA temp_store = MEMORY;")?;
+    register(connection)
 }
 
 diesel::define_sql_function! {
@@ -119,44 +103,17 @@ pub(crate) fn register(connection: &mut SqliteConnection) -> QueryResult<()> {
     )
 }
 
-/// What a list query reads: at most `limit` rows after key `after` in the
-/// list's order (from the first when `None`). Keyset, never `OFFSET`.
-#[derive(Clone, Debug)]
-pub(crate) struct Page<K> {
-    pub(crate) after: Option<K>,
-    pub(crate) limit: i64,
-}
-
-/// An item of a keyset-paged list: its key in the list's order, as the
-/// cursor names it.
-pub(crate) trait Keyed {
-    fn key(&self) -> String;
-}
-
-/// A page of keyed items: the cursor of the next page, `None` unless full.
-pub(crate) trait Paged {
-    fn cursor(&self, limit: i64) -> Option<String>;
-}
-
-impl<T: Keyed> Paged for [T] {
-    fn cursor(&self, limit: i64) -> Option<String> {
-        (i64::try_from(self.len()) == Ok(limit))
-            .then(|| self.last().map(Keyed::key))
-            .flatten()
-    }
-}
-
-/// A tag's key is itself.
-impl Keyed for String {
-    fn key(&self) -> String {
-        self.clone()
-    }
-}
-
 /// The one SQLite file's bounded pool. Clones share the pool.
 #[derive(Clone)]
 pub(crate) struct Db {
-    pool: Pool<ConnectionManager<SqliteConnection>>,
+    pool: dsql::Pool,
+}
+
+/// So `dsql::with_conn(&db, ..)` borrows from its pool.
+impl AsRef<dsql::Pool> for Db {
+    fn as_ref(&self) -> &dsql::Pool {
+        &self.pool
+    }
 }
 
 impl Db {
@@ -196,12 +153,11 @@ impl Db {
     fn open(path: &Path) -> anyhow::Result<Self> {
         let url = path.to_str().context("sqlite path is not UTF-8")?;
         let size = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 16));
-        let pool = Pool::builder()
-            .max_size(u32::try_from(size).unwrap_or(4))
-            .min_idle(Some(0))
-            .connection_customizer(Box::new(Pragmas))
-            .build(ConnectionManager::new(url))
-            .context("sqlite pool did not open")?;
+        let mut config = dsql::Config::new(url);
+        config.max_size = size;
+        config.busy_timeout = BUSY_TIMEOUT;
+        config.on_connect = Some(Arc::new(on_connect));
+        let pool = dsql::Pool::open(config).context("sqlite pool did not open")?;
         Ok(Self { pool })
     }
 
@@ -212,48 +168,26 @@ impl Db {
     ///
     /// When the schema or the rows do not apply.
     async fn migrate(&self) -> anyhow::Result<()> {
-        self.write(|connection| {
-            connection.batch_execute(include_str!("../init.sql"))?;
-            Ok(connection.batch_execute(include_str!("../seed.sql"))?)
+        use dsql::prelude::SimpleAsyncConnection as _;
+        let mut conn = self.conn().await?;
+        dsql::begin(&mut conn, async |tx| {
+            tx.batch_execute(include_str!("../init.sql")).await?;
+            tx.batch_execute(include_str!("../seed.sql")).await
         })
-        .await
+        .await?;
+        Ok(())
     }
 
-    /// Runs `work` in one `BEGIN IMMEDIATE` transaction on a blocking thread;
-    /// an error rolls it back. A commit error is not proof nothing landed.
+    /// A pooled connection: `dsql::begin` / `dsql::read` on it.
     ///
     /// # Errors
     ///
-    /// When no connection is lent, or `work` or the commit fails.
-    pub(crate) async fn write<T: Send + 'static>(
-        &self,
-        work: impl FnOnce(&mut SqliteConnection) -> anyhow::Result<T> + Send + 'static,
-    ) -> anyhow::Result<T> {
-        let pool = self.pool.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut connection = pool.get().context("sqlite could not lend a connection")?;
-            (*connection).immediate_transaction(work)
-        })
-        .await
-        .context("a storage write did not finish")?
-    }
-
-    /// Runs `work` in one read transaction (one snapshot) on a blocking thread.
-    ///
-    /// # Errors
-    ///
-    /// When no connection is lent, or `work` fails.
-    pub(crate) async fn read<T: Send + 'static>(
-        &self,
-        work: impl FnOnce(&mut SqliteConnection) -> anyhow::Result<T> + Send + 'static,
-    ) -> anyhow::Result<T> {
-        let pool = self.pool.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut connection = pool.get().context("sqlite could not lend a connection")?;
-            (*connection).transaction(work)
-        })
-        .await
-        .context("a storage read did not finish")?
+    /// When no connection is lent.
+    pub(crate) async fn conn(&self) -> anyhow::Result<dsql::Pooled> {
+        self.pool
+            .conn()
+            .await
+            .context("sqlite could not lend a connection")
     }
 }
 

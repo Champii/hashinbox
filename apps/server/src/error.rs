@@ -100,6 +100,16 @@ pub(crate) struct Error {
     pub(crate) metadata: BTreeMap<&'static str, String>,
 }
 
+/// Its message.
+impl std::fmt::Display for Error {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+/// So it travels inside an `anyhow::Error` and comes back whole.
+impl std::error::Error for Error {}
+
 impl Error {
     /// Malformed input.
     pub(crate) fn invalid_argument(message: impl Into<String>) -> Self {
@@ -198,6 +208,11 @@ impl From<crypto::Error> for Error {
 /// failure (a store, a node, generation) unavailable.
 impl From<anyhow::Error> for Error {
     fn from(error: anyhow::Error) -> Self {
+        // An `Error` carried through `anyhow` (`dsql::with_conn`) keeps its kind.
+        let error = match error.downcast::<Self>() {
+            Ok(error) => return error,
+            Err(error) => error,
+        };
         let message = format!("{error:#}");
         match error.downcast_ref::<base::WalletError>().map(|e| e.kind) {
             Some(base::WalletErrorKind::Unsupported) => Self::not_found(message),
@@ -209,6 +224,13 @@ impl From<anyhow::Error> for Error {
             _ if error.chain().any(is_timeout) => Self::deadline_exceeded(message),
             _ => Self::unavailable(message),
         }
+    }
+}
+
+/// A store failure: unavailable, as any other inside an `anyhow::Error`.
+impl From<diesel::result::Error> for Error {
+    fn from(error: diesel::result::Error) -> Self {
+        anyhow::Error::from(error).into()
     }
 }
 

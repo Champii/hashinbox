@@ -4,7 +4,7 @@
 //! pending transaction goes.
 
 use base::TransactionIndex;
-use diesel::SqliteConnection;
+use dsql::Conn;
 
 use crate::models::{
     transaction::{self, Transaction, TransactionId},
@@ -20,13 +20,13 @@ use crate::models::{
 /// [`transaction::Refused`] when a sender's index is not kept, or cannot
 /// spend what it takes beyond what is in flight (the caller's write must
 /// roll back); when a write fails.
-pub(crate) fn record(
-    connection: &mut SqliteConnection,
+pub(crate) async fn record(
+    conn: &mut Conn,
     pending: &mut Transaction,
     index: &TransactionIndex,
 ) -> anyhow::Result<()> {
-    transaction::db::save_pending(connection, pending, i64::try_from(tasks::now())?)?;
-    transaction_index::db::insert(connection, index)
+    transaction::db::save_pending(conn, pending, i64::try_from(tasks::now())?).await?;
+    transaction_index::db::insert(conn, index).await
 }
 
 /// Replaces pending `current` with `next`, watched by `index`, in the
@@ -37,14 +37,14 @@ pub(crate) fn record(
 /// # Errors
 ///
 /// As [`record`].
-pub(crate) fn replace(
-    connection: &mut SqliteConnection,
+pub(crate) async fn replace(
+    conn: &mut Conn,
     current: &TransactionId,
     next: &mut Transaction,
     index: &TransactionIndex,
 ) -> anyhow::Result<()> {
-    forget(connection, &[current], Why::Replaced)?;
-    record(connection, next, index)
+    forget(conn, &[current], Why::Replaced).await?;
+    record(conn, next, index).await
 }
 
 /// Undoes [`replace`] in the caller's write, `next` refused by every node:
@@ -54,15 +54,15 @@ pub(crate) fn replace(
 /// # Errors
 ///
 /// As [`record`].
-pub(crate) fn restore(
-    connection: &mut SqliteConnection,
+pub(crate) async fn restore(
+    conn: &mut Conn,
     current: &mut Transaction,
     next: &TransactionId,
 ) -> anyhow::Result<()> {
-    forget(connection, &[next], Why::Refused)?;
-    transaction_index::db::delete(connection, next)?;
+    forget(conn, &[next], Why::Refused).await?;
+    transaction_index::db::delete(conn, next).await?;
     // Kept before: its `broadcasted_at` stays.
-    transaction::db::save_pending(connection, current, i64::try_from(tasks::now())?)
+    transaction::db::save_pending(conn, current, i64::try_from(tasks::now())?).await
 }
 
 /// Forgets the pending transactions `ids` for `why`, a mined one kept: each
@@ -73,14 +73,14 @@ pub(crate) fn restore(
 /// # Errors
 ///
 /// When a write fails.
-pub(crate) fn forget(
-    connection: &mut SqliteConnection,
+pub(crate) async fn forget(
+    conn: &mut Conn,
     ids: &[impl AsRef<str>],
     why: Why,
 ) -> anyhow::Result<usize> {
-    let gone = transaction::db::delete_pending(connection, ids)?;
+    let gone = transaction::db::delete_pending(conn, ids).await?;
     if why != Why::Replaced {
-        transaction_index::db::give_up(connection, &gone, why.as_str())?;
+        transaction_index::db::give_up(conn, &gone, why.as_str()).await?;
     }
     Ok(gone.len())
 }

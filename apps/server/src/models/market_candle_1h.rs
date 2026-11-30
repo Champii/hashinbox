@@ -257,23 +257,22 @@ impl MarketCandles1hExchangeAssetMapCached {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
+    use dsql::{Conn, prelude::RunQueryDsl};
 
     /// Every candle of hour `start` (Unix seconds).
-    pub(crate) fn find_of_hour(
-        connection: &mut SqliteConnection,
-        start: i64,
-    ) -> QueryResult<MarketCandles1h> {
+    pub(crate) async fn find_of_hour(conn: &mut Conn, start: i64) -> QueryResult<MarketCandles1h> {
         market_candle_1h::table
             .filter(market_candle_1h::start.eq(start))
             .select(MarketCandle1h::as_select())
-            .load(connection)
+            .load(conn)
+            .await
             .map(MarketCandles1h::from)
     }
 
-    /// Market `market`'s candles of `asset` from hour `start` (Unix
-    /// seconds) on, oldest first.
-    pub(crate) fn find_of_market(
-        connection: &mut SqliteConnection,
+    /// Market `market`'s candles of `asset` from hour `start` (Unix seconds)
+    /// on, oldest first.
+    pub(crate) async fn find_of_market(
+        conn: &mut Conn,
         market: &str,
         asset: &str,
         start: i64,
@@ -284,29 +283,25 @@ pub(crate) mod db {
             .filter(market_candle_1h::start.ge(start))
             .order(market_candle_1h::start)
             .select(MarketCandle1h::as_select())
-            .load(connection)
+            .load(conn)
+            .await
             .map(MarketCandles1h::from)
     }
 
-    /// When market `market`'s last quote answered, Unix ms; `None`: no
-    /// candle kept.
-    pub(crate) fn find_last_at(
-        connection: &mut SqliteConnection,
-        market: &str,
-    ) -> QueryResult<Option<i64>> {
+    /// When market `market`'s last quote answered, Unix ms; `None`: no candle
+    /// kept.
+    pub(crate) async fn find_last_at(conn: &mut Conn, market: &str) -> QueryResult<Option<i64>> {
         market_candle_1h::table
             .filter(market_candle_1h::market.eq(market))
             .select(diesel::dsl::max(market_candle_1h::updated_at))
-            .first(connection)
+            .first(conn)
+            .await
     }
 
     /// Keeps `rows`, each replacing the one of its market, asset and hour
-    /// (SQLite takes no batch upsert from diesel: one statement each, in
-    /// the caller's transaction).
-    pub(crate) fn save(
-        connection: &mut SqliteConnection,
-        rows: &[MarketCandle1h],
-    ) -> QueryResult<()> {
+    /// (SQLite takes no batch upsert from diesel: one statement each, in the
+    /// caller's transaction).
+    pub(crate) async fn save(conn: &mut Conn, rows: &[MarketCandle1h]) -> QueryResult<()> {
         for row in rows {
             diesel::insert_into(market_candle_1h::table)
                 .values(row)
@@ -323,7 +318,8 @@ pub(crate) mod db {
                     market_candle_1h::close.eq(excluded(market_candle_1h::close)),
                     market_candle_1h::updated_at.eq(excluded(market_candle_1h::updated_at)),
                 ))
-                .execute(connection)?;
+                .execute(conn)
+                .await?;
         }
         Ok(())
     }

@@ -5,11 +5,10 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use dsql::Conn;
+
 use crate::error::Error;
-use crate::{
-    db::Db,
-    models::{block, leg, task, transaction, trigger, trigger_run, wallet, wallet_index},
-};
+use crate::models::{block, leg, task, transaction, trigger, trigger_run, wallet, wallet_index};
 
 /// How many hours a series covers, the current one last.
 const HOURS: usize = 24;
@@ -122,33 +121,33 @@ fn at<T>(hours: &mut [T], hour: i64) -> Option<&mut T> {
 /// # Errors
 ///
 /// Internal when the clock is before 1970; the read.
-pub(crate) async fn read(db: &Db) -> Result<Stats, Error> {
+pub(crate) async fn read(conn: &mut Conn) -> Result<Stats, Error> {
     let clock = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|error| Error::internal(error.to_string()))?
         .as_secs();
     let clock = i64::try_from(clock).map_err(|error| Error::internal(error.to_string()))?;
-    let stats = db.read(move |connection| {
+    let stats = dsql::read(conn, async |tx| {
         let count = |value: i64| u64::try_from(value).unwrap_or_default();
-        let blocks = block::db::count(connection)?;
-        let (transactions, reverted, pending) = transaction::db::count(connection)?;
-        let (triggers, enabled) = trigger::db::count(connection)?;
-        let jobs = Jobs::of(task::db::count_by_status(connection)?);
+        let blocks = block::db::count(tx).await?;
+        let (transactions, reverted, pending) = transaction::db::count(tx).await?;
+        let (triggers, enabled) = trigger::db::count(tx).await?;
+        let jobs = Jobs::of(task::db::count_by_status(tx).await?);
 
         // Chain time ends at the newest kept block: a skewed clock or a
         // lagging indexer leaves no empty hours.
-        let newest = block::db::find_newest_stamp(connection)?.unwrap_or(clock);
+        let newest = block::db::find_newest_stamp(tx).await?.unwrap_or(clock);
         let first = first_hour(newest);
         let mut chain = hours(first, |start| ChainHour {
             start,
             ..ChainHour::default()
         });
-        for (hour, n) in block::db::count_by_hour(connection, first)? {
+        for (hour, n) in block::db::count_by_hour(tx, first).await? {
             if let Some(one) = at(&mut chain, hour) {
                 one.blocks = count(n);
             }
         }
-        for (hour, n) in transaction::db::count_by_hour(connection, first)? {
+        for (hour, n) in transaction::db::count_by_hour(tx, first).await? {
             if let Some(one) = at(&mut chain, hour) {
                 one.transactions = count(n);
             }
@@ -159,7 +158,7 @@ pub(crate) async fn read(db: &Db) -> Result<Stats, Error> {
             start,
             ..ServerHour::default()
         });
-        for (hour, status, n) in task::db::count_finished_by_hour(connection, first)? {
+        for (hour, status, n) in task::db::count_finished_by_hour(tx, first).await? {
             if let Some(one) = at(&mut server, hour) {
                 match status {
                     2 => one.succeeded = count(n),
@@ -167,21 +166,21 @@ pub(crate) async fn read(db: &Db) -> Result<Stats, Error> {
                 }
             }
         }
-        for (hour, n) in trigger_run::db::count_by_hour(connection, first)? {
+        for (hour, n) in trigger_run::db::count_by_hour(tx, first).await? {
             if let Some(one) = at(&mut server, hour) {
                 one.runs = count(n);
             }
         }
 
-        Ok(Stats {
-            wallets: count(wallet::db::count_keyed(connection)?),
-            addresses: count(wallet_index::db::count_addresses(connection)?),
-            tags: count(wallet::db::count_tags(connection)?),
+        anyhow::Ok(Stats {
+            wallets: count(wallet::db::count_keyed(tx).await?),
+            addresses: count(wallet_index::db::count_addresses(tx).await?),
+            tags: count(wallet::db::count_tags(tx).await?),
             blocks: count(blocks),
             transactions: count(transactions),
             reverted: count(reverted),
             pending: count(pending),
-            movements: count(leg::db::count(connection)?),
+            movements: count(leg::db::count(tx).await?),
             triggers: count(triggers),
             enabled: count(enabled),
             jobs,

@@ -104,7 +104,7 @@ async fn read(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<StatsResponse>, Error> {
     scope::require!(session, "com.hashinbox.stats:read");
-    Ok(Json(stats::read(&state.db).await?.into()))
+    Ok(Json(dsql::with_conn(&state.db, stats::read).await?.into()))
 }
 
 impl From<stats::Stats> for StatsResponse {

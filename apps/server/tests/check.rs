@@ -32,9 +32,7 @@ use tasks::{
 };
 
 use super::{
-    storage::{
-        address, confirm, forget, look_for, looked_for, mined, raw, record, rows, send, watch,
-    },
+    storage::{address, confirm, forget, look_for, looked_for, mined, record, rows, send, watch},
     support::{
         db::seeded,
         scripted::{Script, container, network},
@@ -187,7 +185,7 @@ impl Fixture {
 
     /// What a payment leaves pending: transaction rows not mined, and
     /// transactions' legs not mined.
-    fn pending(&self) -> (i64, i64) {
+    async fn pending(&self) -> (i64, i64) {
         #[derive(diesel::QueryableByName)]
         struct Count {
             #[diesel(sql_type = diesel::sql_types::BigInt)]
@@ -195,34 +193,36 @@ impl Fixture {
             #[diesel(sql_type = diesel::sql_types::BigInt)]
             legs: i64,
         }
-        let count: Count = diesel::RunQueryDsl::get_result(
+        let count: Count = dsql::prelude::RunQueryDsl::get_result(
             diesel::sql_query(
                 r#"SELECT
                     (SELECT COUNT(*) FROM "transaction" WHERE block IS NULL) AS rows,
                     (SELECT COUNT(*) FROM leg
                      WHERE "transaction" IS NOT NULL AND position IS NULL) AS legs"#,
             ),
-            &mut raw(&self.directory),
+            &mut self.db.conn().await.unwrap(),
         )
+        .await
         .unwrap();
         (count.rows, count.legs)
     }
 
     /// How many legs the payment's versions (`s`, `s+`, …) hold, pending
     /// or mined.
-    fn held(&self) -> i64 {
+    async fn held(&self) -> i64 {
         #[derive(diesel::QueryableByName)]
         struct Count {
             #[diesel(sql_type = diesel::sql_types::BigInt)]
             held: i64,
         }
-        let count: Count = diesel::RunQueryDsl::get_result(
+        let count: Count = dsql::prelude::RunQueryDsl::get_result(
             diesel::sql_query(
                 r#"SELECT COUNT(*) AS held FROM leg
                 WHERE "transaction" LIKE 'bitcoin.regtest.s%'"#,
             ),
-            &mut raw(&self.directory),
+            &mut self.db.conn().await.unwrap(),
         )
+        .await
         .unwrap();
         count.held
     }
@@ -246,27 +246,22 @@ impl Fixture {
     /// Whether `txid` is still kept, pending or mined.
     async fn kept(&self, txid: &str) -> bool {
         let id = format!("bitcoin.regtest.{txid}");
-        self.db
-            .read(move |connection| {
-                Ok(crate::models::transaction::db::get(connection, &id)?.is_some())
-            })
+        let mut conn = self.db.conn().await.unwrap();
+        crate::models::transaction::db::get(&mut conn, &id)
             .await
             .unwrap()
+            .is_some()
     }
 
     /// alice's unspent coins, and what she can spend.
     async fn holds(&self) -> (usize, Decimal) {
         let unspent = self.storage.find_unspent(&[alice()]).await.unwrap().len();
-        let spendable = self
-            .db
-            .read(|connection| {
-                let id = "bitcoin.regtest.alice.native";
-                let indexes =
-                    crate::models::wallet_index::db::find_by_ids(connection, &network(), &[id], 1)?;
-                indexes[id].spendable()
-            })
+        let mut conn = self.db.conn().await.unwrap();
+        let id = "bitcoin.regtest.alice.native";
+        let indexes = crate::models::wallet_index::db::find_by_ids(&mut conn, &network(), &[id], 1)
             .await
             .unwrap();
+        let spendable = indexes[id].spendable().unwrap();
         (unspent, spendable)
     }
 
@@ -380,7 +375,11 @@ async fn an_expired_payment_with_bumps_off_ends_expired_and_leaves_nothing() {
     );
     assert!(fixture.sent().is_empty(), "not sent again");
     assert!(fixture.looked_for().await.is_empty());
-    assert_eq!(fixture.pending(), (0, 0), "no pending row, no pending leg");
+    assert_eq!(
+        fixture.pending().await,
+        (0, 0),
+        "no pending row, no pending leg"
+    );
     assert_eq!(
         fixture.ended().await,
         (
@@ -453,16 +452,13 @@ async fn a_payment_settled_through_the_confirmer_ends_by_its_outcome() {
 async fn a_settle_past_a_payment_counts_it_twice_until_its_job_ends() {
     let fixture = Fixture::new().await;
     let balances = async || {
-        let index = fixture
-            .db
-            .read(|connection| {
-                let id = "bitcoin.regtest.alice.native";
-                let mut indexes =
-                    crate::models::wallet_index::db::find_by_ids(connection, &network(), &[id], 5)?;
-                Ok(indexes.remove(id).unwrap())
-            })
-            .await
-            .unwrap();
+        let mut conn = fixture.db.conn().await.unwrap();
+        let id = "bitcoin.regtest.alice.native";
+        let mut indexes =
+            crate::models::wallet_index::db::find_by_ids(&mut conn, &network(), &[id], 5)
+                .await
+                .unwrap();
+        let index = indexes.remove(id).unwrap();
         let parse = |total: Option<String>| total.unwrap().parse::<Decimal>().unwrap();
         [
             parse(index.balance_confirmed),
@@ -492,7 +488,7 @@ async fn a_settle_past_a_payment_counts_it_twice_until_its_job_ends() {
         "s's 4 and fee 1 counted twice: in the settle and held"
     );
     assert_eq!(pending, Decimal::from(0), "the legs subtract too");
-    assert_eq!(fixture.pending(), (1, 2), "s pending, its two legs");
+    assert_eq!(fixture.pending().await, (1, 2), "s pending, its two legs");
 
     fixture.settle(false).await;
     assert_eq!(fixture.check().await, Ack::Done);
@@ -501,8 +497,12 @@ async fn a_settle_past_a_payment_counts_it_twice_until_its_job_ends() {
         [5, 5, 5].map(Decimal::from),
         "counted once"
     );
-    assert_eq!(fixture.pending(), (0, 0), "no pending row, no pending leg");
-    assert_eq!(fixture.held(), 0);
+    assert_eq!(
+        fixture.pending().await,
+        (0, 0),
+        "no pending row, no pending leg"
+    );
+    assert_eq!(fixture.held().await, 0);
     assert!(
         fixture.looked_for().await.is_empty(),
         "no transaction index"
@@ -678,7 +678,11 @@ async fn a_cancel_landing_final_fails_cancelled_and_releases_the_payment() {
         Decimal::from(8),
         "back to the full balance less the fee mined"
     );
-    assert_eq!(fixture.pending(), (0, 0), "no pending row, no pending leg");
+    assert_eq!(
+        fixture.pending().await,
+        (0, 0),
+        "no pending row, no pending leg"
+    );
     assert!(fixture.looked_for().await.is_empty(), "every index deleted");
     assert_eq!(
         fixture.ended().await,
@@ -700,7 +704,7 @@ async fn a_payment_landing_while_its_cancel_is_in_flight_is_done() {
     assert_eq!(fixture.check().await, Ack::Done);
     assert!(!fixture.kept("sx").await, "the cancel, pending, deleted");
     assert_eq!(fixture.holds().await, (0, Decimal::from(5)));
-    assert_eq!(fixture.pending(), (0, 0));
+    assert_eq!(fixture.pending().await, (0, 0));
     assert!(fixture.looked_for().await.is_empty());
     assert_eq!(fixture.ended().await.0, Some(Outcome::Final));
 }
@@ -721,11 +725,11 @@ async fn a_payment_mined_above_the_final_block_waits_and_a_reorg_sends_it_again_
         .await
         .unwrap();
     assert_eq!(
-        rows(&fixture.directory, "s"),
+        rows(&fixture.directory, "s").await,
         (vec![None], vec![None, None]),
         "pending again, its legs too"
     );
-    assert_eq!(fixture.pending(), (1, 2), "its spend and fee held");
+    assert_eq!(fixture.pending().await, (1, 2), "its spend and fee held");
     assert_eq!(fixture.holds().await, (0, Decimal::from(5)), "unchanged");
     assert!(matches!(fixture.check().await, Ack::Again(_, None)));
     assert_eq!(fixture.sent(), [b"s".to_vec()], "the same bytes again");
@@ -736,13 +740,13 @@ async fn a_payment_mined_above_the_final_block_waits_and_a_reorg_sends_it_again_
     BlockStore::insert(&fixture.storage, &run(&network, vec![fork]))
         .await
         .unwrap();
-    assert_eq!(fixture.pending(), (0, 0));
-    assert_eq!(fixture.held(), 2, "mined, its legs still held");
+    assert_eq!(fixture.pending().await, (0, 0));
+    assert_eq!(fixture.held().await, 2, "mined, its legs still held");
     assert!(matches!(fixture.check().await, Ack::Again(_, None)));
     confirm(&fixture.db, 2).await;
     assert_eq!(fixture.check().await, Ack::Done);
     assert_eq!(fixture.holds().await, (0, Decimal::from(5)), "spent once");
-    assert_eq!(fixture.pending(), (0, 0));
+    assert_eq!(fixture.pending().await, (0, 0));
     assert!(fixture.kept("s").await, "mined");
     assert!(fixture.looked_for().await.is_empty());
 }
@@ -811,7 +815,7 @@ async fn a_replaced_version_found_final_is_done_and_the_current_one_forgotten() 
     assert!(fixture.kept("s").await, "mined");
     assert!(!fixture.kept("s+").await);
     assert_eq!(fixture.holds().await, (0, Decimal::from(5)));
-    assert_eq!(fixture.pending(), (0, 0));
+    assert_eq!(fixture.pending().await, (0, 0));
     assert!(fixture.looked_for().await.is_empty(), "every index deleted");
 }
 
@@ -853,7 +857,11 @@ async fn an_expired_payment_is_dropped_signed_anew_and_its_new_version_found_fin
         [("s+".to_owned(), IndexState::Indexing)],
         "the expired one's index dropped"
     );
-    assert_eq!(fixture.pending(), (1, 2), "only the new version pending");
+    assert_eq!(
+        fixture.pending().await,
+        (1, 2),
+        "only the new version pending"
+    );
     assert_eq!(
         fixture.progress().await,
         ("s+".to_owned(), vec!["s".to_owned()], 1)
@@ -882,7 +890,11 @@ async fn an_expired_payment_at_max_bumps_ends_expired_and_leaves_nothing() {
         (1, Decimal::from(10)),
         "spend released"
     );
-    assert_eq!(fixture.pending(), (0, 0), "no pending row, no pending leg");
+    assert_eq!(
+        fixture.pending().await,
+        (0, 0),
+        "no pending row, no pending leg"
+    );
     assert!(fixture.looked_for().await.is_empty(), "no index");
     assert_eq!(
         fixture.ended().await,

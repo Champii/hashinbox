@@ -5,8 +5,8 @@
 //! `crate::usecase::sdk` and `crate::usecase::tasks`.
 //!
 //! Each file reads top to bottom: the structs a model embeds, the model and
-//! its constructors, its collection, then `db`, the table's statements
-//! (`wallet::db::get_by_id(connection, id)`). A model names no HTTP
+//! its constructors, its collection, then `db`, the table's statements, async
+//! (`wallet::db::find(conn, id).await`). A model names no HTTP
 //! framework and no chain. A statement's first parameter is the connection
 //! it runs on; the caller owns the transaction. Rows hold what the file holds (SQLite's
 //! signed integers, exact amount text, raw hash bytes); conversions that can

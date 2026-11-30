@@ -2,6 +2,7 @@
 //! block's kept transactions, in block order. Only transactions of indexed
 //! addresses are kept.
 
+use dsql::Paged as _;
 use std::sync::Arc;
 
 use axum::{
@@ -14,12 +15,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use crate::models::Session;
 
 use super::network_blocks::BlockPath;
-use crate::{
-    api::AppState,
-    db::Paged as _,
-    models::transaction::{self, Transaction},
-    usecase::networks,
-};
+use crate::{api::AppState, models::transaction::Transaction, usecase::networks};
 use crate::{api::IndexParams, error::Error};
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
@@ -64,10 +60,12 @@ async fn list(
     scope::require!(session, "com.hashinbox.networks.transactions:read");
     let Query(index) = index?;
     let (network, position) = path.at()?;
-    let page = index.page("transactions", transaction::parse_key)?;
+    let page = index.page("transactions")?;
     let limit = page.limit;
-    let transactions = networks::block_transactions_page(&state.db, network, position, page);
-    let transactions = transactions.await?;
+    let transactions = dsql::with_conn(&state.db, async |c| {
+        networks::block_transactions_page(c, network, position, page).await
+    })
+    .await?;
     Ok(Json(ListResponse {
         next_cursor: transactions.cursor(limit),
         transactions,

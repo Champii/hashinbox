@@ -209,7 +209,9 @@ impl Addressed for Wallet {
 }
 
 /// Its id.
-impl crate::db::Keyed for Wallet {
+impl dsql::Keyed for Wallet {
+    type Key = String;
+
     fn key(&self) -> String {
         self.id.clone().into()
     }
@@ -230,14 +232,12 @@ pub(crate) mod db {
         sql_types::{BigInt, Binary, Bool, Nullable, Text},
         sqlite::Sqlite,
     };
+    use dsql::{Conn, Page, prelude::RunQueryDsl};
 
     use super::{Json, Secret, Wallet, WalletId, is_tag};
-    use crate::{
-        db::Page,
-        models::{
-            schema::wallet,
-            wallet_index::{WalletIndex, db::IndexRow},
-        },
+    use crate::models::{
+        schema::wallet,
+        wallet_index::{WalletIndex, db::IndexRow},
     };
 
     /// One `wallet` row: a [`Wallet`] with its key, without its indexes.
@@ -319,20 +319,20 @@ pub(crate) mod db {
         }
     }
 
-    /// Wallet `id`, if kept, with its indexes measured against their
-    /// network's `network` row, in one query. Never its key.
+    /// Wallet `id`, if kept, with its indexes measured against their network's
+    /// `network` row, in one query. Never its key.
     ///
     /// # Errors
     ///
     /// When the read fails or a stored value does not decode.
-    pub(crate) fn find(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find(
+        conn: &mut Conn,
         id: impl AsRef<str>,
     ) -> anyhow::Result<Option<Wallet>> {
         let id = id.as_ref();
         // Wallet `?1` with its indexes (as `wallet_index_with_balance` reads
         // them) as one JSON object by asset. No key is read.
-        diesel::sql_query(
+        let row: Option<AtTip> = diesel::sql_query(
             r#"
             SELECT
                 w.id,
@@ -374,24 +374,24 @@ pub(crate) mod db {
             WHERE w.id = ?1"#,
         )
         .bind::<Text, _>(id)
-        .get_result::<AtTip>(connection)
-        .optional()?
-        .map(Wallet::try_from)
-        .transpose()
+        .get_result(conn)
+        .await
+        .optional()?;
+        row.map(Wallet::try_from).transpose()
     }
 
-    /// At most `page.limit` wallets with an id after `page.after` when
-    /// given, by id, each as [`find`], in one query.
+    /// At most `page.limit` wallets with an id after `page.after` when given,
+    /// by id, each as [`find`], in one query.
     ///
     /// # Errors
     ///
     /// As [`find`].
-    pub(crate) fn find_page(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_page(
+        conn: &mut Conn,
         page: Page<String>,
     ) -> anyhow::Result<Vec<Wallet>> {
         // As in [`find`], for at most `?2` wallets with an id after `?1`, by id.
-        diesel::sql_query(
+        let rows: Vec<AtTip> = diesel::sql_query(
             r#"
             SELECT
                 w.id,
@@ -436,17 +436,16 @@ pub(crate) mod db {
         )
         .bind::<Text, _>(page.after.unwrap_or_default())
         .bind::<BigInt, _>(page.limit)
-        .load::<AtTip>(connection)?
-        .into_iter()
-        .map(Wallet::try_from)
-        .collect()
+        .load(conn)
+        .await?;
+        rows.into_iter().map(Wallet::try_from).collect()
     }
 
-    /// Keeps `wallet` without its tags: a new row, or, for a kept row, its
-    /// key if it was watch-only and its `external_id` if it had none (its
-    /// tags and indexes stay); a kept key or `external_id` stays.
-    /// Whether the row is new.
-    pub(crate) fn insert(connection: &mut SqliteConnection, wallet: &Wallet) -> QueryResult<bool> {
+    /// Keeps `wallet` without its tags: a new row, or, for a kept row, its key
+    /// if it was watch-only and its `external_id` if it had none (its tags and
+    /// indexes stay); a kept key or `external_id` stays. Whether the row is
+    /// new.
+    pub(crate) async fn insert(conn: &mut Conn, wallet: &Wallet) -> QueryResult<bool> {
         let secret = wallet.secret.0.as_ref().map(|key| key.as_bytes());
         // A new row; nothing when its id is kept.
         let created = diesel::sql_query(
@@ -470,7 +469,8 @@ pub(crate) mod db {
         .bind::<Nullable<Text>, _>(wallet.curve.as_deref())
         .bind::<Nullable<Binary>, _>(secret)
         .bind::<Nullable<Text>, _>(wallet.external_id.as_deref())
-        .execute(connection)?
+        .execute(conn)
+        .await?
             > 0;
         if !created {
             // The key `?2`, `?3` (if any) of kept watch-only row `?1`; a kept key
@@ -487,7 +487,8 @@ pub(crate) mod db {
             .bind::<Text, _>(&wallet.id)
             .bind::<Nullable<Text>, _>(wallet.curve.as_deref())
             .bind::<Nullable<Binary>, _>(secret)
-            .execute(connection)?;
+            .execute(conn)
+            .await?;
             // The external id `?2` (if any) of kept row `?1` that has none; a
             // kept one stays.
             diesel::sql_query(
@@ -500,25 +501,27 @@ pub(crate) mod db {
             )
             .bind::<Text, _>(&wallet.id)
             .bind::<Nullable<Text>, _>(wallet.external_id.as_deref())
-            .execute(connection)?;
+            .execute(conn)
+            .await?;
         }
         Ok(created)
     }
 
-    /// The signer of wallet `id`; `None` when no such wallet is kept or it
-    /// is watch-only.
+    /// The signer of wallet `id`; `None` when no such wallet is kept or it is
+    /// watch-only.
     ///
     /// # Errors
     ///
     /// When the database fails or the stored curve is unknown.
-    pub(crate) fn find_signer(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_signer(
+        conn: &mut Conn,
         id: &WalletId,
     ) -> anyhow::Result<Option<base::Signer>> {
         let row = wallet::table
             .find(id.as_ref())
             .select(Row::as_select())
-            .first(connection)
+            .first(conn)
+            .await
             .optional()?;
         Ok(row
             .map(Wallet::from)
@@ -528,24 +531,23 @@ pub(crate) mod db {
     }
 
     /// Whether wallet `id` is kept with its key.
-    pub(crate) fn is_keyed(
-        connection: &mut SqliteConnection,
-        id: impl AsRef<str>,
-    ) -> QueryResult<bool> {
+    pub(crate) async fn is_keyed(conn: &mut Conn, id: impl AsRef<str>) -> QueryResult<bool> {
         diesel::select(diesel::dsl::exists(
             wallet::table
                 .find(id.as_ref())
                 .filter(wallet::secret.is_not_null()),
         ))
-        .get_result(connection)
+        .get_result(conn)
+        .await
     }
 
     /// How many wallets of every network keep their key.
-    pub(crate) fn count_keyed(connection: &mut SqliteConnection) -> QueryResult<i64> {
+    pub(crate) async fn count_keyed(conn: &mut Conn) -> QueryResult<i64> {
         wallet::table
             .filter(wallet::secret.is_not_null())
             .count()
-            .get_result(connection)
+            .get_result(conn)
+            .await
     }
 
     /// A tag in use.
@@ -555,10 +557,10 @@ pub(crate) mod db {
         tag: String,
     }
 
-    /// At most `page.limit` tags in use on any wallet after `page.after`
-    /// when given, sorted, each once. Reads only the tags (their index).
-    pub(crate) fn find_tags_page(
-        connection: &mut SqliteConnection,
+    /// At most `page.limit` tags in use on any wallet after `page.after` when
+    /// given, sorted, each once. Reads only the tags (their index).
+    pub(crate) async fn find_tags_page(
+        conn: &mut Conn,
         page: Page<String>,
     ) -> QueryResult<Vec<String>> {
         let rows: Vec<InUse> = diesel::sql_query(
@@ -572,15 +574,17 @@ pub(crate) mod db {
         )
         .bind::<Text, _>(page.after.unwrap_or_default())
         .bind::<BigInt, _>(page.limit)
-        .load(connection)?;
+        .load(conn)
+        .await?;
         Ok(rows.into_iter().map(|row| row.tag).collect())
     }
 
     /// How many tags every wallet carries, summed.
-    pub(crate) fn count_tags(connection: &mut SqliteConnection) -> QueryResult<i64> {
+    pub(crate) async fn count_tags(conn: &mut Conn) -> QueryResult<i64> {
         wallet::table
             .select(sql::<BigInt>("COALESCE(SUM(json_array_length(tags)), 0)"))
-            .get_result(connection)
+            .get_result(conn)
+            .await
     }
 
     /// Adds (`add`) or removes `tag` on wallet `id`; `None` when no such
@@ -589,8 +593,8 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When `tag` is not [`is_tag`], or the read or write fails.
-    pub(crate) fn set_tag(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn set_tag(
+        conn: &mut Conn,
         id: impl AsRef<str>,
         tag: &str,
         add: bool,
@@ -600,7 +604,8 @@ pub(crate) mod db {
         let Some(Json(mut tags)) = wallet::table
             .find(id)
             .select(wallet::tags)
-            .first::<Json<std::collections::BTreeSet<String>>>(connection)
+            .first::<Json<BTreeSet<String>>>(conn)
+            .await
             .optional()?
         else {
             return Ok(None);
@@ -613,7 +618,8 @@ pub(crate) mod db {
         if changed {
             diesel::update(wallet::table.find(id))
                 .set(wallet::tags.eq(Json(tags)))
-                .execute(connection)?;
+                .execute(conn)
+                .await?;
         }
         Ok(Some(changed))
     }

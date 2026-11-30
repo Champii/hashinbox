@@ -21,19 +21,20 @@ pub(crate) struct EndpointStats {
 /// The `network_endpoint_stats` table's statements.
 pub(crate) mod db {
     use diesel::prelude::*;
+    use dsql::{Conn, prelude::RunQueryDsl};
 
     use crate::models::schema::network_endpoint_stats::dsl::{
         calls, failed_calls, network_endpoint_stats, updated_at,
     };
 
-    /// Counts one call of node `endpoint_id` at `at` (Unix ms), `failed`
-    /// or not. A node no longer stored has no row: nothing.
+    /// Counts one call of node `endpoint_id` at `at` (Unix ms), `failed` or
+    /// not. A node no longer stored has no row: nothing.
     ///
     /// # Errors
     ///
     /// The write.
-    pub(crate) fn add_call(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn add_call(
+        conn: &mut Conn,
         endpoint_id: i64,
         failed: bool,
         at: i64,
@@ -44,6 +45,7 @@ pub(crate) mod db {
                 failed_calls.eq(failed_calls + i64::from(failed)),
                 updated_at.eq(at),
             ))
-            .execute(connection)
+            .execute(conn)
+            .await
     }
 }

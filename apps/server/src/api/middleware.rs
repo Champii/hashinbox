@@ -37,7 +37,11 @@ pub(crate) async fn authenticate(
     next: Next,
 ) -> Result<Response, Error> {
     if let Some(token) = token_of(&request)? {
-        let mut caller = usecase::sessions::authenticate(&state.db, &token, usecase::now()).await?;
+        // Its own connection, given back before the handler takes one.
+        let mut caller = dsql::with_conn(&state.db, async |c| {
+            usecase::sessions::authenticate(c, &token, usecase::now()).await
+        })
+        .await?;
         caller.session.scopes = auth::expanded(&caller.session.scopes);
         request.extensions_mut().insert(caller);
     }

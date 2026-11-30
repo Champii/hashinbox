@@ -169,7 +169,11 @@ async fn create(
         scopes: request.scopes,
         ttl: request.ttl,
     };
-    let (issued, user) = sessions::login(&state.db, login).await?;
+    let claim = dsql::with_conn(&state.db, async |c| sessions::claim(c, &login).await).await?;
+    // The hash check holds no connection.
+    let proven = claim.check(&login).await?;
+    let (issued, user) =
+        dsql::with_conn(&state.db, async |c| sessions::login(c, proven, login).await).await?;
     Ok((
         StatusCode::CREATED,
         Json(CreateResponse::new(issued, Some(user))),
@@ -281,7 +285,10 @@ async fn delete(
 ) -> Result<StatusCode, Error> {
     let Query(query) = query?;
     if query.all {
-        sessions::invalidate_issuer(&state.db, &caller.user, &caller.session).await?;
+        dsql::with_conn(&state.db, async |c| {
+            sessions::invalidate_issuer(c, &caller.user, &caller.session).await
+        })
+        .await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }

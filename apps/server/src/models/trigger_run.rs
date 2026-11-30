@@ -85,35 +85,34 @@ impl Run {
 }
 
 /// Its start.
-impl crate::db::Keyed for Run {
-    fn key(&self) -> String {
-        self.started_at.to_string()
+impl dsql::Keyed for Run {
+    type Key = i64;
+
+    fn key(&self) -> i64 {
+        self.started_at
     }
 }
 
 /// Its start.
-impl crate::db::Keyed for TriggerRun {
-    fn key(&self) -> String {
-        self.started_at.to_string()
+impl dsql::Keyed for TriggerRun {
+    type Key = i64;
+
+    fn key(&self) -> i64 {
+        self.started_at
     }
 }
 
 /// The `trigger_run` table's statements.
 pub(crate) mod db {
     use diesel::prelude::*;
+    use dsql::{Conn, Page, prelude::RunQueryDsl};
 
     use super::{Run, RunJob, TriggerRun};
-    use crate::{
-        db::Page,
-        models::schema::{trigger_run, triggers},
-    };
+    use crate::models::schema::{trigger_run, triggers};
 
-    /// How many runs started in each hour from `since` (Unix seconds) on,
-    /// as (hour, count); hour 0 starts at `since`.
-    pub(crate) fn count_by_hour(
-        connection: &mut SqliteConnection,
-        since: i64,
-    ) -> QueryResult<Vec<(i64, i64)>> {
+    /// How many runs started in each hour from `since` (Unix seconds) on, as
+    /// (hour, count); hour 0 starts at `since`.
+    pub(crate) async fn count_by_hour(conn: &mut Conn, since: i64) -> QueryResult<Vec<(i64, i64)>> {
         use diesel::{dsl::sql, sql_types::BigInt};
         trigger_run::table
             .filter(trigger_run::started_at.ge(since * 1_000))
@@ -124,32 +123,32 @@ pub(crate) mod db {
                     .sql(") / 3600 AS hour"),
                 diesel::dsl::count_star(),
             ))
-            .load(connection)
+            .load(conn)
+            .await
     }
 
     /// Stores `run` as its trigger's latest.
     ///
     /// # Errors
     ///
-    /// When its trigger is unknown, its trigger already started a run at
-    /// the same time, or the write fails.
-    pub(crate) fn insert(
-        connection: &mut SqliteConnection,
-        run: &TriggerRun,
-    ) -> QueryResult<usize> {
+    /// When its trigger is unknown, its trigger already started a run at the
+    /// same time, or the write fails.
+    pub(crate) async fn insert(conn: &mut Conn, run: &TriggerRun) -> QueryResult<usize> {
         diesel::insert_into(trigger_run::table)
             .values(run)
-            .execute(connection)?;
+            .execute(conn)
+            .await?;
         diesel::update(triggers::table.find(&run.trigger))
             .set(triggers::last_run.eq(&run.id))
-            .execute(connection)
+            .execute(conn)
+            .await
     }
 
     /// At most `page.limit` runs of `trigger`, latest first, started before
     /// `page.after` when given, each with its send jobs still kept
     /// (`trigger_run_with_jobs`), in one query.
-    pub(crate) fn find_page(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_page(
+        conn: &mut Conn,
         trigger: &str,
         page: Page<i64>,
     ) -> QueryResult<Vec<Run>> {
@@ -184,7 +183,8 @@ pub(crate) mod db {
         .bind::<Text, _>(trigger)
         .bind::<BigInt, _>(page.after.unwrap_or(i64::MAX))
         .bind::<BigInt, _>(page.limit)
-        .load(connection)?;
+        .load(conn)
+        .await?;
         let mut runs: Vec<Run> = Vec::new();
         for row in rows {
             if runs

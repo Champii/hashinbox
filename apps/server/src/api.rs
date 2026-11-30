@@ -19,7 +19,7 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use utoipa::IntoParams;
 
-use crate::{db::Page, error::Error};
+use crate::error::Error;
 pub(crate) use state::AppState;
 
 /// The document root: title, version, description and servers. Title and
@@ -145,27 +145,14 @@ pub(crate) struct IndexParams {
 }
 
 impl IndexParams {
-    /// The page these ask for: `limit` (default 100) checked, `cursor` read
-    /// by `parse`; a 400 named after the list's `name` otherwise.
-    pub(crate) fn page<K>(
-        &self,
-        name: &str,
-        parse: impl FnOnce(&str) -> Option<K>,
-    ) -> Result<Page<K>, Error> {
-        let limit = self.limit.unwrap_or(100);
-        if !(1..=500).contains(&limit) {
-            return Err(Error::invalid_argument(format!(
-                "{name} limit must be between 1 and 500"
-            )));
-        }
-        let after = self
-            .cursor
-            .as_deref()
-            .map(|cursor| {
-                parse(cursor)
-                    .ok_or_else(|| Error::invalid_argument(format!("{name} cursor is invalid")))
+    /// The page these ask for ([`dsql::Page::parse`]); a 400 named after
+    /// the list's `name` otherwise.
+    pub(crate) fn page<K: dsql::Cursor>(&self, name: &str) -> Result<dsql::Page<K>, Error> {
+        dsql::Page::parse(self.cursor.as_deref(), self.limit).map_err(|error| {
+            Error::invalid_argument(match error {
+                dsql::PageError::Limit => format!("{name} limit must be between 1 and 500"),
+                dsql::PageError::Cursor => format!("{name} cursor is invalid"),
             })
-            .transpose()?;
-        Ok(Page { after, limit })
+        })
     }
 }

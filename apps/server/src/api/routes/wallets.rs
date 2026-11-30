@@ -4,6 +4,7 @@
 //! their balances, progress and legs. The answer is the model
 //! (`models::Wallet`) as read at the indexers' tips.
 
+use dsql::Paged as _;
 use std::sync::Arc;
 
 use axum::{
@@ -23,7 +24,6 @@ use crate::models::Session;
 
 use crate::{
     api::{AppState, IndexParams, create_status},
-    db::Paged as _,
     error::Error,
     models::{Wallet, wallet::WalletId},
     usecase::wallets::{self, NewWallet},
@@ -123,7 +123,10 @@ async fn create(
     scope::require!(caller, "com.hashinbox.wallets");
     let Json(request) = request?;
     let new = request.wallet()?;
-    let (created, wallet) = wallets::create(&state.container, &state.db, new).await?;
+    let (created, wallet) = dsql::with_conn(&state.db, async |c| {
+        wallets::create(&state.container, c, new).await
+    })
+    .await?;
     Ok((create_status(created), Json(wallet)))
 }
 
@@ -164,9 +167,9 @@ async fn list(
 ) -> Result<Json<ListResponse>, Error> {
     scope::require!(session, "com.hashinbox.wallets:read");
     let Query(index) = index?;
-    let page = index.page("wallet list", |cursor| Some(cursor.to_owned()))?;
+    let page = index.page("wallet list")?;
     let limit = page.limit;
-    let wallets = wallets::list_page(&state.db, page).await?;
+    let wallets = dsql::with_conn(&state.db, async |c| wallets::list_page(c, page).await).await?;
     Ok(Json(ListResponse {
         next_cursor: wallets.cursor(limit),
         wallets,
@@ -206,5 +209,10 @@ async fn read(
 ) -> Result<Json<Wallet>, Error> {
     scope::require!(session, "com.hashinbox.wallets[{id}]:read", id = path.id);
     let id = WalletId::parse(&path.id)?;
-    Ok(Json(wallets::read(&state.container, &state.db, &id).await?))
+    Ok(Json(
+        dsql::with_conn(&state.db, async |c| {
+            wallets::read(&state.container, c, &id).await
+        })
+        .await?,
+    ))
 }

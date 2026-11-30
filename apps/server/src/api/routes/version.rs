@@ -47,10 +47,11 @@ struct ReadResponse {
     tag = "health"
 )]
 async fn read(State(state): State<Arc<AppState>>) -> Result<Json<ReadResponse>, Error> {
-    let root_exists = users::root_exists(&state.db, &state.root_exists).await?;
+    let mut conn = state.db.conn().await?;
+    let root_exists = users::root_exists(&mut conn, &state.root_exists).await?;
     Ok(Json(ReadResponse {
         version: VERSION.to_owned(),
         missing_root: (!root_exists).then_some(true),
-        settings: settings::public(&state.db).await?,
+        settings: settings::public(&mut conn).await?,
     }))
 }

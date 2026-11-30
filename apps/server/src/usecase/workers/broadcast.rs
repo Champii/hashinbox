@@ -70,7 +70,7 @@ use base::{
     Tracking, TransactionError, TransactionErrorKind, TransactionIndex, TransactionIndexTarget,
     TransactionStatus, Transfer, WalletError, WalletErrorKind, WalletFactory,
 };
-use diesel::SqliteConnection;
+use dsql::Conn;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tasks::{Ack, Context, Job, Policy, Topic, Worker, millis};
@@ -315,8 +315,8 @@ impl Broadcast {
             reason: None,
         };
         let mut pending = Transaction::try_from(&signed)?;
-        let recorded = self.record(task, progress.clone(), move |connection| {
-            transaction_indexes::record(connection, &mut pending, &index)
+        let recorded = self.record(task, progress.clone(), async |tx| {
+            transaction_indexes::record(tx, &mut pending, &index).await
         });
         if let Err(refused) = recorded.await? {
             return Err(Stop::Fail(refused.to_string()));
@@ -333,9 +333,7 @@ impl Broadcast {
     async fn keyed(&self, sender: &Address) -> anyhow::Result<(Arc<dyn WalletFactory>, Signer)> {
         let factory = self.container.service(sender)?.wallets.factory.clone();
         let id = WalletId::of(sender)?;
-        let signer = self
-            .db
-            .read(move |connection| wallet::db::find_signer(connection, &id))
+        let signer = dsql::with_conn(&self.db, async |c| wallet::db::find_signer(c, &id).await)
             .await?
             .ok_or_else(|| {
                 WalletError::new(
@@ -393,7 +391,7 @@ impl Broadcast {
         &self,
         task: &mut Context<'_, SendIntent, Progress>,
         progress: Progress,
-        write: impl FnOnce(&mut SqliteConnection) -> anyhow::Result<()> + Send + 'static,
+        write: impl AsyncFnOnce(&mut Conn) -> anyhow::Result<()>,
     ) -> anyhow::Result<Result<(), transaction::Refused>> {
         let job = task.job();
         let row = Row::try_from(&Job {
@@ -402,18 +400,18 @@ impl Broadcast {
         })?;
         let (id, attempt) = (int(job.id.0)?, i32::try_from(job.attempts)?);
         let now = i64::try_from(tasks::now())?;
-        let recorded = self
-            .db
-            .write(move |connection| {
-                // A refusal rolls the write back: nothing recorded.
-                write(connection)?;
-                ensure!(
-                    task::db::update(connection, id, attempt, &row, now)?,
-                    "the run has ended"
-                );
-                Ok(())
-            })
-            .await;
+        let mut conn = self.db.conn().await?;
+        let recorded = dsql::begin(&mut conn, async |tx| {
+            // A refusal rolls the write back: nothing recorded.
+            write(tx).await?;
+            ensure!(
+                task::db::update(tx, id, attempt, &row, now).await?,
+                "the run has ended"
+            );
+            Ok(())
+        })
+        .await;
+        drop(conn);
         if let Err(error) = recorded {
             return error.downcast::<transaction::Refused>().map(Err);
         }
@@ -458,24 +456,23 @@ impl Broadcast {
         tracking: Tracking,
     ) -> anyhow::Result<Watched> {
         let ids = progress.ids(network)?;
-        let at = network.clone();
-        let (indexes, height) = self
-            .db
-            .read(move |connection| {
-                let indexes = ids
-                    .iter()
-                    .map(|id| transaction_index::db::find(connection, id))
-                    .collect::<anyhow::Result<Vec<_>>>()?;
-                let confirmed = network_index::db::find_confirmed(connection, &at)?;
-                let height = match confirmed {
-                    Some(confirmed) => {
-                        block::db::find_height_at_or_below(connection, &at, confirmed)?
-                    }
-                    None => None,
-                };
-                Ok((indexes, height))
-            })
-            .await?;
+        let mut conn = self.db.conn().await?;
+        let (indexes, height) = dsql::read(&mut conn, async |tx| {
+            let mut indexes = Vec::with_capacity(ids.len());
+            for id in &ids {
+                indexes.push(transaction_index::db::find(tx, id).await?);
+            }
+            let confirmed = network_index::db::find_confirmed(tx, network).await?;
+            let height = match confirmed {
+                Some(confirmed) => {
+                    block::db::find_height_at_or_below(tx, network, confirmed).await?
+                }
+                None => None,
+            };
+            anyhow::Ok((indexes, height))
+        })
+        .await?;
+        drop(conn);
         let expired = |index: &TransactionIndex| {
             height
                 .and_then(|height| u64::try_from(height).ok())
@@ -597,8 +594,8 @@ impl Broadcast {
                 ..progress.clone()
             };
             let (old, mut pending) = (current.id.clone(), Transaction::try_from(&next)?);
-            let replaced = self.record(task, bumped.clone(), move |connection| {
-                transaction_indexes::replace(connection, &old, &mut pending, &index)
+            let replaced = self.record(task, bumped.clone(), async |tx| {
+                transaction_indexes::replace(tx, &old, &mut pending, &index).await
             });
             match replaced.await? {
                 Ok(()) => break bumped,
@@ -618,8 +615,8 @@ impl Broadcast {
             ..progress.clone()
         };
         let (mut current, next) = (current, TransactionId::new(network, &bumped.txid)?);
-        let undone = self.record(task, restored, move |connection| {
-            transaction_indexes::restore(connection, &mut current, &next)
+        let undone = self.record(task, restored, async |tx| {
+            transaction_indexes::restore(tx, &mut current, &next).await
         });
         if let Err(refused) = undone.await? {
             anyhow::bail!("{why}; its undoing is refused: {refused}");
@@ -639,8 +636,8 @@ impl Broadcast {
         if versions.is_empty() {
             return Ok(());
         }
-        let dropped = self.record(task, progress.clone(), move |connection| {
-            delete(connection, &versions)
+        let dropped = self.record(task, progress.clone(), async |tx| {
+            delete(tx, &versions).await
         });
         if let Err(refused) = dropped.await? {
             anyhow::bail!("{refused}");
@@ -676,9 +673,9 @@ impl Broadcast {
             ..progress.clone()
         };
         let mut pending = Transaction::try_from(&next)?;
-        let recorded = self.record(task, renewed, move |connection| {
-            delete(connection, &expired)?;
-            transaction_indexes::record(connection, &mut pending, &index)
+        let recorded = self.record(task, renewed, async |tx| {
+            delete(tx, &expired).await?;
+            transaction_indexes::record(tx, &mut pending, &index).await
         });
         if let Err(refused) = recorded.await? {
             return Err(Stop::Fail(refused.to_string()));
@@ -733,9 +730,7 @@ impl Broadcast {
     /// once forgotten.
     async fn kept(&self, network: &Network, txid: &str) -> anyhow::Result<Option<Transaction>> {
         let id = TransactionId::new(network, txid)?;
-        self.db
-            .read(move |connection| Ok(transaction::db::get(connection, &id)?))
-            .await
+        dsql::with_conn(&self.db, async |c| transaction::db::get(c, &id).await).await
     }
 
     /// Ends the payment of `progress` as `outcome` with `ack`, in one
@@ -764,7 +759,7 @@ impl Broadcast {
         };
         let txid = ended.txid.clone();
         let versions = ended.replaced.len() + 1;
-        let written = self.record(task, ended, move |connection| delete(connection, &ids));
+        let written = self.record(task, ended, async |tx| delete(tx, &ids).await);
         match written.await {
             Ok(Ok(())) => {
                 let name = serde_json::to_value(outcome).unwrap_or_default();
@@ -843,10 +838,11 @@ impl Broadcast {
         let Ok(id) = int(task.job().id.0) else {
             return timeout;
         };
-        let stored = self
-            .db
-            .read(move |connection| Ok(task::db::find_by_id(connection, id)?))
-            .await;
+        let Ok(mut conn) = self.db.conn().await else {
+            return timeout;
+        };
+        let stored = task::db::find_by_id(&mut conn, id).await;
+        drop(conn);
         let progress = stored
             .ok()
             .flatten()
@@ -870,7 +866,6 @@ impl Broadcast {
         if !self.container.has_node(&network) {
             return again(Some(NO_ENABLED_ENDPOINT.to_owned()));
         }
-
         // 1. Build: sign, record and watch.
         let mut progress = match task.state().cloned() {
             Some(progress) => progress,
@@ -1021,10 +1016,10 @@ impl Broadcast {
 /// Deletes versions `ids` in the caller's write: each one's pending row
 /// with its legs (the `transaction` model; a mined one stays) and its
 /// index (the `transaction_index` model).
-fn delete(connection: &mut SqliteConnection, ids: &[TransactionId]) -> anyhow::Result<()> {
-    transaction::db::delete_pending(connection, ids)?;
+async fn delete(conn: &mut Conn, ids: &[TransactionId]) -> anyhow::Result<()> {
+    transaction::db::delete_pending(conn, ids).await?;
     for id in ids {
-        transaction_index::db::delete(connection, id)?;
+        transaction_index::db::delete(conn, id).await?;
     }
     Ok(())
 }

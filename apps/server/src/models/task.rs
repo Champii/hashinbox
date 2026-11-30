@@ -96,25 +96,23 @@ pub(crate) mod db {
         prelude::*,
         sql_types::{BigInt, Bool, Text},
     };
+    use dsql::{Conn, Page, prelude::RunQueryDsl};
 
     use super::Task;
-    use crate::{db::Page, models::schema::q};
+    use crate::models::schema::q;
 
     /// Inserts `task` stamped `now`; its id, the next place in line.
-    pub(crate) fn insert(
-        connection: &mut SqliteConnection,
-        task: &Task,
-        now: i64,
-    ) -> QueryResult<i64> {
+    pub(crate) async fn insert(conn: &mut Conn, task: &Task, now: i64) -> QueryResult<i64> {
         diesel::insert_into(q::table)
             .values((task, q::created_at.eq(now), q::updated_at.eq(now)))
             .returning(q::id)
-            .get_result(connection)
+            .get_result(conn)
+            .await
     }
 
     /// The unfinished job of `kind` on `topic`, if any.
-    pub(crate) fn find_unfinished(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_unfinished(
+        conn: &mut Conn,
         kind: &str,
         topic: &str,
     ) -> QueryResult<Option<i64>> {
@@ -123,14 +121,15 @@ pub(crate) mod db {
             .filter(q::topic.eq(topic))
             .filter(q::status.eq_any([0, 1]))
             .select(q::id)
-            .first(connection)
+            .first(conn)
+            .await
             .optional()
     }
 
-    /// Writes `task` on job `id`, stamped `now`, only while it runs the
-    /// claim of `attempt`; whether it did.
-    pub(crate) fn update(
-        connection: &mut SqliteConnection,
+    /// Writes `task` on job `id`, stamped `now`, only while it runs the claim
+    /// of `attempt`; whether it did.
+    pub(crate) async fn update(
+        conn: &mut Conn,
         id: i64,
         attempt: i32,
         task: &Task,
@@ -142,31 +141,26 @@ pub(crate) mod db {
             .filter(q::attempts.eq(attempt));
         diesel::update(running)
             .set((task, q::updated_at.eq(now)))
-            .execute(connection)
+            .execute(conn)
+            .await
             .map(|rows| rows > 0)
     }
 
-    /// Whether `kind` has a job due at `now` (pending or running, its
-    /// `run_at` reached): whether a claim has anything to do.
-    pub(crate) fn any_due(
-        connection: &mut SqliteConnection,
-        kind: &str,
-        now: i64,
-    ) -> QueryResult<bool> {
+    /// Whether `kind` has a job due at `now` (pending or running, its `run_at`
+    /// reached): whether a claim has anything to do.
+    pub(crate) async fn any_due(conn: &mut Conn, kind: &str, now: i64) -> QueryResult<bool> {
         let due = q::table
             .filter(q::kind.eq(kind))
             .filter(q::status.eq_any([0, 1]))
             .filter(q::run_at.le(now));
-        diesel::select(diesel::dsl::exists(due)).get_result(connection)
+        diesel::select(diesel::dsl::exists(due))
+            .get_result(conn)
+            .await
     }
 
-    /// Marks `kind`'s jobs past their deadline at `now`, and not under a
-    /// lease, failed `expired`; how many.
-    pub(crate) fn expire(
-        connection: &mut SqliteConnection,
-        kind: &str,
-        now: i64,
-    ) -> QueryResult<usize> {
+    /// Marks `kind`'s jobs past their deadline at `now`, and not under a lease,
+    /// failed `expired`; how many.
+    pub(crate) async fn expire(conn: &mut Conn, kind: &str, now: i64) -> QueryResult<usize> {
         let unleased = q::status.eq(0).or(q::status.eq(1).and(q::run_at.le(now)));
         let past = q::table
             .filter(q::kind.eq(kind))
@@ -178,13 +172,14 @@ pub(crate) mod db {
                 q::reason.eq("expired"),
                 q::updated_at.eq(now),
             ))
-            .execute(connection)
+            .execute(conn)
+            .await
     }
 
     /// `kind`'s jobs due at `now`, oldest first, each with the first
     /// conflicting job blocking it (`BLOCKS`), if any.
-    pub(crate) fn due(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn due(
+        conn: &mut Conn,
         kind: &str,
         now: i64,
     ) -> QueryResult<Vec<(i64, Option<i64>)>> {
@@ -211,13 +206,14 @@ pub(crate) mod db {
         )
         .bind::<Text, _>(kind)
         .bind::<BigInt, _>(now)
-        .load(connection)?;
+        .load(conn)
+        .await?;
         Ok(due.into_iter().map(|job| (job.id, job.blocker)).collect())
     }
 
     /// Marks job `id` skipped at `now`, giving way to `holder`.
-    pub(crate) fn skip(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn skip(
+        conn: &mut Conn,
         id: i64,
         holder: i64,
         now: i64,
@@ -228,13 +224,14 @@ pub(crate) mod db {
                 q::reason.eq(format!("skipped: {holder}")),
                 q::updated_at.eq(now),
             ))
-            .execute(connection)
+            .execute(conn)
+            .await
     }
 
     /// Marks jobs `ids` running until `until`, their attempt counted; them,
     /// oldest first.
-    pub(crate) fn lease(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn lease(
+        conn: &mut Conn,
         ids: &[i64],
         now: i64,
         until: i64,
@@ -247,27 +244,29 @@ pub(crate) mod db {
                 q::updated_at.eq(now),
             ))
             .returning((q::id, Task::as_returning()))
-            .get_results(connection)?;
+            .get_results(conn)
+            .await?;
         leased.sort_by_key(|(id, _)| *id);
         Ok(leased)
     }
 
     /// The job `id`, if any, with its id, `created_at` and `updated_at`.
-    pub(crate) fn find_by_id(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_by_id(
+        conn: &mut Conn,
         id: i64,
     ) -> QueryResult<Option<(i64, Task, i64, i64)>> {
         q::table
             .find(id)
             .select((q::id, Task::as_select(), q::created_at, q::updated_at))
-            .first(connection)
+            .first(conn)
+            .await
             .optional()
     }
 
     /// Deletes every job of one of `kinds` that succeeded, was idle or was
     /// skipped and was last written before `before` (Unix ms); how many.
-    pub(crate) fn delete_done_before(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn delete_done_before(
+        conn: &mut Conn,
         kinds: &[&str],
         before: i64,
     ) -> QueryResult<usize> {
@@ -277,24 +276,24 @@ pub(crate) mod db {
                 .filter(q::status.eq_any([2, 4, 5]))
                 .filter(q::updated_at.lt(before)),
         )
-        .execute(connection)
+        .execute(conn)
+        .await
     }
 
     /// How many jobs are in each status, as (status, count).
-    pub(crate) fn count_by_status(
-        connection: &mut SqliteConnection,
-    ) -> QueryResult<Vec<(i32, i64)>> {
+    pub(crate) async fn count_by_status(conn: &mut Conn) -> QueryResult<Vec<(i32, i64)>> {
         q::table
             .group_by(q::status)
             .select((q::status, diesel::dsl::count_star()))
-            .load(connection)
+            .load(conn)
+            .await
     }
 
-    /// How many jobs finished (succeeded or failed) in each hour from
-    /// `since` (Unix seconds) on, by their last write, as (hour, status,
-    /// count); hour 0 starts at `since`.
-    pub(crate) fn count_finished_by_hour(
-        connection: &mut SqliteConnection,
+    /// How many jobs finished (succeeded or failed) in each hour from `since`
+    /// (Unix seconds) on, by their last write, as (hour, status, count); hour
+    /// 0 starts at `since`.
+    pub(crate) async fn count_finished_by_hour(
+        conn: &mut Conn,
         since: i64,
     ) -> QueryResult<Vec<(i64, i32, i64)>> {
         use diesel::{dsl::sql, sql_types::Integer};
@@ -307,17 +306,18 @@ pub(crate) mod db {
                     .bind::<BigInt, _>(since)
                     .sql(") / 3600 AS hour, status, COUNT(*)"),
             )
-            .load(connection)
+            .load(conn)
+            .await
     }
 
     /// At most `page.limit` jobs last written, latest first, of `network`,
     /// `kind` and `status` when given (absent: every status but idle), each
     /// with its id, `created_at` and `updated_at`; by (`updated_at`, `id`),
     /// after `page.after` in that order when given.
-    /// A job's network is its input's `chain` and `network`, which every
-    /// job kind's input carries.
-    pub(crate) fn find_page(
-        connection: &mut SqliteConnection,
+    /// A job's network is its input's `chain` and `network`, which every job
+    /// kind's input carries.
+    pub(crate) async fn find_page(
+        conn: &mut Conn,
         network: Option<&base::Network>,
         kind: Option<&str>,
         status: Option<i32>,
@@ -356,6 +356,7 @@ pub(crate) mod db {
             .order((q::updated_at.desc(), q::id.desc()))
             .limit(page.limit)
             .select((q::id, Task::as_select(), q::created_at, q::updated_at))
-            .load(connection)
+            .load(conn)
+            .await
     }
 }

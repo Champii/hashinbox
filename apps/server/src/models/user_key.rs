@@ -15,7 +15,7 @@ use super::{
     json::{PackedScopes, serialize_packed},
     schema::user_key,
 };
-use crate::{auth, db::Page};
+use crate::auth;
 
 /// The prefix of a key's client id.
 const ID_PREFIX: &str = "hip/";
@@ -161,7 +161,9 @@ impl UserKey {
 }
 
 /// A page's key: its id.
-impl crate::db::Keyed for UserKey {
+impl dsql::Keyed for UserKey {
+    type Key = String;
+
     fn key(&self) -> String {
         self.id.clone()
     }
@@ -171,34 +173,33 @@ impl crate::db::Keyed for UserKey {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
+    use dsql::{Conn, Page, prelude::RunQueryDsl};
 
     /// Key `id`, if kept.
-    pub(crate) fn find(
-        connection: &mut SqliteConnection,
-        id: &str,
-    ) -> QueryResult<Option<UserKey>> {
+    pub(crate) async fn find(conn: &mut Conn, id: &str) -> QueryResult<Option<UserKey>> {
         user_key::table
             .find(id)
             .select(UserKey::as_select())
-            .first(connection)
+            .first(conn)
+            .await
             .optional()
     }
 
-    /// The key whose secret's SHA-256 is `hash` (a bearer request), if
-    /// kept.
-    pub(crate) fn find_by_secret_hash(
-        connection: &mut SqliteConnection,
+    /// The key whose secret's SHA-256 is `hash` (a bearer request), if kept.
+    pub(crate) async fn find_by_secret_hash(
+        conn: &mut Conn,
         hash: &[u8],
     ) -> QueryResult<Option<UserKey>> {
         user_key::table
             .filter(user_key::secret_hash.eq(hash))
             .select(UserKey::as_select())
-            .first(connection)
+            .first(conn)
+            .await
             .optional()
     }
 
     /// Keeps the new `key`.
-    pub(crate) fn insert(connection: &mut SqliteConnection, key: &UserKey) -> QueryResult<()> {
+    pub(crate) async fn insert(conn: &mut Conn, key: &UserKey) -> QueryResult<()> {
         diesel::insert_into(user_key::table)
             .values((
                 user_key::id.eq(&key.id),
@@ -210,14 +211,15 @@ pub(crate) mod db {
                 user_key::created_at.eq(key.created_at),
                 user_key::expires_at.eq(key.expires_at),
             ))
-            .execute(connection)
+            .execute(conn)
+            .await
             .map(drop)
     }
 
     /// At most `page.limit` of user `user_id`'s keys with an id after
     /// `page.after`, by id.
-    pub(crate) fn find_page_of_user(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_page_of_user(
+        conn: &mut Conn,
         user_id: &str,
         page: Page<String>,
     ) -> QueryResult<Vec<UserKey>> {
@@ -227,13 +229,14 @@ pub(crate) mod db {
             .order(user_key::id)
             .limit(page.limit)
             .select(UserKey::as_select())
-            .load(connection)
+            .load(conn)
+            .await
     }
 
-    /// Revokes user `user_id`'s key `id` at `at` (Unix ms), if not
-    /// revoked yet; how many.
-    pub(crate) fn revoke(
-        connection: &mut SqliteConnection,
+    /// Revokes user `user_id`'s key `id` at `at` (Unix ms), if not revoked
+    /// yet; how many.
+    pub(crate) async fn revoke(
+        conn: &mut Conn,
         user_id: &str,
         id: &str,
         at: i64,
@@ -242,13 +245,14 @@ pub(crate) mod db {
             .filter(user_key::user_id.eq(user_id))
             .filter(user_key::revoked_at.is_null())
             .set(user_key::revoked_at.eq(at))
-            .execute(connection)
+            .execute(conn)
+            .await
     }
 
-    /// Invalidates every session user `user_id`'s key `id` issued up to
-    /// `at` (Unix ms); how many.
-    pub(crate) fn invalidate(
-        connection: &mut SqliteConnection,
+    /// Invalidates every session user `user_id`'s key `id` issued up to `at`
+    /// (Unix ms); how many.
+    pub(crate) async fn invalidate(
+        conn: &mut Conn,
         user_id: &str,
         id: &str,
         at: i64,
@@ -256,7 +260,8 @@ pub(crate) mod db {
         diesel::update(user_key::table.find(id))
             .filter(user_key::user_id.eq(user_id))
             .set(user_key::invalidated_at.eq(at))
-            .execute(connection)
+            .execute(conn)
+            .await
     }
 }
 

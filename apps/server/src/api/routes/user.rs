@@ -81,7 +81,10 @@ async fn read(
     caller: Caller,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<ReadResponse>, Error> {
-    let two_factor = users::two_factor_of(&state.db, &caller.user.id).await?;
+    let two_factor = dsql::with_conn(&state.db, async |c| {
+        users::two_factor_of(c, &caller.user.id).await
+    })
+    .await?;
     Ok(Json(ReadResponse {
         user: caller.user,
         key: caller.key,
@@ -129,7 +132,11 @@ async fn update(
 ) -> Result<Json<IssuedSession>, Error> {
     let user = own_user(&caller)?;
     let Json(request) = request?;
-    let issued = users::set_password(&state.db, user, &caller.session, request.password).await?;
+    let hash = users::password_hash(request.password).await?;
+    let issued = dsql::with_conn(&state.db, async |c| {
+        users::set_password(c, user, &caller.session, &hash).await
+    })
+    .await?;
     Ok(Json(IssuedSession::new(issued, Some(caller.user.clone()))))
 }
 
@@ -163,7 +170,7 @@ async fn start_two_factor(
     State(state): State<Arc<AppState>>,
 ) -> Result<(StatusCode, Json<StartResponse>), Error> {
     let user = own_user(&caller)?;
-    let uri = users::start_two_factor(&state.db, user).await?;
+    let uri = dsql::with_conn(&state.db, async |c| users::start_two_factor(c, user).await).await?;
     Ok((StatusCode::CREATED, Json(StartResponse { uri })))
 }
 
@@ -202,7 +209,10 @@ async fn confirm_two_factor(
 ) -> Result<StatusCode, Error> {
     let user = own_user(&caller)?;
     let Json(request) = request?;
-    users::confirm_two_factor(&state.db, user, request.code).await?;
+    dsql::with_conn(&state.db, async |c| {
+        users::confirm_two_factor(c, user, request.code).await
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -232,6 +242,9 @@ async fn stop_two_factor(
 ) -> Result<StatusCode, Error> {
     let user = own_user(&caller)?;
     let Json(request) = request?;
-    users::stop_two_factor(&state.db, user, request.code).await?;
+    dsql::with_conn(&state.db, async |c| {
+        users::stop_two_factor(c, user, request.code).await
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }

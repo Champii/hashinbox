@@ -86,7 +86,7 @@ async fn list(
     _session: Session,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<ListResponse>, Error> {
-    let markets = markets::list(&state.db).await?.into_iter();
+    let markets = dsql::with_conn(&state.db, markets::list).await?.into_iter();
     let prices = markets::prices(&state.candles).into_iter();
     Ok(Json(ListResponse {
         markets: markets.map(MarketResponse::from).collect(),
@@ -140,7 +140,10 @@ async fn set_feed(
 ) -> Result<Json<MarketResponse>, Error> {
     scope::require!(caller, "com.hashinbox.markets");
     let Json(request) = request?;
-    let quoted = markets::set_feed(&state.db, &path.name, request.feed).await?;
+    let quoted = dsql::with_conn(&state.db, async |c| {
+        markets::set_feed(c, &path.name, request.feed).await
+    })
+    .await?;
     Ok(Json(quoted.into()))
 }
 
@@ -189,7 +192,10 @@ async fn list_candles(
     query: Result<Query<CandlesQuery>, QueryRejection>,
 ) -> Result<Json<CandlesResponse>, Error> {
     let Query(query) = query?;
-    let candles = markets::candles(&state.db, &path.name, &query.asset, query.after).await?;
+    let candles = dsql::with_conn(&state.db, async |c| {
+        markets::candles(c, &path.name, &query.asset, query.after).await
+    })
+    .await?;
     Ok(Json(CandlesResponse {
         candles: candles.into_iter().collect(),
     }))

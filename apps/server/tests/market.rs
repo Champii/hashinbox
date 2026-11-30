@@ -8,10 +8,10 @@ use base::{
     BlockStore,
     testing::fixtures::{block, payment, run},
 };
-use diesel::{RunQueryDsl as _, sql_types::Nullable, sql_types::Text};
+use diesel::{sql_types::Nullable, sql_types::Text};
 
 use super::{
-    storage::{address, pending, raw, record, watch},
+    storage::{address, conn, pending, record, watch},
     support::{db::seeded, scripted::network},
 };
 use crate::{
@@ -45,9 +45,11 @@ struct Usd {
 }
 
 /// Every leg's USD value and totals, by id.
-fn usd(directory: &tempfile::TempDir) -> Vec<[Option<String>; 3]> {
+async fn usd(directory: &tempfile::TempDir) -> Vec<[Option<String>; 3]> {
+    use dsql::prelude::RunQueryDsl as _;
     diesel::sql_query("SELECT amount_usd, total_received_usd, total_sent_usd FROM leg ORDER BY id")
-        .load::<Usd>(&mut raw(directory))
+        .load::<Usd>(&mut conn(directory).await)
+        .await
         .unwrap()
         .into_iter()
         .map(|row| [row.amount_usd, row.total_received_usd, row.total_sent_usd])
@@ -117,14 +119,15 @@ fn job(db: &Db, markets: Vec<Fixed>, latest: &MarketCandles1hExchangeAssetMapCac
 
 /// The kept BTC candles, by hour then market.
 async fn kept(db: &Db) -> Vec<MarketCandle1h> {
-    db.read(|connection| {
-        use crate::models::schema::market_candle_1h::dsl;
-        use diesel::{ExpressionMethods as _, QueryDsl as _};
-        let btc = dsl::market_candle_1h.filter(dsl::asset.eq("BTC"));
-        Ok(btc.order((dsl::start, dsl::market)).load(connection)?)
-    })
-    .await
-    .unwrap()
+    use crate::models::schema::market_candle_1h::dsl;
+    use diesel::{ExpressionMethods as _, QueryDsl as _};
+    use dsql::prelude::RunQueryDsl as _;
+    let mut conn = db.conn().await.unwrap();
+    let btc = dsl::market_candle_1h.filter(dsl::asset.eq("BTC"));
+    btc.order((dsl::start, dsl::market))
+        .load(&mut conn)
+        .await
+        .unwrap()
 }
 
 /// `candles`' market, open, high, low and close.
@@ -162,7 +165,7 @@ async fn each_market_keeps_its_own_candle_and_the_price_is_their_median() {
 #[tokio::test]
 async fn a_market_whose_feed_is_off_is_not_asked() {
     let (_, db, _directory) = seeded().await;
-    db.write(|connection| Ok(market::db::set_feed(connection, "kraken", false, 1)?))
+    market::db::set_feed(&mut db.conn().await.unwrap(), "kraken", false, 1)
         .await
         .unwrap();
     let kraken = Fixed::new("kraken", Some("200"));
@@ -201,8 +204,7 @@ async fn a_new_hour_starts_new_candles() {
     let (_, db, _directory) = seeded().await;
     let earlier = tasks::now() / 1000 - 3600;
     let last_hour = candles_of(&[quote("binance", "90", earlier)]);
-    let saved = last_hour.to_vec();
-    db.write(move |connection| Ok(market_candle_1h::db::save(connection, &saved)?))
+    market_candle_1h::db::save(&mut db.conn().await.unwrap(), &last_hour)
         .await
         .unwrap();
     let latest = MarketCandles1hExchangeAssetMapCached::default();
@@ -260,7 +262,7 @@ async fn a_leg_of_the_current_hour_is_valued_from_memory() {
     mined(&Stores::new(db.clone(), latest)).await;
     assert!(kept(&db).await.is_empty(), "no candle kept");
     assert_eq!(
-        usd(&directory),
+        usd(&directory).await,
         [[some("96001.5"), some("96001.5"), some("0")]],
         "1.5 BTC at 64001"
     );
@@ -275,7 +277,7 @@ async fn a_leg_is_valued_at_the_latest_price_whatever_its_hour() {
     ]);
     mined(&Stores::new(db.clone(), latest)).await;
     assert_eq!(
-        usd(&directory),
+        usd(&directory).await,
         [[some("105000"), some("105000"), some("0")]],
         "1.5 BTC at binance's 70000: kraken is behind"
     );
@@ -285,7 +287,7 @@ async fn a_leg_is_valued_at_the_latest_price_whatever_its_hour() {
 async fn a_leg_with_no_price_has_none_and_counts_zero() {
     let (storage, _db, directory) = seeded().await;
     mined(&storage).await;
-    assert_eq!(usd(&directory), [[None, some("0"), some("0")]]);
+    assert_eq!(usd(&directory).await, [[None, some("0"), some("0")]]);
 }
 
 #[tokio::test]
@@ -306,8 +308,8 @@ async fn a_reorg_resets_the_usd_totals() {
     BlockStore::insert(&storage, &run(&network, vec![zero]))
         .await
         .unwrap();
-    assert_eq!(usd(&directory), [[some("6"), some("6"), some("0")]]);
+    assert_eq!(usd(&directory).await, [[some("6"), some("6"), some("0")]]);
     BlockStore::delete(&storage, &network, 0).await.unwrap();
-    let [reorged] = usd(&directory).try_into().unwrap();
+    let [reorged] = usd(&directory).await.try_into().unwrap();
     assert_eq!(reorged[1..], [None, None], "pending: no totals");
 }

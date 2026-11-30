@@ -60,7 +60,10 @@ async fn list(
 ) -> Result<Json<RoutesResponse>, Error> {
     scope::require!(session, "com.hashinbox.networks.routes:read");
     let network = path.network();
-    let routes = networks::routes(&state.container, &state.db, &network).await?;
+    let routes = dsql::with_conn(&state.db, async |c| {
+        networks::routes(&state.container, c, &network).await
+    })
+    .await?;
     Ok(Json(RoutesResponse {
         routes,
         network: network.into(),
@@ -108,7 +111,9 @@ async fn replace(
     scope::require!(caller, "com.hashinbox.networks.routes");
     let Json(request) = request?;
     let network = path.network();
-    let routes = networks::replace_routes(&state.container, &state.db, &network, request.routes);
+    let routes = dsql::with_conn(&state.db, async |c| {
+        networks::replace_routes(&state.container, c, &network, request.routes).await
+    });
     Ok(Json(RoutesResponse {
         routes: routes.await?,
         network: network.into(),

@@ -5,6 +5,7 @@
 //! address is taken in its chain's canonical form.
 
 use base::{Address, Birthday, Container, Decimal, IndexState, WalletIndexTarget};
+use dsql::{Conn, Page};
 use tasks::Worker as _;
 
 use super::{
@@ -13,7 +14,6 @@ use super::{
     workers::broadcast::{Broadcast, SendIntent},
 };
 use crate::{
-    db::{Db, Page},
     error::Error,
     models::{
         Id, Wallet, int,
@@ -61,7 +61,7 @@ pub(crate) struct Transfer {
 /// generation or the store is.
 pub(crate) async fn create(
     container: &Container<Transport>,
-    db: &Db,
+    conn: &mut Conn,
     new: NewWallet,
 ) -> Result<(bool, Wallet), Error> {
     let factory = &container.service(&new.network)?.wallets.factory;
@@ -87,17 +87,16 @@ pub(crate) async fn create(
     }
     .map_err(|error| Error::invalid_argument(format!("{error:#}")))?;
     row.external_id = new.external_id;
-    let written = db
-        .write(move |connection| {
-            let kept = wallet::db::find(connection, &row.id)?;
-            let other = kept.and_then(|kept| kept.external_id);
-            if other.is_some() && row.external_id.is_some() && other != row.external_id {
-                return Ok(None);
-            }
-            let created = wallet::db::insert(connection, &row)?;
-            Ok(Some((created, wallet::db::find(connection, &row.id)?)))
-        })
-        .await?;
+    let written = dsql::begin(conn, async |tx| {
+        let kept = wallet::db::find(tx, &row.id).await?;
+        let other = kept.and_then(|kept| kept.external_id);
+        if other.is_some() && row.external_id.is_some() && other != row.external_id {
+            return anyhow::Ok(None);
+        }
+        let created = wallet::db::insert(tx, &row).await?;
+        Ok(Some((created, wallet::db::find(tx, &row.id).await?)))
+    })
+    .await?;
     let Some((created, wallet)) = written else {
         return Err(Error::already_exists(
             "the wallet is kept with another external_id",
@@ -112,10 +111,8 @@ pub(crate) async fn create(
 /// # Errors
 ///
 /// The read.
-pub(crate) async fn list_page(db: &Db, page: Page<String>) -> Result<Vec<Wallet>, Error> {
-    Ok(db
-        .read(move |connection| wallet::db::find_page(connection, page))
-        .await?)
+pub(crate) async fn list_page(conn: &mut Conn, page: Page<String>) -> Result<Vec<Wallet>, Error> {
+    Ok(wallet::db::find_page(conn, page).await?)
 }
 
 /// Wallet `id`, with its indexes; never its key.
@@ -126,11 +123,11 @@ pub(crate) async fn list_page(db: &Db, page: Page<String>) -> Result<Vec<Wallet>
 /// an address the chain refuses; the read.
 pub(crate) async fn read(
     container: &Container<Transport>,
-    db: &Db,
+    conn: &mut Conn,
     id: &WalletId,
 ) -> Result<Wallet, Error> {
     let id = WalletId::of(&container.parse(id)?)?;
-    db.read(move |connection| wallet::db::find(connection, &id))
+    wallet::db::find(conn, &id)
         .await?
         .ok_or_else(|| Error::not_found("wallet is unknown"))
 }
@@ -140,10 +137,8 @@ pub(crate) async fn read(
 /// # Errors
 ///
 /// The read.
-pub(crate) async fn tags_page(db: &Db, page: Page<String>) -> Result<Vec<String>, Error> {
-    Ok(db
-        .read(move |connection| Ok(wallet::db::find_tags_page(connection, page)?))
-        .await?)
+pub(crate) async fn tags_page(conn: &mut Conn, page: Page<String>) -> Result<Vec<String>, Error> {
+    Ok(wallet::db::find_tags_page(conn, page).await?)
 }
 
 /// Tags wallet `id` with `tag` (`add`; twice keeps one tag), or untags it.
@@ -155,7 +150,7 @@ pub(crate) async fn tags_page(db: &Db, page: Page<String>) -> Result<Vec<String>
 /// store.
 pub(crate) async fn set_tag(
     container: &Container<Transport>,
-    db: &Db,
+    conn: &mut Conn,
     id: &WalletId,
     tag: String,
     add: bool,
@@ -166,10 +161,11 @@ pub(crate) async fn set_tag(
             "a tag is 1 to 64 of [a-z0-9-]: {tag:?}"
         )));
     }
-    let changed = db
-        .write(move |connection| wallet::db::set_tag(connection, &id, &tag, add))
-        .await?
-        .ok_or_else(|| Error::not_found("wallet is unknown"))?;
+    let changed = dsql::begin(conn, async |tx| {
+        wallet::db::set_tag(tx, &id, &tag, add).await
+    })
+    .await?
+    .ok_or_else(|| Error::not_found("wallet is unknown"))?;
     if !add && !changed {
         return Err(Error::not_found("no such tag"));
     }
@@ -191,7 +187,7 @@ pub(crate) async fn set_tag(
 /// when the node or the store is.
 pub(crate) async fn create_index(
     container: &Container<Transport>,
-    db: &Db,
+    conn: &mut Conn,
     id: &WalletId,
     asset: &str,
     start: Option<u64>,
@@ -199,11 +195,7 @@ pub(crate) async fn create_index(
     let address = container.parse(id)?;
     let asset = asset_info(container, &address.network, asset)?.asset;
     let index = WalletIndexId::of(&address, &asset)?;
-    let wallet_id = index.wallet.clone();
-    let Some(mut wallet) = db
-        .read(move |connection| wallet::db::find(connection, &wallet_id))
-        .await?
-    else {
+    let Some(mut wallet) = wallet::db::find(conn, &index.wallet).await? else {
         return Err(Error::not_found("wallet is unknown"));
     };
     if let Some(index) = wallet.indexes.remove(&asset.id) {
@@ -218,8 +210,7 @@ pub(crate) async fn create_index(
         .indexes
         .insert(&target.with_birthday(start))
         .await?;
-    let created = db
-        .read(move |connection| wallet_index::db::find_at_tip(connection, &index))
+    let created = wallet_index::db::find_at_tip(conn, &index)
         .await?
         .ok_or_else(|| Error::not_found("no such index"))?;
     Ok((true, created))
@@ -235,19 +226,19 @@ pub(crate) async fn create_index(
 /// network or no such index; the store.
 pub(crate) async fn set_index_state(
     container: &Container<Transport>,
-    db: &Db,
+    conn: &mut Conn,
     id: &WalletId,
     asset: String,
     state: IndexState,
 ) -> Result<WalletIndex, Error> {
     let (address, index) = index_id(container, id, &asset)?;
-    db.write(move |connection| {
+    dsql::begin(conn, async |tx| {
         if state == IndexState::Indexing {
-            wallet_index::db::resume(connection, &index)?;
+            wallet_index::db::resume(tx, &index).await?;
         } else {
-            wallet_index::db::set_state(connection, &address, Some(&asset), state, None)?;
+            wallet_index::db::set_state(tx, &address, Some(&asset), state, None).await?;
         }
-        wallet_index::db::find_at_tip(connection, &index)
+        wallet_index::db::find_at_tip(tx, &index).await
     })
     .await?
     .ok_or_else(|| Error::not_found("no such index"))
@@ -267,7 +258,7 @@ pub(crate) async fn set_index_state(
 /// final block, or when the store is.
 pub(crate) async fn reconcile(
     container: &Container<Transport>,
-    db: &Db,
+    conn: &mut Conn,
     id: &WalletId,
     asset: &str,
 ) -> Result<WalletIndex, Error> {
@@ -285,15 +276,14 @@ pub(crate) async fn reconcile(
         ));
     };
     let (confirmed, below) = (int(confirmed)?, int(line.saturating_sub(1))?);
-    let (changed, found) = db
-        .write(move |connection| {
-            let changed = wallet_index::db::reconcile(connection, &index, below)?;
-            if changed > 0 {
-                leg::db::delete_above(connection, &index, confirmed)?;
-            }
-            Ok((changed, wallet_index::db::find_at_tip(connection, &index)?))
-        })
-        .await?;
+    let (changed, found) = dsql::begin(conn, async |tx| {
+        let changed = wallet_index::db::reconcile(tx, &index, below).await?;
+        if changed > 0 {
+            leg::db::delete_above(tx, &index, confirmed).await?;
+        }
+        anyhow::Ok((changed, wallet_index::db::find_at_tip(tx, &index).await?))
+    })
+    .await?;
     let found = found.ok_or_else(|| Error::not_found("no such index"))?;
     if changed == 0 {
         return Err(Error::failed_precondition(
@@ -310,14 +300,12 @@ pub(crate) async fn reconcile(
 /// As [`set_index_state`].
 pub(crate) async fn delete_index(
     container: &Container<Transport>,
-    db: &Db,
+    conn: &mut Conn,
     id: &WalletId,
     asset: &str,
 ) -> Result<(), Error> {
     let (_, index) = index_id(container, id, asset)?;
-    let removed = db
-        .write(move |connection| Ok(wallet_index::db::delete(connection, &index)?))
-        .await?;
+    let removed = wallet_index::db::delete(conn, &index).await?;
     if removed == 0 {
         return Err(Error::not_found("no such index"));
     }
@@ -333,15 +321,13 @@ pub(crate) async fn delete_index(
 /// network; the read.
 pub(crate) async fn legs_page(
     container: &Container<Transport>,
-    db: &Db,
+    conn: &mut Conn,
     id: &WalletId,
     asset: &str,
     page: Page<leg::Key>,
 ) -> Result<Vec<Movement>, Error> {
     let (_, index) = index_id(container, id, asset)?;
-    Ok(db
-        .read(move |connection| Ok(leg::db::find_page(connection, &index, page)?))
-        .await?)
+    Ok(leg::db::find_page(conn, &index, page).await?)
 }
 
 /// Enqueues one send job of `asset` from keyed wallet `id`: `transfer`, its
@@ -357,7 +343,7 @@ pub(crate) async fn legs_page(
 /// or the queue is.
 pub(crate) async fn send(
     container: &Container<Transport>,
-    db: &Db,
+    conn: &mut Conn,
     queue: &Queue,
     id: &WalletId,
     asset: &str,
@@ -366,9 +352,7 @@ pub(crate) async fn send(
     let from = container.parse(id)?;
     let info = asset_info(container, &from.network, asset)?;
     let id = WalletId::of(&from)?;
-    let keyed = db
-        .read(move |connection| Ok(wallet::db::is_keyed(connection, &id)?))
-        .await?;
+    let keyed = wallet::db::is_keyed(conn, &id).await?;
     if !keyed {
         return Err(Error::failed_precondition("the wallet holds no key here"));
     }
@@ -380,9 +364,7 @@ pub(crate) async fn send(
         let native = base::Asset::native(from.network.clone());
         takes.push(WalletIndexId::of(&from, &native)?.into());
     }
-    let missing = db
-        .read(move |connection| Ok(wallet_index::db::find_missing(connection, &takes)?))
-        .await?;
+    let missing = wallet_index::db::find_missing(conn, &takes).await?;
     if let Some(id) = missing {
         return Err(Error::failed_precondition(
             transaction::Refused::NotIndexed(id).to_string(),

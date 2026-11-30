@@ -6,6 +6,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crypto::{password, random, totp};
+use dsql::{Conn, Page};
 use scope::Scopes;
 
 use super::{
@@ -14,7 +15,6 @@ use super::{
 };
 use crate::{
     auth,
-    db::{Db, Page},
     error::{Error, reason},
     events,
     models::{Session, User, User2fa, session::Amr, user, user_2fa},
@@ -89,17 +89,13 @@ async fn user_of(new: NewUser, scopes: Scopes) -> Result<User, Error> {
     Ok(User::new(new.email, new.name, hash, scopes, now())?)
 }
 
-/// Keeps `user` on `connection`; already exists when `refuses` says so
-/// first, or when the email is taken.
-fn insert_on(
-    connection: &mut diesel::SqliteConnection,
-    user: &User,
-    refuses: fn(&mut diesel::SqliteConnection) -> diesel::QueryResult<bool>,
-) -> anyhow::Result<Result<(), Error>> {
-    if refuses(connection)? {
+/// Keeps `user` on `conn`; already exists when it is the `root` and a
+/// user exists first, or when the email is taken.
+async fn insert_on(conn: &mut Conn, user: &User, root: bool) -> anyhow::Result<Result<(), Error>> {
+    if root && user::db::any(conn).await? {
         return Ok(Err(Error::already_exists("the root user exists already")));
     }
-    match user::db::insert(connection, user) {
+    match user::db::insert(conn, user).await {
         Err(diesel::result::Error::DatabaseError(
             diesel::result::DatabaseErrorKind::UniqueViolation,
             _,
@@ -109,15 +105,11 @@ fn insert_on(
     Ok(Ok(()))
 }
 
-/// Keeps `user`, in one write; `refused` when `refuses` says so first
-/// (on the same connection).
-async fn insert(
-    db: &Db,
-    user: User,
-    refuses: fn(&mut diesel::SqliteConnection) -> diesel::QueryResult<bool>,
-) -> Result<User, Error> {
-    db.write(move |connection| Ok(insert_on(connection, &user, refuses)?.map(|()| user)))
-        .await?
+/// Keeps `user`, in one write; refused when it is the `root` and a user
+/// exists first (in the same write).
+async fn insert(conn: &mut Conn, user: User, root: bool) -> Result<User, Error> {
+    dsql::begin(conn, async |tx| insert_on(tx, &user, root).await).await??;
+    Ok(user)
 }
 
 /// The root user `new` asks for: every scope, its password hashed; kept
@@ -130,17 +122,14 @@ pub(crate) async fn root_of(new: NewUser) -> Result<User, Error> {
     user_of(new, auth::everything()).await
 }
 
-/// Keeps `root` on `connection` unless a user exists: [`create_root`]'s
-/// write, inside a caller's own.
+/// Keeps `root` on `conn` unless a user exists: [`create_root`]'s write,
+/// inside a caller's own.
 ///
 /// # Errors
 ///
 /// Already exists when a user exists; the store.
-pub(crate) fn insert_root(
-    connection: &mut diesel::SqliteConnection,
-    root: &User,
-) -> anyhow::Result<Result<(), Error>> {
-    insert_on(connection, root, user::db::any)
+pub(crate) async fn insert_root(conn: &mut Conn, root: &User) -> anyhow::Result<Result<(), Error>> {
+    insert_on(conn, root, true).await
 }
 
 /// Whether a user exists: `root_exists` once true, else read (one
@@ -149,31 +138,31 @@ pub(crate) fn insert_root(
 /// # Errors
 ///
 /// The store.
-pub(crate) async fn root_exists(db: &Db, root_exists: &AtomicBool) -> Result<bool, Error> {
+pub(crate) async fn root_exists(conn: &mut Conn, root_exists: &AtomicBool) -> Result<bool, Error> {
     if root_exists.load(Ordering::Relaxed) {
         return Ok(true);
     }
-    let exists = db.read(|connection| Ok(user::db::any(connection)?)).await?;
+    let exists = user::db::any(conn).await?;
     if exists {
         root_exists.store(true, Ordering::Relaxed);
     }
     Ok(exists)
 }
 
-/// The root user on a fresh install: every scope, logged in at once. The
-/// check that no user exists and the insert are one write, so of two
-/// racing only one is root; `root_exists` is set once it commits.
+/// The root user on a fresh install (`root`, from [`root_of`]): logged in
+/// at once. The check that no user exists and the insert are one write, so
+/// of two racing only one is root; `root_exists` is set once it commits.
 ///
 /// # Errors
 ///
 /// Already exists when a user exists (the email is never taken: no other); the
 /// store.
 pub(crate) async fn create_root(
-    db: &Db,
+    conn: &mut Conn,
     root_exists: &AtomicBool,
-    new: NewUser,
+    root: User,
 ) -> Result<(User, Issued), Error> {
-    let user = insert(db, root_of(new).await?, user::db::any).await?;
+    let user = insert(conn, root, true).await?;
     root_exists.store(true, Ordering::Relaxed);
     tracing::info!(target: events::AUTH_USER_CREATED, user = user.id, email = user.email, by = "bootstrap");
     let (scopes, ttl, at) = (
@@ -185,25 +174,27 @@ pub(crate) async fn create_root(
     Ok((user, session))
 }
 
-/// A user `creator` creates, its scopes covered by `within` (the
-/// creator's session's).
+/// The user `new` asks for, its scopes covered by `within` (the creator's
+/// session's), its password hashed: kept by [`create`].
 ///
 /// # Errors
 ///
-/// Invalid or denied scopes; already exists when the email is taken; the
-/// store.
-pub(crate) async fn create(
-    db: &Db,
-    creator: &User,
-    within: &Scopes,
-    new: NewUser,
-) -> Result<User, Error> {
+/// Invalid or denied scopes; the hash.
+pub(crate) async fn user_within(new: NewUser, within: &Scopes) -> Result<User, Error> {
     let scopes = match &new.scopes {
         Some(packed) => narrowed(packed, within)?,
         None => Scopes::new(),
     };
-    let user = user_of(new, scopes).await?;
-    let user = insert(db, user, |_| Ok(false)).await?;
+    user_of(new, scopes).await
+}
+
+/// Keeps `user` (from [`user_within`]), created by `creator`.
+///
+/// # Errors
+///
+/// Already exists when the email is taken; the store.
+pub(crate) async fn create(conn: &mut Conn, creator: &User, user: User) -> Result<User, Error> {
+    let user = insert(conn, user, false).await?;
     tracing::info!(target: events::AUTH_USER_CREATED, user = user.id, email = user.email, by = creator.id);
     Ok(user)
 }
@@ -213,10 +204,8 @@ pub(crate) async fn create(
 /// # Errors
 ///
 /// The store.
-pub(crate) async fn list_page(db: &Db, page: Page<String>) -> Result<Vec<User>, Error> {
-    Ok(db
-        .read(move |connection| Ok(user::db::find_page(connection, page)?))
-        .await?)
+pub(crate) async fn list_page(conn: &mut Conn, page: Page<String>) -> Result<Vec<User>, Error> {
+    Ok(user::db::find_page(conn, page).await?)
 }
 
 /// Changes user `id` as `change` asks, its scopes covered by `within`
@@ -226,7 +215,7 @@ pub(crate) async fn list_page(db: &Db, page: Page<String>) -> Result<Vec<User>, 
 ///
 /// Invalid or denied scopes; not found; the store.
 pub(crate) async fn update(
-    db: &Db,
+    conn: &mut Conn,
     id: &str,
     within: &Scopes,
     change: UserChange,
@@ -237,40 +226,47 @@ pub(crate) async fn update(
         .map(|packed| narrowed(packed, within))
         .transpose()?;
     let disabled_at = change.disabled.map(|disabled| disabled.then(now));
-    let id = id.to_owned();
-    let changed = db
-        .write(move |connection| {
-            if let Some(scopes) = &scopes {
-                user::db::set_scopes(connection, &id, scopes)?;
-            }
-            if let Some(at) = disabled_at {
-                user::db::set_disabled_at(connection, &id, at)?;
-            }
-            Ok(user::db::find(connection, &id)?)
-        })
-        .await?;
+    let changed = dsql::begin(conn, async |tx| {
+        if let Some(scopes) = &scopes {
+            user::db::set_scopes(tx, id, scopes).await?;
+        }
+        if let Some(at) = disabled_at {
+            user::db::set_disabled_at(tx, id, at).await?;
+        }
+        user::db::find(tx, id).await
+    })
+    .await?;
     changed.ok_or_else(|| Error::not_found("no such user"))
 }
 
-/// Sets `user`'s password to `new` (checked as at signup; the current one
-/// is not asked), ending every other session: `invalidated_at` is now. The
-/// answer is a fresh session with `session`'s scopes and `amr`, issued the
-/// next second, so the invalidation (second precision) spares it alone.
+/// The hash of `new`, a password checked as at signup: what
+/// [`set_password`] keeps.
 ///
 /// # Errors
 ///
-/// Invalid argument for a password too short; the store.
+/// Invalid argument for a password too short; the hash.
+pub(crate) async fn password_hash(new: String) -> Result<String, Error> {
+    user::check_password(&new)?;
+    hashed(new).await
+}
+
+/// Sets `user`'s password hash to `hash` (from [`password_hash`]; the
+/// current password is not asked), ending every other session:
+/// `invalidated_at` is now. The answer is a fresh session with `session`'s
+/// scopes and `amr`, issued the next second, so the invalidation (second
+/// precision) spares it alone.
+///
+/// # Errors
+///
+/// The store.
 pub(crate) async fn set_password(
-    db: &Db,
+    conn: &mut Conn,
     user: &User,
     session: &Session,
-    new: String,
+    hash: &str,
 ) -> Result<Issued, Error> {
-    user::check_password(&new)?;
-    let hash = hashed(new).await?;
-    let (id, at) = (user.id.clone(), now());
-    db.write(move |connection| Ok(user::db::set_password_hash(connection, &id, &hash, at)?))
-        .await?;
+    let at = now();
+    user::db::set_password_hash(conn, &user.id, hash, at).await?;
     let (scopes, amr) = (session.scopes.clone(), session.amr.clone());
     let next_second = at.div_euclid(1000) + 1;
     let ttl = sessions::DEFAULT_TTL;
@@ -288,11 +284,8 @@ pub(crate) async fn set_password(
 /// # Errors
 ///
 /// The store.
-pub(crate) async fn two_factor_of(db: &Db, id: &str) -> Result<Option<User2fa>, Error> {
-    let id = id.to_owned();
-    Ok(db
-        .read(move |connection| Ok(user_2fa::db::find(connection, &id)?))
-        .await?)
+pub(crate) async fn two_factor_of(conn: &mut Conn, id: &str) -> Result<Option<User2fa>, Error> {
+    Ok(user_2fa::db::find(conn, id).await?)
 }
 
 /// Starts `user`'s two-factor: a new secret, not on until its first code
@@ -301,7 +294,7 @@ pub(crate) async fn two_factor_of(db: &Db, id: &str) -> Result<Option<User2fa>, 
 /// # Errors
 ///
 /// Failed precondition when it is on already; the store.
-pub(crate) async fn start_two_factor(db: &Db, user: &User) -> Result<String, Error> {
+pub(crate) async fn start_two_factor(conn: &mut Conn, user: &User) -> Result<String, Error> {
     let row = User2fa {
         user_id: user.id.clone(),
         secret: random::<20>()?.to_vec(),
@@ -310,17 +303,17 @@ pub(crate) async fn start_two_factor(db: &Db, user: &User) -> Result<String, Err
         created_at: now(),
     };
     let uri = totp::uri(&row.secret, TOTP_ISSUER, &user.email);
-    db.write(move |connection| {
-        let kept = user_2fa::db::find(connection, &row.user_id)?;
+    dsql::begin(conn, async |tx| {
+        let kept = user_2fa::db::find(tx, &row.user_id).await?;
         if kept.is_some_and(|kept| kept.confirmed_at.is_some()) {
-            return Ok(Err(Error::failed_precondition(
+            return Err(Error::failed_precondition(
                 "two-factor is on: turn it off first",
-            )));
+            ));
         }
-        user_2fa::db::replace(connection, &row)?;
-        Ok(Ok(()))
+        user_2fa::db::replace(tx, &row).await?;
+        Ok(())
     })
-    .await??;
+    .await?;
     Ok(uri)
 }
 
@@ -330,22 +323,20 @@ pub(crate) async fn start_two_factor(db: &Db, user: &User) -> Result<String, Err
 ///
 /// Unauthenticated, `wrong_credentials`, when the code is wrong or replayed; not found when no
 /// two-factor was started; the store.
-async fn use_code(db: &Db, user: &User, code: String) -> Result<User2fa, Error> {
-    let (id, at) = (user.id.clone(), now());
-    db.write(move |connection| {
-        let Some(row) = user_2fa::db::find(connection, &id)? else {
-            return Ok(Err(Error::not_found("two-factor was not started")));
+async fn use_code(conn: &mut Conn, user: &User, code: String) -> Result<User2fa, Error> {
+    let (id, at) = (&user.id, now());
+    dsql::begin(conn, async |tx| {
+        let Some(row) = user_2fa::db::find(tx, id).await? else {
+            return Err(Error::not_found("two-factor was not started"));
         };
         let Some(step) = row.step_of(&code, at) else {
-            return Ok(Err(Error::unauthenticated(
-                "the code is wrong, or used already",
-            )
-            .reason(reason::WRONG_CREDENTIALS)));
+            return Err(Error::unauthenticated("the code is wrong, or used already")
+                .reason(reason::WRONG_CREDENTIALS));
         };
-        user_2fa::db::use_step(connection, &id, step, at)?;
-        Ok(Ok(row))
+        user_2fa::db::use_step(tx, id, step, at).await?;
+        Ok(row)
     })
-    .await?
+    .await
 }
 
 /// Confirms `user`'s two-factor with its first `code`: on from now.
@@ -353,8 +344,12 @@ async fn use_code(db: &Db, user: &User, code: String) -> Result<User2fa, Error> 
 /// # Errors
 ///
 /// As [`use_code`].
-pub(crate) async fn confirm_two_factor(db: &Db, user: &User, code: String) -> Result<(), Error> {
-    let row = use_code(db, user, code).await?;
+pub(crate) async fn confirm_two_factor(
+    conn: &mut Conn,
+    user: &User,
+    code: String,
+) -> Result<(), Error> {
+    let row = use_code(conn, user, code).await?;
     if row.confirmed_at.is_none() {
         tracing::info!(target: events::AUTH_2FA_ON, user = user.id);
     }
@@ -367,12 +362,16 @@ pub(crate) async fn confirm_two_factor(db: &Db, user: &User, code: String) -> Re
 /// # Errors
 ///
 /// As [`use_code`]; the store.
-pub(crate) async fn stop_two_factor(db: &Db, user: &User, code: String) -> Result<(), Error> {
-    use_code(db, user, code).await?;
-    let (id, at) = (user.id.clone(), now());
-    db.write(move |connection| {
-        user_2fa::db::delete(connection, &id)?;
-        Ok(user::db::invalidate(connection, &id, at)?)
+pub(crate) async fn stop_two_factor(
+    conn: &mut Conn,
+    user: &User,
+    code: String,
+) -> Result<(), Error> {
+    use_code(conn, user, code).await?;
+    let (id, at) = (&user.id, now());
+    dsql::begin(conn, async |tx| {
+        user_2fa::db::delete(tx, id).await?;
+        user::db::invalidate(tx, id, at).await
     })
     .await?;
     tracing::info!(target: events::AUTH_2FA_OFF, user = user.id);

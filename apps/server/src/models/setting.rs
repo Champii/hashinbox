@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 
 use diesel::prelude::*;
+use dsql::Conn;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
@@ -21,7 +22,7 @@ use crate::error::Error;
 /// ```
 ///
 /// and generates, from them:
-/// - `name(connection)`: the key's typed value, its default when no row is
+/// - `name(conn)`: the key's typed value, its default when no row is
 ///   kept (the doc comment is the function's);
 /// - `write`: a key's JSON value parsed into its type and checked by its
 ///   `valid`, then kept; an unknown key, a wrong type or a failed check is
@@ -33,7 +34,8 @@ use crate::error::Error;
 /// in any response, to anyone (`GET /v1/version`); `private`, only to a
 /// caller holding `settings:read`; `secret`, never: listed only as set or
 /// not, and written by server code alone ([`put`]). A key's name must
-/// not be `write`, `create`, `list` or `declared`.
+/// not be `write`, `create`, `list` or `declared`, nor a statement's
+/// (`find`, `find_all`, `updated_at`, `delete`, `replace`).
 macro_rules! settings {
     (@visibility public) => { Visibility::Public };
     (@visibility private) => { Visibility::Private };
@@ -53,8 +55,8 @@ macro_rules! settings {
             ///
             /// The read, or a kept value that is not its type.
             #[allow(dead_code, reason = "a reader is there for each key, used or not")]
-            pub(crate) fn $key(connection: &mut SqliteConnection) -> anyhow::Result<$type> {
-                let kept = db::find(connection, stringify!($key))?;
+            pub(crate) async fn $key(conn: &mut Conn) -> anyhow::Result<$type> {
+                let kept = db::find(conn, stringify!($key)).await?;
                 value_of(stringify!($key), kept.as_deref(), || $default)
             }
         )+
@@ -105,8 +107,8 @@ macro_rules! settings {
         /// # Errors
         ///
         /// The read, or a kept value that is not its key's type.
-        pub(crate) fn list(connection: &mut SqliteConnection) -> anyhow::Result<Vec<Listed>> {
-            let kept = db::find_all(connection)?;
+        pub(crate) async fn list(conn: &mut Conn) -> anyhow::Result<Vec<Listed>> {
+            let kept = db::find_all(conn).await?;
             Ok(vec![$({
                 let (key, visibility) = (stringify!($key), settings!(@visibility $visibility));
                 let description = description(&[$($doc),+]);
@@ -144,8 +146,8 @@ macro_rules! settings {
 /// [`Error::invalid_argument`] for an unknown key, a wrong type or a failed
 /// check; [`Error::permission_denied`] for a secret key (only server code
 /// sets one, [`put`]); the store.
-pub(crate) fn write(
-    connection: &mut SqliteConnection,
+pub(crate) async fn write(
+    conn: &mut Conn,
     key: &str,
     value: Value,
     now: i64,
@@ -157,7 +159,7 @@ pub(crate) fn write(
         )));
     }
     let value = setting.value.to_string();
-    db::replace(connection, key, &value, setting.public, now).map_err(anyhow::Error::from)?;
+    db::replace(conn, key, &value, setting.public, now).await?;
     Ok(setting)
 }
 
@@ -169,18 +171,11 @@ pub(crate) fn write(
 ///
 /// [`Error::invalid_argument`] for an unknown key, a wrong type or a failed
 /// check; the store.
-pub(crate) fn put(
-    connection: &mut SqliteConnection,
-    key: &str,
-    value: Value,
-    now: i64,
-) -> Result<bool, Error> {
+pub(crate) async fn put(conn: &mut Conn, key: &str, value: Value, now: i64) -> Result<bool, Error> {
     let (setting, _) = declared(key, value)?;
     let value = setting.value.to_string();
-    let replaced = db::find(connection, key)
-        .map_err(anyhow::Error::from)?
-        .is_some();
-    db::replace(connection, key, &value, setting.public, now).map_err(anyhow::Error::from)?;
+    let replaced = db::find(conn, key).await?.is_some();
+    db::replace(conn, key, &value, setting.public, now).await?;
     Ok(replaced)
 }
 
@@ -279,52 +274,49 @@ fn value_of<T: DeserializeOwned>(
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
+    use dsql::{Conn, prelude::RunQueryDsl};
 
     /// Key `key`'s kept JSON, if written.
-    pub(crate) fn find(
-        connection: &mut SqliteConnection,
-        key: &str,
-    ) -> QueryResult<Option<String>> {
+    pub(crate) async fn find(conn: &mut Conn, key: &str) -> QueryResult<Option<String>> {
         setting::table
             .find(key)
             .select(setting::value)
-            .first(connection)
+            .first(conn)
+            .await
             .optional()
     }
 
     /// Every kept JSON, by key.
-    pub(crate) fn find_all(
-        connection: &mut SqliteConnection,
-    ) -> QueryResult<BTreeMap<String, String>> {
+    pub(crate) async fn find_all(conn: &mut Conn) -> QueryResult<BTreeMap<String, String>> {
         let rows = setting::table
             .select((setting::key, setting::value))
-            .load::<(String, String)>(connection)?;
+            .load::<(String, String)>(conn)
+            .await?;
         Ok(rows.into_iter().collect())
     }
 
     /// When key `key` was last written (Unix ms), if it is kept.
-    pub(crate) fn updated_at(
-        connection: &mut SqliteConnection,
-        key: &str,
-    ) -> QueryResult<Option<i64>> {
+    pub(crate) async fn updated_at(conn: &mut Conn, key: &str) -> QueryResult<Option<i64>> {
         setting::table
             .find(key)
             .select(setting::updated_at)
-            .first(connection)
+            .first(conn)
+            .await
             .optional()
     }
 
     /// Drops key `key`'s row (its default again): whether one was kept.
-    pub(crate) fn delete(connection: &mut SqliteConnection, key: &str) -> QueryResult<bool> {
+    pub(crate) async fn delete(conn: &mut Conn, key: &str) -> QueryResult<bool> {
         diesel::delete(setting::table.find(key))
-            .execute(connection)
+            .execute(conn)
+            .await
             .map(|deleted| deleted == 1)
     }
 
     /// Keeps `value` (JSON) as key `key`'s at `now` (Unix ms), `public` as
     /// declared; replaces the row when there is one.
-    pub(crate) fn replace(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn replace(
+        conn: &mut Conn,
         key: &str,
         value: &str,
         public: bool,
@@ -337,7 +329,8 @@ pub(crate) mod db {
                 setting::public.eq(public),
                 setting::updated_at.eq(now),
             ))
-            .execute(connection)
+            .execute(conn)
+            .await
             .map(drop)
     }
 }

@@ -2,6 +2,7 @@
 //! action on one network) and their runs. The JSON forms of selector,
 //! filter, check and action are `crate::models::trigger`'s.
 
+use dsql::Paged as _;
 use std::sync::Arc;
 
 use axum::{
@@ -24,7 +25,6 @@ use ::trigger::{Stats, actions::Call, conditions::Logic, selection::Selector};
 use super::jobs::JobState;
 use crate::{
     api::AppState,
-    db::Paged as _,
     models::{
         Trigger,
         trigger::{Check, Filter},
@@ -75,9 +75,9 @@ async fn list(
 ) -> Result<Json<ListResponse>, Error> {
     scope::require!(session, "com.hashinbox.triggers:read");
     let Query(index) = index?;
-    let page = index.page("triggers", |cursor| Some(cursor.to_owned()))?;
+    let page = index.page("triggers")?;
     let limit = page.limit;
-    let triggers = triggers::list_page(&state.db, page).await?;
+    let triggers = dsql::with_conn(&state.db, async |c| triggers::list_page(c, page).await).await?;
     Ok(Json(ListResponse {
         next_cursor: triggers.cursor(limit),
         triggers,
@@ -173,8 +173,11 @@ async fn create(
     scope::require!(caller, "com.hashinbox.triggers");
     let Json(request) = request?;
     let definitions = request.triggers.into_iter().map(Into::into).collect();
-    let (container, db, actions) = (&state.container, &state.db, &state.actions);
-    let triggers = triggers::create(container, db, actions, definitions).await?;
+    let (container, actions) = (&state.container, &state.actions);
+    let triggers = dsql::with_conn(&state.db, async |c| {
+        triggers::create(container, c, actions, definitions).await
+    })
+    .await?;
     Ok((StatusCode::CREATED, Json(CreateResponse { triggers })))
 }
 
@@ -207,7 +210,9 @@ async fn read(
     Path(path): Path<TriggerPath>,
 ) -> Result<Json<Trigger>, Error> {
     scope::require!(session, "com.hashinbox.triggers:read");
-    Ok(Json(triggers::read(&state.db, path.id).await?))
+    Ok(Json(
+        dsql::with_conn(&state.db, async |c| triggers::read(c, path.id).await).await?,
+    ))
 }
 
 #[scope::utoipa(
@@ -239,8 +244,10 @@ async fn replace(
 ) -> Result<Json<Trigger>, Error> {
     scope::require!(caller, "com.hashinbox.triggers");
     let Json(definition) = request?;
-    let (container, db, actions) = (&state.container, &state.db, &state.actions);
-    let trigger = triggers::replace(container, db, actions, path.id, definition.into());
+    let (container, actions) = (&state.container, &state.actions);
+    let trigger = dsql::with_conn(&state.db, async |c| {
+        triggers::replace(container, c, actions, path.id, definition.into()).await
+    });
     Ok(Json(trigger.await?))
 }
 
@@ -265,7 +272,7 @@ async fn delete(
     Path(path): Path<TriggerPath>,
 ) -> Result<StatusCode, Error> {
     scope::require!(caller, "com.hashinbox.triggers");
-    triggers::delete(&state.db, path.id).await?;
+    dsql::with_conn(&state.db, async |c| triggers::delete(c, path.id).await).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -332,9 +339,12 @@ async fn runs(
 ) -> Result<Json<RunsResponse>, Error> {
     scope::require!(session, "com.hashinbox.triggers.runs:read");
     let Query(index) = index?;
-    let page = index.page("runs", |cursor| cursor.parse().ok())?;
+    let page = index.page("runs")?;
     let limit = page.limit;
-    let runs = triggers::runs_page(&state.db, path.id, page).await?;
+    let runs = dsql::with_conn(&state.db, async |c| {
+        triggers::runs_page(c, path.id, page).await
+    })
+    .await?;
     Ok(Json(RunsResponse {
         next_cursor: runs.cursor(limit),
         runs: runs.into_iter().map(TriggerRun::from).collect(),

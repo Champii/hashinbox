@@ -464,21 +464,16 @@ impl Legs {
     }
 }
 
-/// `"{position}:{seq}"`, a null as `0`: its place in its index's legs.
-impl crate::db::Keyed for Leg {
-    fn key(&self) -> String {
-        let (position, seq) = (self.position.unwrap_or(0), self.seq.unwrap_or(0));
-        format!("{position}:{seq}")
-    }
-}
-
-/// A page key: (block position, seq).
+/// A page key: (block position, seq), written `"{position}:{seq}"`.
 pub(crate) type Key = (i64, i64);
 
-/// The key cursor `text` names, as [`Keyed`](crate::db::Keyed) wrote it.
-pub(crate) fn parse_key(text: &str) -> Option<Key> {
-    let (position, seq) = text.split_once(':')?;
-    Some((position.parse().ok()?, seq.parse().ok()?))
+/// Its place in its index's legs, a null as `0`.
+impl dsql::Keyed for Leg {
+    type Key = Key;
+
+    fn key(&self) -> Key {
+        (self.position.unwrap_or(0), self.seq.unwrap_or(0))
+    }
 }
 
 /// A mined leg with its transaction's txid and state (null for a reward or
@@ -500,9 +495,11 @@ pub(crate) struct Movement {
 }
 
 /// Its leg's key.
-impl crate::db::Keyed for Movement {
-    fn key(&self) -> String {
-        self.leg.key()
+impl dsql::Keyed for Movement {
+    type Key = Key;
+
+    fn key(&self) -> Key {
+        dsql::Keyed::key(&self.leg)
     }
 }
 
@@ -510,7 +507,7 @@ impl crate::db::Keyed for Movement {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
-    use crate::db::Page;
+    use dsql::{Conn, InsertAll as _, Page, prelude::RunQueryDsl};
 
     /// The legs of `network`'s wallet indexes at or above `from`. An index
     /// id starts `{chain}.{network}.` and holds no other dot there: those
@@ -538,8 +535,8 @@ pub(crate) mod db {
     /// At most `page.limit` mined legs of wallet index `index` below
     /// (position, seq) `page.after` when given, latest first, each with its
     /// transaction's txid and state.
-    pub(crate) fn find_page(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_page(
+        conn: &mut Conn,
         index: impl AsRef<str>,
         page: Page<Key>,
     ) -> QueryResult<Vec<Movement>> {
@@ -568,7 +565,8 @@ pub(crate) mod db {
         .bind::<Nullable<BigInt>, _>(page.after.map(|(position, _)| position))
         .bind::<BigInt, _>(page.after.map_or(0, |(_, seq)| seq))
         .bind::<BigInt, _>(page.limit)
-        .load(connection)
+        .load(conn)
+        .await
     }
 
     /// Where each of wallet indexes `indexes` continues from at
@@ -577,8 +575,8 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When the read fails or a stored total does not decode.
-    fn find_running(
-        connection: &mut SqliteConnection,
+    async fn find_running(
+        conn: &mut Conn,
         indexes: &BTreeSet<String>,
         position: i64,
     ) -> anyhow::Result<BTreeMap<String, Running>> {
@@ -629,7 +627,8 @@ pub(crate) mod db {
         )
         .bind::<Text, _>(serde_json::to_string(indexes)?)
         .bind::<BigInt, _>(position)
-        .load(connection)?;
+        .load(conn)
+        .await?;
         let parse = |text: &str| -> anyhow::Result<Decimal> {
             text.parse().context("a stored total does not decode")
         };
@@ -658,20 +657,20 @@ pub(crate) mod db {
     ///
     /// When a read or the write fails (a seq an index holds), or a stored
     /// value does not decode.
-    pub(crate) fn append(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn append(
+        conn: &mut Conn,
         legs: &mut Legs,
         position: i64,
     ) -> anyhow::Result<()> {
         let indexes = legs.indexes();
-        let mut running = find_running(connection, &indexes, position)?;
+        let mut running = find_running(conn, &indexes, position).await?;
         for leg in &mut legs.0 {
             let totals = running
                 .get_mut(leg.wallet_index_id.as_ref())
                 .context("a leg's index was not read")?;
             leg.follow(totals)?;
         }
-        insert(connection, legs.iter().collect())?;
+        insert(conn, legs.to_vec()).await?;
         Ok(())
     }
 
@@ -681,13 +680,14 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When the read fails or a stored total does not decode.
-    pub(crate) fn find_total(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_total(
+        conn: &mut Conn,
         index: &WalletIndexId,
         position: i64,
     ) -> anyhow::Result<Decimal> {
         let indexes = BTreeSet::from([String::from(index.clone())]);
-        find_running(connection, &indexes, position)?
+        find_running(conn, &indexes, position)
+            .await?
             .remove(index.as_ref())
             .map(|running| running.total)
             .context("the index's totals were not read")
@@ -697,8 +697,8 @@ pub(crate) mod db {
     /// indexes `indexes` (a block kept again writes them again). The
     /// position lets `leg_wallet_index` seek to the block's legs instead of
     /// reading every leg of each index.
-    pub(crate) fn delete_in(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn delete_in(
+        conn: &mut Conn,
         block: impl AsRef<str>,
         position: i64,
         indexes: &BTreeSet<String>,
@@ -709,13 +709,14 @@ pub(crate) mod db {
                 .filter(leg::position.eq(position))
                 .filter(leg::block.eq(block.as_ref())),
         )
-        .execute(connection)
+        .execute(conn)
+        .await
     }
 
     /// Deletes the mined legs of wallet index `index` above `position`;
     /// its pending legs stay. How many.
-    pub(crate) fn delete_above(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn delete_above(
+        conn: &mut Conn,
         index: impl AsRef<str>,
         position: i64,
     ) -> QueryResult<usize> {
@@ -724,7 +725,8 @@ pub(crate) mod db {
                 .filter(leg::wallet_index_id.eq(index.as_ref()))
                 .filter(leg::position.gt(position)),
         )
-        .execute(connection)
+        .execute(conn)
+        .await
     }
 
     /// Archives at `at`, a jump's position, every coin wallet index `index`
@@ -736,8 +738,8 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When the write fails or a stored amount does not decode.
-    pub(crate) fn archive(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn archive(
+        conn: &mut Conn,
         index: impl AsRef<str>,
         at: i64,
     ) -> anyhow::Result<Option<Decimal>> {
@@ -770,7 +772,8 @@ pub(crate) mod db {
         )
         .bind::<Text, _>(index.as_ref())
         .bind::<BigInt, _>(at)
-        .load(connection)?;
+        .load(conn)
+        .await?;
         let amounts = rows
             .into_iter()
             .map(|row| {
@@ -784,22 +787,23 @@ pub(crate) mod db {
 
     /// Deletes the legs of `kind` of `network`'s wallet indexes at or above
     /// `from` (a reorg's: [`ADJUSTMENT`], which hold no block to go with).
-    pub(crate) fn delete_kind_from(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn delete_kind_from(
+        conn: &mut Conn,
         network: &Network,
         from: i64,
         kind: i32,
     ) -> QueryResult<usize> {
         diesel::delete(of_network_from!(network, from).filter(leg::kind.eq(kind)))
-            .execute(connection)
+            .execute(conn)
+            .await
     }
 
     /// Sets the transaction legs of `network`'s wallet indexes at or above
     /// `from` pending (no block, position, seq or totals): a reorg's, once
     /// only this server's sends' are left there. Rewards keep their block
     /// and go with it. How many.
-    pub(crate) fn set_pending_from(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn set_pending_from(
+        conn: &mut Conn,
         network: &Network,
         from: i64,
     ) -> QueryResult<usize> {
@@ -814,13 +818,14 @@ pub(crate) mod db {
                 leg::total_received_usd.eq(None::<String>),
                 leg::total_sent_usd.eq(None::<String>),
             ))
-            .execute(connection)
+            .execute(conn)
+            .await
     }
 
     /// The position of the last mined leg (or adjustment) of wallet index
     /// `index` below `below`, if any.
-    pub(crate) fn find_last_position(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_last_position(
+        conn: &mut Conn,
         index: impl AsRef<str>,
         below: i64,
     ) -> QueryResult<Option<i64>> {
@@ -828,28 +833,26 @@ pub(crate) mod db {
             .filter(leg::wallet_index_id.eq(index.as_ref()))
             .filter(leg::position.lt(below))
             .select(diesel::dsl::max(leg::position))
-            .first(connection)
+            .first(conn)
+            .await
     }
 
     /// Whether leg `id` is kept.
-    pub(crate) fn is_kept(connection: &mut SqliteConnection, id: &str) -> QueryResult<bool> {
-        diesel::select(diesel::dsl::exists(leg::table.find(id))).get_result(connection)
+    pub(crate) async fn is_kept(conn: &mut Conn, id: &str) -> QueryResult<bool> {
+        diesel::select(diesel::dsl::exists(leg::table.find(id)))
+            .get_result(conn)
+            .await
     }
 
     /// Keeps `rows`, in one statement.
-    pub(crate) fn insert(connection: &mut SqliteConnection, rows: Vec<&Leg>) -> QueryResult<usize> {
-        if rows.is_empty() {
-            return Ok(0);
-        }
-        diesel::insert_into(leg::table)
-            .values(rows)
-            .execute(connection)
+    pub(crate) async fn insert(conn: &mut Conn, rows: Vec<Leg>) -> QueryResult<usize> {
+        leg::table.insert_all(conn, rows).await
     }
 
     /// Deletes the legs of transaction `transaction` of any block but
     /// `block`, or none (pending): it is mined in `block` now.
-    pub(crate) fn delete_moved(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn delete_moved(
+        conn: &mut Conn,
         block: impl AsRef<str>,
         transaction: impl AsRef<str>,
     ) -> QueryResult<usize> {
@@ -858,12 +861,13 @@ pub(crate) mod db {
                 .filter(leg::transaction.eq(transaction.as_ref()))
                 .filter(leg::block.is_null().or(leg::block.ne(block.as_ref()))),
         )
-        .execute(connection)
+        .execute(conn)
+        .await
     }
 
     /// How many legs (movements and rewards) every network keeps.
-    pub(crate) fn count(connection: &mut SqliteConnection) -> QueryResult<i64> {
-        leg::table.count().get_result(connection)
+    pub(crate) async fn count(conn: &mut Conn) -> QueryResult<i64> {
+        leg::table.count().get_result(conn).await
     }
 
     /// Every unspent coin of `addresses` (all of `network`), as inputs, in
@@ -872,8 +876,8 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When the read fails or a stored value does not decode.
-    pub(crate) fn find_unspent(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_unspent(
+        conn: &mut Conn,
         network: &Network,
         addresses: &[&str],
     ) -> anyhow::Result<Vec<Input>> {
@@ -921,7 +925,8 @@ pub(crate) mod db {
         .bind::<Text, _>(network.chain.as_str())
         .bind::<Text, _>(&network.name)
         .bind::<Text, _>(serde_json::to_string(addresses)?)
-        .load(connection)?;
+        .load(conn)
+        .await?;
         rows.into_iter()
             .map(|row| {
                 let height = uint(row.height)?;

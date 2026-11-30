@@ -1,6 +1,7 @@
 //! `/v1/wallets/{id}/indexes/{asset}/legs`: an index's mined legs, latest
 //! first, a page at a time (its pending legs are on the index itself).
 
+use dsql::Paged as _;
 use std::sync::Arc;
 
 use axum::{
@@ -13,12 +14,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use crate::models::Session;
 
 use super::wallet_indexes::IndexPath;
-use crate::{
-    api::AppState,
-    db::Paged as _,
-    models::leg::{self, Movement},
-    usecase::wallets,
-};
+use crate::{api::AppState, models::leg::Movement, usecase::wallets};
 use crate::{api::IndexParams, error::Error};
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
@@ -68,10 +64,13 @@ async fn legs(
         id = path.id
     );
     let Query(index) = index?;
-    let page = index.page("legs", leg::parse_key)?;
+    let page = index.page("legs")?;
     let limit = page.limit;
     let id = path.wallet()?;
-    let legs = wallets::legs_page(&state.container, &state.db, &id, &path.asset, page).await?;
+    let legs = dsql::with_conn(&state.db, async |c| {
+        wallets::legs_page(&state.container, c, &id, &path.asset, page).await
+    })
+    .await?;
     Ok(Json(LegsResponse {
         next_cursor: legs.cursor(limit),
         legs,

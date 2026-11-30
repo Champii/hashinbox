@@ -13,7 +13,7 @@ use ::trigger::{
     selection::{BalanceKind, Selector, Target, This},
 };
 use base::{Address, Asset, Chain, Decimal, Network, testing::Fees};
-use diesel::{Connection as _, SqliteConnection, connection::SimpleConnection as _};
+use dsql::prelude::SimpleAsyncConnection as _;
 
 use super::support::scripted::network;
 use crate::{
@@ -91,50 +91,68 @@ INSERT INTO leg (id, block, \"transaction\", leg_index, kind, address, asset, am
 INSERT INTO network_index (chain, network, tip, confirmed) VALUES ('bitcoin', 'regtest', 3, 2);
 ";
 
-/// A migrated, seeded temp file, a runtime for fee estimates, and a raw
-/// connection to it.
-fn seeded() -> (tempfile::TempDir, tokio::runtime::Runtime, SqliteConnection) {
+/// The seeded file's pool, one pooled connection and the runtime that
+/// runs its async statements (and fee estimates).
+struct Store {
+    runtime: tokio::runtime::Runtime,
+    conn: dsql::Pooled,
+    _db: crate::db::Db,
+}
+
+impl Store {
+    /// Runs `work` on the pooled connection to its end.
+    fn run<T>(&mut self, work: impl AsyncFnOnce(&mut dsql::Conn) -> T) -> T {
+        self.runtime.block_on(work(&mut self.conn))
+    }
+
+    /// Runs `sql` (statements) on the pooled connection.
+    fn sql(&mut self, sql: &str) -> diesel::QueryResult<()> {
+        self.run(async |conn| conn.batch_execute(sql).await)
+    }
+}
+
+/// A migrated, seeded temp file and its [`Store`].
+fn seeded() -> (tempfile::TempDir, Store) {
     let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
         .build()
         .unwrap();
-    let (_, _db, directory) = runtime.block_on(super::support::db::seeded());
-    let path = directory.path().join(super::support::db::FILE);
-    let mut connection = SqliteConnection::establish(path.to_str().unwrap()).unwrap();
-    connection
-        .batch_execute("PRAGMA foreign_keys = ON;")
-        .unwrap();
-    crate::db::register(&mut connection).unwrap();
-    connection.batch_execute(SEED).unwrap();
-    (directory, runtime, connection)
+    let (_, db, directory) = runtime.block_on(super::support::db::seeded());
+    let conn = runtime.block_on(db.conn()).unwrap();
+    let mut store = Store {
+        runtime,
+        conn,
+        _db: db,
+    };
+    store.sql(SEED).unwrap();
+    (directory, store)
 }
 
 /// Tags the wallet of `address`, kept watch-only first when it is not;
 /// whether its tags changed.
-fn tag_with(
-    connection: &mut SqliteConnection,
-    address: &Address,
-    name: &str,
-) -> anyhow::Result<bool> {
-    wallet::db::insert(connection, &Wallet::from_address(address)?)?;
-    wallet::db::set_tag(connection, &wallet::WalletId::of(address)?, name, true)?
-        .ok_or_else(|| anyhow::anyhow!("the wallet is kept"))
+fn tag_with(store: &mut Store, address: &Address, name: &str) -> anyhow::Result<bool> {
+    store.run(async |conn| {
+        wallet::db::insert(conn, &Wallet::from_address(address)?).await?;
+        wallet::db::set_tag(conn, &wallet::WalletId::of(address)?, name, true)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("the wallet is kept"))
+    })
 }
 
 /// The tags of the wallet of `address`.
-fn tags_of(connection: &mut SqliteConnection, address: &Address) -> Vec<String> {
-    wallet::db::find(connection, wallet::WalletId::of(address).unwrap())
-        .unwrap()
-        .map(|wallet| wallet.tags.0.into_iter().collect())
-        .unwrap_or_default()
+fn tags_of(store: &mut Store, address: &Address) -> Vec<String> {
+    store.run(async |conn| {
+        wallet::db::find(conn, wallet::WalletId::of(address).unwrap())
+            .await
+            .unwrap()
+            .map(|wallet| wallet.tags.0.into_iter().collect())
+            .unwrap_or_default()
+    })
 }
 
-fn start_run(
-    connection: &mut SqliteConnection,
-    trigger: &str,
-    now: i64,
-) -> diesel::QueryResult<TriggerRun> {
+fn start_run(store: &mut Store, trigger: &str, now: i64) -> diesel::QueryResult<TriggerRun> {
     let run = TriggerRun::new(trigger, now);
-    trigger_run::db::insert(connection, &run)?;
+    store.run(async |conn| trigger_run::db::insert(conn, &run).await)?;
     Ok(run)
 }
 
@@ -146,8 +164,10 @@ fn id(address: &str, asset: &str) -> String {
     format!("bitcoin.regtest.{address}.{asset}")
 }
 
-fn ids(selector: &Selector, connection: &mut SqliteConnection) -> Vec<String> {
-    let found = wallet_index::db::select(connection, &network(), selector, 2).unwrap();
+fn ids(selector: &Selector, store: &mut Store) -> Vec<String> {
+    let found = store
+        .run(async |conn| wallet_index::db::select(conn, &network(), selector, 2).await)
+        .unwrap();
     found.into_iter().map(|one| one.id).collect()
 }
 
@@ -165,38 +185,42 @@ fn decimal(text: &str) -> Decimal {
 
 #[test]
 fn tags_are_kept_once_listed_and_removed() {
-    let (_directory, _runtime, mut connection) = seeded();
+    let (_directory, mut store) = seeded();
     let a = address("a");
-    assert!(tag_with(&mut connection, &a, "hot").unwrap());
-    assert!(!tag_with(&mut connection, &a, "hot").unwrap());
-    tag_with(&mut connection, &a, "deposit-1").unwrap();
-    assert_eq!(tags_of(&mut connection, &a), ["deposit-1", "hot"]);
+    assert!(tag_with(&mut store, &a, "hot").unwrap());
+    assert!(!tag_with(&mut store, &a, "hot").unwrap());
+    tag_with(&mut store, &a, "deposit-1").unwrap();
+    assert_eq!(tags_of(&mut store, &a), ["deposit-1", "hot"]);
     let id = wallet::WalletId::of(&a).unwrap();
     assert_eq!(
-        wallet::db::set_tag(&mut connection, &id, "hot", false).unwrap(),
+        store
+            .run(async |conn| wallet::db::set_tag(conn, &id, "hot", false).await)
+            .unwrap(),
         Some(true)
     );
-    assert_eq!(tags_of(&mut connection, &a), ["deposit-1"]);
+    assert_eq!(tags_of(&mut store, &a), ["deposit-1"]);
+    let nobody = "bitcoin.regtest.nobody";
     assert_eq!(
-        wallet::db::set_tag(&mut connection, "bitcoin.regtest.nobody", "hot", true).unwrap(),
+        store
+            .run(async |conn| wallet::db::set_tag(conn, nobody, "hot", true).await)
+            .unwrap(),
         None
     );
     for bad in ["", "Hot", "a.b", "a_b", &"x".repeat(65)] {
-        assert!(tag_with(&mut connection, &a, bad).is_err(), "{bad:?}");
+        assert!(tag_with(&mut store, &a, bad).is_err(), "{bad:?}");
     }
     // The schema refuses tags that are not JSON, written around the model.
     let raw = "UPDATE wallet SET tags = 'hot' WHERE id = 'bitcoin.regtest.a';";
-    assert!(connection.batch_execute(raw).is_err());
+    assert!(store.sql(raw).is_err());
 }
 
 #[test]
 fn leaves_pick_exactly_their_fully_indexed_indexes() {
-    let (_directory, _runtime, mut connection) = seeded();
-    let c = &mut connection;
-    tag_with(c, &address("a"), "hot").unwrap();
-    tag_with(c, &address("e"), "hot").unwrap();
+    let (_directory, mut store) = seeded();
+    tag_with(&mut store, &address("a"), "hot").unwrap();
+    tag_with(&mut store, &address("e"), "hot").unwrap();
     tag_with(
-        c,
+        &mut store,
         &Address::new(Network::new(Chain::new("bitcoin"), "other"), "b"),
         "hot",
     )
@@ -211,24 +235,32 @@ fn leaves_pick_exactly_their_fully_indexed_indexes() {
                 id("e", "native"),
                 "nope".into()
             ]),
-            c
+            &mut store
         ),
         [id("a", "native")]
     );
     assert_eq!(
-        ids(&asset("native"), c),
+        ids(&asset("native"), &mut store),
         [id("a", "native"), id("b", "native")]
     );
-    assert_eq!(ids(&tag("hot"), c), [id("a", "native"), id("a", "tok")]);
+    assert_eq!(
+        ids(&tag("hot"), &mut store),
+        [id("a", "native"), id("a", "tok")]
+    );
     // Another network's index is never picked.
-    assert!(ids(&Selector::Ids(vec!["bitcoin.other.a.native".into()]), c).is_empty());
+    assert!(
+        ids(
+            &Selector::Ids(vec!["bitcoin.other.a.native".into()]),
+            &mut store
+        )
+        .is_empty()
+    );
 }
 
 #[test]
 fn combinators_are_set_operations_within_the_universe() {
-    let (_directory, _runtime, mut connection) = seeded();
-    let c = &mut connection;
-    tag_with(c, &address("a"), "hot").unwrap();
+    let (_directory, mut store) = seeded();
+    tag_with(&mut store, &address("a"), "hot").unwrap();
     let universe = [
         id("a", "native"),
         id("a", "tok"),
@@ -236,14 +268,14 @@ fn combinators_are_set_operations_within_the_universe() {
         id("b", "tok"),
         id("c", "tok"),
     ];
-    assert_eq!(ids(&Selector::All(vec![]), c), universe);
-    assert!(ids(&Selector::Any(vec![]), c).is_empty());
+    assert_eq!(ids(&Selector::All(vec![]), &mut store), universe);
+    assert!(ids(&Selector::Any(vec![]), &mut store).is_empty());
     assert_eq!(
-        ids(&Selector::All(vec![tag("hot"), asset("tok")]), c),
+        ids(&Selector::All(vec![tag("hot"), asset("tok")]), &mut store),
         [id("a", "tok")]
     );
     assert_eq!(
-        ids(&Selector::Any(vec![tag("hot"), asset("tok")]), c),
+        ids(&Selector::Any(vec![tag("hot"), asset("tok")]), &mut store),
         [
             id("a", "native"),
             id("a", "tok"),
@@ -252,37 +284,35 @@ fn combinators_are_set_operations_within_the_universe() {
         ]
     );
     assert_eq!(
-        ids(&Selector::Not(Box::new(tag("hot"))), c),
+        ids(&Selector::Not(Box::new(tag("hot"))), &mut store),
         [id("b", "native"), id("b", "tok"), id("c", "tok")]
     );
     assert_eq!(
         ids(
             &Selector::All(vec![asset("native"), Selector::Not(Box::new(tag("hot")))]),
-            c
+            &mut store
         ),
         [id("b", "native")]
     ); // No tag: only addresses no tag names, whatever the tag.
-    tag_with(c, &address("b"), "cold").unwrap();
-    assert_eq!(ids(&Selector::Untagged {}, c), [id("c", "tok")]);
+    tag_with(&mut store, &address("b"), "cold").unwrap();
+    assert_eq!(ids(&Selector::Untagged {}, &mut store), [id("c", "tok")]);
 }
 
 #[test]
 fn a_tag_or_indexing_brings_indexes_in() {
-    let (_directory, _runtime, mut connection) = seeded();
-    let c = &mut connection;
-    assert!(ids(&tag("collect"), c).is_empty());
-    tag_with(c, &address("b"), "collect").unwrap();
-    tag_with(c, &address("c"), "collect").unwrap();
+    let (_directory, mut store) = seeded();
+    assert!(ids(&tag("collect"), &mut store).is_empty());
+    tag_with(&mut store, &address("b"), "collect").unwrap();
+    tag_with(&mut store, &address("c"), "collect").unwrap();
     assert_eq!(
-        ids(&tag("collect"), c),
+        ids(&tag("collect"), &mut store),
         [id("b", "native"), id("b", "tok"), id("c", "tok")]
     );
-    c.batch_execute(
-        "UPDATE wallet_index SET indexed_at = 2 WHERE id = 'bitcoin.regtest.c.native';",
-    )
-    .unwrap();
+    store
+        .sql("UPDATE wallet_index SET indexed_at = 2 WHERE id = 'bitcoin.regtest.c.native';")
+        .unwrap();
     assert_eq!(
-        ids(&tag("collect"), c),
+        ids(&tag("collect"), &mut store),
         [
             id("b", "native"),
             id("b", "tok"),
@@ -294,14 +324,16 @@ fn a_tag_or_indexing_brings_indexes_in() {
 
 #[test]
 fn balances_are_confirmed_exact_and_folded() {
-    let (_directory, _runtime, mut connection) = seeded();
+    let (_directory, mut store) = seeded();
     let all = [
         id("a", "native"),
         id("b", "native"),
         id("a", "tok"),
         id("b", "tok"),
     ];
-    let balances = wallet_index::db::find_by_ids(&mut connection, &network(), &all, 2).unwrap();
+    let balances = store
+        .run(async |conn| wallet_index::db::find_by_ids(conn, &network(), &all, 2).await)
+        .unwrap();
     // The reward above the confirmed block is not counted.
     assert_eq!(confirmed(&balances, &id("a", "native")), decimal("690"));
     assert_eq!(confirmed(&balances, &id("b", "native")), decimal("50"));
@@ -317,9 +349,9 @@ fn balances_are_confirmed_exact_and_folded() {
 }
 
 /// a sends 100 to b, fee 5; still pending.
-fn pending_send(connection: &mut SqliteConnection) {
-    connection
-        .batch_execute(
+fn pending_send(store: &mut Store) {
+    store
+        .sql(
             "INSERT INTO \"transaction\" (id, block, chain, network, txid, state, bytes, \
                broadcasted_at) \
              VALUES ('bitcoin.regtest.p',NULL,'bitcoin','regtest','p',0,x'',1); \
@@ -337,10 +369,12 @@ fn pending_send(connection: &mut SqliteConnection) {
 
 #[test]
 fn a_pending_send_is_taken_off_what_its_sender_can_spend() {
-    let (_directory, _runtime, mut connection) = seeded();
-    pending_send(&mut connection);
+    let (_directory, mut store) = seeded();
+    pending_send(&mut store);
     let ids = [id("a", "native"), id("b", "native")];
-    let balances = wallet_index::db::find_by_ids(&mut connection, &network(), &ids, 2).unwrap();
+    let balances = store
+        .run(async |conn| wallet_index::db::find_by_ids(conn, &network(), &ids, 2).await)
+        .unwrap();
     let a = &balances[&id("a", "native")];
     assert_eq!(
         (confirmed(&balances, a.id.as_ref()), a.spendable().unwrap()),
@@ -388,8 +422,7 @@ fn fee() -> Box<Amount> {
 
 #[test]
 fn holders_are_keyed_wallets_with_a_balance_of_the_asset() {
-    let (_directory, _runtime, mut connection) = seeded();
-    let c = &mut connection;
+    let (_directory, mut store) = seeded();
     let pair = |name: &str, asset: &str| {
         let asset = Asset {
             network: network(),
@@ -404,35 +437,41 @@ fn holders_are_keyed_wallets_with_a_balance_of_the_asset() {
         pair("a", "tok"),
         pair("c", "native"),
     ];
-    let held = |c: &mut SqliteConnection| {
-        let mut held =
-            wallet_index::db::find_held(c, asked.iter().map(|(to, asset)| (to, asset))).unwrap();
+    let held = |store: &mut Store| {
+        let wanted = asked.iter().map(|(to, asset)| (to, asset));
+        let mut held = store
+            .run(async |conn| wallet_index::db::find_held(conn, wanted).await)
+            .unwrap();
         held.sort();
         held
     };
     // Watch-only wallets hold nothing we can count on.
-    assert!(held(c).is_empty());
+    assert!(held(&mut store).is_empty());
 
     // Keys kept for a and b: a holds both its assets, b its 50 native (a
     // reward) and no tok; c holds native, but watch-only.
-    c.batch_execute(
-        "UPDATE wallet SET secret = x'01', curve = 'secp256k1'
+    store
+        .sql(
+            "UPDATE wallet SET secret = x'01', curve = 'secp256k1'
          WHERE id IN ('bitcoin.regtest.a', 'bitcoin.regtest.b')",
-    )
-    .unwrap();
+        )
+        .unwrap();
     let mut expected = vec![pair("a", "native"), pair("a", "tok"), pair("b", "native")];
     expected.sort();
-    assert_eq!(held(c), expected);
-    assert!(wallet_index::db::find_held(c, []).unwrap().is_empty());
+    assert_eq!(held(&mut store), expected);
+    let none = store.run(async |conn| wallet_index::db::find_held(conn, []).await);
+    assert!(none.unwrap().is_empty());
 }
 
 #[test]
 fn a_pair_is_found_only_fully_indexed() {
-    let (_directory, _runtime, mut connection) = seeded();
+    let (_directory, mut store) = seeded();
     let native = |name: &str| (address(name), Asset::native(network()));
     // c's native index is behind the confirmed block, d's never indexed.
     let wanted = [native("a"), native("b"), native("c"), native("d")];
-    let found = wallet_index::db::find(&mut connection, &network(), &wanted, 2).unwrap();
+    let found = store
+        .run(async |conn| wallet_index::db::find(conn, &network(), &wanted, 2).await)
+        .unwrap();
     let found: Vec<String> = found.into_iter().map(|one| one.id).collect();
     assert_eq!(found, [id("a", "native"), id("b", "native")]);
 }
@@ -475,7 +514,7 @@ fn the_sweep_trigger_round_trips_through_json() {
 
 #[test]
 fn triggers_and_their_runs_are_stored() {
-    let (_directory, _runtime, mut connection) = seeded();
+    let (_directory, mut store) = seeded();
     let trigger = Trigger {
         id: "sweep".to_owned(),
         chain: "bitcoin".to_owned(),
@@ -490,49 +529,72 @@ fn triggers_and_their_runs_are_stored() {
         updated_at: 1,
         last_round: None,
     };
-    trigger::db::insert(&mut connection, &trigger).unwrap();
-    assert!(trigger::db::insert(&mut connection, &trigger).is_err());
-    let found = trigger::db::find_enabled(&mut connection, &network()).unwrap();
+    // The rows written directly, around the model's own insert and delete.
+    use diesel::QueryDsl as _;
+    use dsql::prelude::RunQueryDsl as _;
+    let mut insert = || {
+        store.run(async |conn| {
+            diesel::insert_into(crate::models::schema::triggers::table)
+                .values(&trigger)
+                .execute(conn)
+                .await
+        })
+    };
+    insert().unwrap();
+    assert!(insert().is_err());
+    let found = store
+        .run(async |conn| trigger::db::find_enabled(conn, &network()).await)
+        .unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].trigger, trigger.definition());
     assert_eq!(found[0].trigger.filter, None);
     assert!(found[0].last_run.is_none(), "never run");
 
-    start_run(&mut connection, "sweep", 10).unwrap();
-    start_run(&mut connection, "sweep", 20).unwrap();
-    let found = trigger::db::find_enabled(&mut connection, &network()).unwrap();
+    start_run(&mut store, "sweep", 10).unwrap();
+    start_run(&mut store, "sweep", 20).unwrap();
+    let found = store
+        .run(async |conn| trigger::db::find_enabled(conn, &network()).await)
+        .unwrap();
     assert_eq!(found[0].last_run, Some(20));
-    assert!(start_run(&mut connection, "missing", 10).is_err());
+    assert!(start_run(&mut store, "missing", 10).is_err());
 
-    assert_eq!(trigger::db::delete(&mut connection, "sweep").unwrap(), 1);
-    assert!(
-        trigger_run::db::find_page(
-            &mut connection,
-            "sweep",
-            crate::db::Page {
-                after: None,
-                limit: 10
-            }
-        )
-        .unwrap()
-        .is_empty()
-    );
+    let deleted = store
+        .run(async |conn| {
+            diesel::delete(crate::models::schema::triggers::table.find("sweep"))
+                .execute(conn)
+                .await
+        })
+        .unwrap();
+    assert_eq!(deleted, 1);
+    let page = dsql::Page {
+        after: None,
+        limit: 10,
+    };
+    let runs = store.run(async |conn| trigger_run::db::find_page(conn, "sweep", page).await);
+    assert!(runs.unwrap().is_empty());
 }
 
 #[test]
 fn a_tag_picks_its_wallets_indexes_on_their_network_only() {
-    let (_directory, _runtime, mut connection) = seeded();
-    let c = &mut connection;
+    let (_directory, mut store) = seeded();
     let other = Network::new(Chain::new("bitcoin"), "other");
-    let picked = |c: &mut SqliteConnection, selector: &Selector| -> Vec<String> {
-        let found = wallet_index::db::select(c, &other, selector, 3).unwrap();
+    let picked = |store: &mut Store, selector: &Selector| -> Vec<String> {
+        let found = store
+            .run(async |conn| wallet_index::db::select(conn, &other, selector, 3).await)
+            .unwrap();
         found.into_iter().map(|one| one.id).collect()
     };
-    tag_with(c, &address("a"), "hot").unwrap();
-    assert_eq!(ids(&tag("hot"), c), [id("a", "native"), id("a", "tok")]);
+    tag_with(&mut store, &address("a"), "hot").unwrap();
+    assert_eq!(
+        ids(&tag("hot"), &mut store),
+        [id("a", "native"), id("a", "tok")]
+    );
     // The tag is on regtest's a, not on other's; other's a is still picked.
-    assert!(picked(c, &tag("hot")).is_empty());
-    assert_eq!(picked(c, &asset("native")), ["bitcoin.other.a.native"]);
+    assert!(picked(&mut store, &tag("hot")).is_empty());
+    assert_eq!(
+        picked(&mut store, &asset("native")),
+        ["bitcoin.other.a.native"]
+    );
 }
 
 fn send(source: Target, destination: Target, amount: Amount) -> SendInput {
@@ -555,11 +617,7 @@ type Plan = Vec<(String, String, String)>;
 
 /// The jobs `send` starts over the store with `this` (native indexes by
 /// name) kept, each spend priced 100 sats.
-fn plan(
-    connection: &mut SqliteConnection,
-    send: &SendInput,
-    this: &[&str],
-) -> anyhow::Result<Plan> {
+fn plan(store: &mut Store, send: &SendInput, this: &[&str]) -> anyhow::Result<Plan> {
     let network = network();
     let assets = [("native", 8), ("tok", 2)]
         .into_iter()
@@ -575,13 +633,16 @@ fn plan(
         })
         .collect();
     let fees = Fees::new(network.clone(), decimal("100"));
-    let mut store = Sqlite::new(connection, network.clone(), int(TIP)?);
-    let mut on = Context::new(&mut store, &fees, &assets, &network, 100_000, None);
     let Target::Select(kept) = ids_of(this) else {
         unreachable!("ids are a selector")
     };
-    let kept = futures_executor::block_on(on.select(&kept))?;
-    let jobs = futures_executor::block_on(Transfer.run(send, &mut on.with(kept)))?;
+    let confirmed = int(TIP)?;
+    let jobs = store.run(async |conn| {
+        let mut store = Sqlite::new(conn, network.clone(), confirmed);
+        let mut on = Context::new(&mut store, &fees, &assets, &network, 100_000, None);
+        let kept = on.select(&kept).await?;
+        Transfer.run(send, &mut on.with(kept)).await
+    })?;
     let sends = jobs.into_iter().map(|job| {
         let intent: SendIntent = serde_json::from_value(job.input).unwrap();
         (intent.address, intent.to, intent.amount)
@@ -591,14 +652,15 @@ fn plan(
 
 #[test]
 fn a_send_pays_per_source_or_per_destination() {
-    let (_directory, _runtime, mut connection) = seeded();
+    let (_directory, mut store) = seeded();
     // Only a keyed source sends.
     for name in ["a", "b"] {
         let key = crypto::SecretBytes::new(vec![1]);
         let keyed = Wallet::new(&address(name), crypto::Curve::Secp256k1, key).unwrap();
-        wallet::db::insert(&mut connection, &keyed).unwrap();
+        store
+            .run(async |conn| wallet::db::insert(conn, &keyed).await)
+            .unwrap();
     }
-    let c = &mut connection;
     let sent = |from: &str, to: &str, amount: &str| {
         vec![(address(from).value, address(to).value, amount.to_owned())]
     };
@@ -610,7 +672,10 @@ fn a_send_pays_per_source_or_per_destination() {
         ids_of(&["b"]),
         Arithmetic::Sub(balance(), fee()),
     );
-    assert_eq!(plan(c, &sweep, &["a", "b"]).unwrap(), sent("a", "b", "590"));
+    assert_eq!(
+        plan(&mut store, &sweep, &["a", "b"]).unwrap(),
+        sent("a", "b", "590")
+    );
 
     // One source to many: each destination's shortfall up to 100 sats.
     let shortfall = Arithmetic::Max(
@@ -618,22 +683,27 @@ fn a_send_pays_per_source_or_per_destination() {
         Box::new(value("0")),
     );
     let fund = send(ids_of(&["a"]), this(None), shortfall);
-    assert_eq!(plan(c, &fund, &["b"]).unwrap(), sent("a", "b", "50"));
+    assert_eq!(
+        plan(&mut store, &fund, &["b"]).unwrap(),
+        sent("a", "b", "50")
+    );
 
     // Many to many is refused.
     let tangled = send(this(None), ids_of(&["a", "b"]), *balance());
-    assert!(plan(c, &tangled, &["a", "b"]).is_err());
+    assert!(plan(&mut store, &tangled, &["a", "b"]).is_err());
 }
 
 #[test]
 fn a_send_to_many_is_one_job_per_payment_in_order() {
-    let (_directory, _runtime, mut connection) = seeded();
+    let (_directory, mut store) = seeded();
     let key = crypto::SecretBytes::new(vec![1]);
     let keyed = Wallet::new(&address("a"), crypto::Curve::Secp256k1, key).unwrap();
-    wallet::db::insert(&mut connection, &keyed).unwrap();
+    store
+        .run(async |conn| wallet::db::insert(conn, &keyed).await)
+        .unwrap();
     // f: a second destination fully indexed in native.
-    connection
-        .batch_execute(
+    store
+        .sql(
             "INSERT INTO wallet (id, chain, network, address) VALUES
               ('bitcoin.regtest.f','bitcoin','regtest','f');
              INSERT INTO wallet_index
@@ -644,17 +714,19 @@ fn a_send_to_many_is_one_job_per_payment_in_order() {
     let pay = send(ids_of(&["a"]), this(None), value("0.0000001"));
     let paid = |to: &str| (address("a").value, address(to).value, "10".to_owned());
     assert_eq!(
-        plan(&mut connection, &pay, &["b", "f"]).unwrap(),
+        plan(&mut store, &pay, &["b", "f"]).unwrap(),
         [paid("b"), paid("f")]
     );
 }
 
 #[test]
 fn a_pending_balance_counts_what_is_already_on_its_way() {
-    let (_directory, _runtime, mut connection) = seeded();
-    pending_send(&mut connection);
+    let (_directory, mut store) = seeded();
+    pending_send(&mut store);
     let ids = [id("a", "native"), id("b", "native")];
-    let balances = wallet_index::db::find_by_ids(&mut connection, &network(), &ids, 2).unwrap();
+    let balances = store
+        .run(async |conn| wallet_index::db::find_by_ids(conn, &network(), &ids, 2).await)
+        .unwrap();
     let held = |name: &str, kind| {
         let index = balances[&id(name, "native")].clone().index().unwrap();
         index.held(kind).clone()

@@ -46,7 +46,7 @@ async fn read(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<ReadResponse>, Error> {
     scope::require!(caller, "com.hashinbox.recovery");
-    let created_at = recovery::set_at(&state.db).await?;
+    let created_at = dsql::with_conn(&state.db, recovery::set_at).await?;
     let set = created_at.is_some();
     Ok(Json(ReadResponse { set, created_at }))
 }
@@ -82,7 +82,11 @@ async fn create(
     State(state): State<Arc<AppState>>,
 ) -> Result<(StatusCode, Json<CreateResponse>), Error> {
     scope::require!(caller, "com.hashinbox.recovery");
-    let mnemonic = recovery::create(&state.db, &caller.user.id).await?;
+    let words = recovery::generate().await?;
+    let mnemonic = dsql::with_conn(&state.db, async |c| {
+        recovery::create(c, &caller.user.id, words).await
+    })
+    .await?;
     let passphrase = mnemonic.to_string();
     Ok((StatusCode::CREATED, Json(CreateResponse { passphrase })))
 }
@@ -104,6 +108,9 @@ async fn create(
 )]
 async fn remove(caller: Caller, State(state): State<Arc<AppState>>) -> Result<StatusCode, Error> {
     scope::require!(caller, "com.hashinbox.recovery");
-    recovery::remove(&state.db, &caller.user.id).await?;
+    dsql::with_conn(&state.db, async |c| {
+        recovery::remove(c, &caller.user.id).await
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }

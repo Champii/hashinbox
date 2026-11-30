@@ -78,22 +78,22 @@ impl Candles {
     ///
     /// # Errors
     ///
-    /// When the read or the write fails.
+    /// When no connection is lent, or the read or the write fails.
     pub(crate) async fn tick(&self, now: u64) -> anyhow::Result<()> {
         let start = int(now / 1000 / 3600 * 3600)?;
         let empty = self.candles.is_empty();
-        let (assets, feeds, kept) = self
-            .db
-            .read(move |connection| {
-                let assets = network_asset::db::find_one_per_ticker(connection)?;
-                let feeds = market::db::find_feeds(connection)?;
-                let kept = match empty {
-                    true => Some(market_candle_1h::db::find_of_hour(connection, start)?),
-                    false => None,
-                };
-                Ok((assets, feeds, kept))
-            })
-            .await?;
+        let mut conn = self.db.conn().await?;
+        let (assets, feeds, kept) = dsql::read(&mut conn, async |tx| {
+            let assets = network_asset::db::find_one_per_ticker(tx).await?;
+            let feeds = market::db::find_feeds(tx).await?;
+            let kept = match empty {
+                true => Some(market_candle_1h::db::find_of_hour(tx, start).await?),
+                false => None,
+            };
+            anyhow::Ok((assets, feeds, kept))
+        })
+        .await?;
+        drop(conn);
         if let Some(kept) = kept {
             self.candles.load(kept);
         }
@@ -119,9 +119,11 @@ impl Candles {
             }
         }
         let moved = self.candles.add(answers.iter().flatten().flatten());
-        self.db
-            .write(move |connection| Ok(market_candle_1h::db::save(connection, &moved)?))
-            .await?;
+        let mut conn = self.db.conn().await?;
+        dsql::begin(&mut conn, async |tx| {
+            market_candle_1h::db::save(tx, &moved).await
+        })
+        .await?;
         Ok(())
     }
 }

@@ -5,15 +5,14 @@
 //! issue checks.
 
 use crypto::{mnemonic::Mnemonic, password};
-use diesel::{QueryResult, SqliteConnection};
+use diesel::QueryResult;
+use dsql::Conn;
 use scope::Scopes;
 
 use super::now;
 use crate::error::{Error, reason};
 use crate::{
-    auth,
-    db::Db,
-    events,
+    auth, events,
     models::{
         Caller, Client, Session, User, UserKey,
         session::{Amr, Invalid, MAX_TTL},
@@ -47,10 +46,10 @@ fn session_expired() -> Error {
 ///
 /// 401 when malformed or forged, or its key or user is not kept;
 /// `session_expired` when genuine but no longer accepted; the store.
-pub(crate) async fn authenticate(db: &Db, token: &str, now: i64) -> Result<Caller, Error> {
+pub(crate) async fn authenticate(conn: &mut Conn, token: &str, now: i64) -> Result<Caller, Error> {
     if token.starts_with(user_key::SECRET_PREFIX) {
         let secret = KeySecret::parse(token).ok_or_else(bearer_required)?;
-        return by_secret(db, &secret, now).await;
+        return by_secret(conn, &secret, now).await;
     }
     let session = Session::from_jwt(token, now.div_euclid(1000)).map_err(|invalid| {
         if invalid == Invalid::EXPIRED {
@@ -60,21 +59,20 @@ pub(crate) async fn authenticate(db: &Db, token: &str, now: i64) -> Result<Calle
         }
     })?;
     match session.client.clone() {
-        Client::User(id) => by_user_session(db, id, session).await,
-        Client::Key(id) => by_key_session(db, id, session, now).await,
+        Client::User(id) => by_user_session(conn, id, session).await,
+        Client::Key(id) => by_key_session(conn, id, session, now).await,
     }
 }
 
 /// A key's bearer `secret`: its key and user, and a session of the key's
 /// scopes issued now, signed by no one.
-async fn by_secret(db: &Db, secret: &KeySecret, now: i64) -> Result<Caller, Error> {
+async fn by_secret(conn: &mut Conn, secret: &KeySecret, now: i64) -> Result<Caller, Error> {
     let hash = secret.hash();
-    let found = db
-        .read(move |connection| {
-            let key = user_key::db::find_by_secret_hash(connection, &hash)?;
-            Ok(with_user(connection, key)?)
-        })
-        .await?;
+    let found = dsql::read(conn, async |tx| {
+        let key = user_key::db::find_by_secret_hash(tx, &hash).await?;
+        with_user(tx, key).await
+    })
+    .await?;
     let (key, user) = found.ok_or_else(bearer_required)?;
     let client = Client::Key(key.id.clone());
     let session = Session::new(client, None, key.scopes.clone(), now.div_euclid(1000), 0);
@@ -87,14 +85,13 @@ async fn by_secret(db: &Db, secret: &KeySecret, now: i64) -> Result<Caller, Erro
 
 /// A user's `session` (`kid: user/{id}`): signed with user `id`'s session
 /// secret, and accepted by it.
-async fn by_user_session(db: &Db, id: String, session: Session) -> Result<Caller, Error> {
+async fn by_user_session(conn: &mut Conn, id: String, session: Session) -> Result<Caller, Error> {
     let passphrase = session.amr.contains(&Amr::Passphrase);
-    let (user, recovery_set_at) = db
-        .read(move |connection| {
-            let user = user::db::find(connection, &id)?;
-            Ok((user, recovery_set_at(connection, passphrase)?))
-        })
-        .await?;
+    let (user, recovery_set_at) = dsql::read(conn, async |tx| {
+        let user = user::db::find(tx, &id).await?;
+        QueryResult::Ok((user, recovery_set_at(tx, passphrase).await?))
+    })
+    .await?;
     let user = user
         .filter(|user| session.is_signed_by(&user.session_secret))
         .ok_or_else(bearer_required)?;
@@ -110,15 +107,19 @@ async fn by_user_session(db: &Db, id: String, session: Session) -> Result<Caller
 
 /// A key's `session` (`kid: hip/…`, key `id`) at `now` (Unix ms): signed
 /// with the key's secret, and accepted by the key and its user.
-async fn by_key_session(db: &Db, id: String, session: Session, now: i64) -> Result<Caller, Error> {
+async fn by_key_session(
+    conn: &mut Conn,
+    id: String,
+    session: Session,
+    now: i64,
+) -> Result<Caller, Error> {
     let passphrase = session.amr.contains(&Amr::Passphrase);
-    let (found, recovery_set_at) = db
-        .read(move |connection| {
-            let key = user_key::db::find(connection, &id)?;
-            let found = with_user(connection, key)?;
-            Ok((found, recovery_set_at(connection, passphrase)?))
-        })
-        .await?;
+    let (found, recovery_set_at) = dsql::read(conn, async |tx| {
+        let key = user_key::db::find(tx, &id).await?;
+        let found = with_user(tx, key).await?;
+        QueryResult::Ok((found, recovery_set_at(tx, passphrase).await?))
+    })
+    .await?;
     let (key, user) = found
         .filter(|(key, _)| session.is_signed_by(key.secret.as_bytes()))
         .ok_or_else(bearer_required)?;
@@ -130,26 +131,22 @@ async fn by_key_session(db: &Db, id: String, session: Session, now: i64) -> Resu
 }
 
 /// `key`, if kept, with its user, if kept.
-fn with_user(
-    connection: &mut SqliteConnection,
-    key: Option<UserKey>,
-) -> QueryResult<Option<(UserKey, User)>> {
+async fn with_user(conn: &mut Conn, key: Option<UserKey>) -> QueryResult<Option<(UserKey, User)>> {
     let Some(key) = key else {
         return Ok(None);
     };
-    Ok(user::db::find(connection, &key.user_id)?.map(|user| (key, user)))
+    Ok(user::db::find(conn, &key.user_id)
+        .await?
+        .map(|user| (key, user)))
 }
 
 /// When the recovery passphrase was set (Unix ms), read only for a
 /// `passphrase` login's session, the one it can end.
-fn recovery_set_at(
-    connection: &mut SqliteConnection,
-    passphrase: bool,
-) -> QueryResult<Option<i64>> {
+async fn recovery_set_at(conn: &mut Conn, passphrase: bool) -> QueryResult<Option<i64>> {
     if !passphrase {
         return Ok(None);
     }
-    setting::db::updated_at(connection, setting::RECOVERY_PASSPHRASE)
+    setting::db::updated_at(conn, setting::RECOVERY_PASSPHRASE).await
 }
 
 /// What a login proves who it is with.
@@ -243,11 +240,88 @@ pub(crate) fn issue_for_user(
     }
 }
 
-/// The session `login` asks for, with its user. A wrong email, password,
-/// passphrase or code answers the same, after the same hash check: an
-/// unknown email's password is checked against a decoy hash, and the
-/// passphrase against the recovery hash (the decoy when none is set)
-/// whatever the email.
+/// What a login is checked against, read at `asked_at` (Unix seconds):
+/// its user, if kept, and the hash its credential must match.
+pub(crate) struct Claim {
+    user: Option<User>,
+    hash: String,
+    asked_at: i64,
+}
+
+/// A login's user, its credential proven ([`Claim::check`]), and when the
+/// login was asked (Unix seconds).
+pub(crate) struct Proven {
+    user: User,
+    asked_at: i64,
+}
+
+/// A login's first step, one read: what `login` is checked against. A
+/// wrong email, password, passphrase or code answers the same, after the
+/// same hash check: an unknown email's password is checked against a decoy
+/// hash, and the passphrase against the recovery hash (the decoy when none
+/// is set) whatever the email.
+///
+/// # Errors
+///
+/// The store.
+pub(crate) async fn claim(conn: &mut Conn, login: &Login) -> Result<Claim, Error> {
+    let email = login.email.trim();
+    let passphrase = login.credential.amr() == Amr::Passphrase;
+    let asked_at = now().div_euclid(1000);
+    let (user, recovery) = dsql::read(conn, async |tx| {
+        let user = user::db::find_by_email(tx, email).await?;
+        let recovery = if passphrase {
+            setting::recovery_passphrase(tx).await?
+        } else {
+            None
+        };
+        anyhow::Ok((user, recovery))
+    })
+    .await?;
+    let hash = match login.credential {
+        Credential::Password(_) => user.as_ref().and_then(|user| user.password_hash.clone()),
+        Credential::Passphrase(_) => recovery,
+    };
+    let hash = hash.unwrap_or_else(|| password::DECOY.clone());
+    Ok(Claim {
+        user,
+        hash,
+        asked_at,
+    })
+}
+
+impl Claim {
+    /// A login's second step: `login`'s credential checked against the
+    /// hash, on a blocking thread. It is slow: hold no connection across it.
+    ///
+    /// # Errors
+    ///
+    /// Unauthenticated, `wrong_credentials`, for a wrong email, password or
+    /// passphrase, or a disabled user.
+    pub(crate) async fn check(self, login: &Login) -> Result<Proven, Error> {
+        let typed = match &login.credential {
+            Credential::Password(typed) => typed.clone(),
+            Credential::Passphrase(typed) => {
+                Mnemonic::parse(typed).map_or_else(|_| typed.clone(), |words| words.to_string())
+            }
+        };
+        let hash = self.hash;
+        let right = tokio::task::spawn_blocking(move || password::verify(&typed, &hash))
+            .await
+            .map_err(|_| Error::unavailable("the password check did not finish"))?;
+        let user = self.user.filter(|user| right && user.disabled_at.is_none());
+        let Some(user) = user else {
+            let (email, method) = (login.email.trim(), login.credential.amr());
+            tracing::info!(target: events::AUTH_LOGIN_FAILED, email, method = method.name());
+            return Err(wrong_credentials());
+        };
+        let asked_at = self.asked_at;
+        Ok(Proven { user, asked_at })
+    }
+}
+
+/// A login's last step: the session `login` asks for, with its user
+/// (`proven`), its two-factor code used in one write.
 ///
 /// It is issued as of the read that found the hash it was checked against:
 /// a password or passphrase replaced since ends it (`invalidated_at`,
@@ -255,67 +329,38 @@ pub(crate) fn issue_for_user(
 ///
 /// # Errors
 ///
-/// Unauthenticated, `wrong_credentials`, for a wrong email, password,
-/// passphrase or code (or a disabled user), `totp_required` when the rest is
-/// right and no code was sent; invalid or denied scopes or ttl; the store.
-pub(crate) async fn login(db: &Db, login: Login) -> Result<(Issued, User), Error> {
-    let email = login.email.trim().to_owned();
-    let method = login.credential.amr();
-    let (by, passphrase) = (email.clone(), method == Amr::Passphrase);
-    let asked_at = now().div_euclid(1000);
-    let (user, recovery) = db
-        .read(move |connection| {
-            let user = user::db::find_by_email(connection, &by)?;
-            let recovery = if passphrase {
-                setting::recovery_passphrase(connection)?
-            } else {
-                None
-            };
-            Ok((user, recovery))
-        })
-        .await?;
-    let (typed, hash) = match login.credential {
-        Credential::Password(typed) => (
-            typed,
-            user.as_ref().and_then(|user| user.password_hash.clone()),
-        ),
-        Credential::Passphrase(typed) => {
-            let typed = Mnemonic::parse(&typed).map_or(typed, |words| words.to_string());
-            (typed, recovery)
-        }
-    };
-    let hash = hash.unwrap_or_else(|| password::DECOY.clone());
-    let right = tokio::task::spawn_blocking(move || password::verify(&typed, &hash))
-        .await
-        .map_err(|_| Error::unavailable("the password check did not finish"))?;
-    let user = user.filter(|user| right && user.disabled_at.is_none());
-    let Some(user) = user else {
-        tracing::info!(target: events::AUTH_LOGIN_FAILED, email, method = method.name());
-        return Err(wrong_credentials());
-    };
+/// Unauthenticated, `wrong_credentials`, for a wrong code, `totp_required`
+/// when the rest is right and no code was sent; invalid or denied scopes or
+/// ttl; the store.
+pub(crate) async fn login(
+    conn: &mut Conn,
+    proven: Proven,
+    login: Login,
+) -> Result<(Issued, User), Error> {
+    let Proven { user, asked_at } = proven;
+    let (email, method) = (login.email.trim(), login.credential.amr());
     let scopes = match &login.scopes {
         Some(packed) => narrowed(packed, &user.scopes)?,
         None => user.scopes.clone(),
     };
     let ttl = ttl_of(login.ttl)?;
-    let (id, totp, at) = (user.id.clone(), login.totp, now());
-    let second = db
-        .write(move |connection| {
-            let row = user_2fa::db::find(connection, &id)?;
-            let Some(row) = row.filter(|row| row.confirmed_at.is_some()) else {
-                return Ok(Ok(false));
-            };
-            let Some(code) = totp else {
-                return Ok(Err(Error::unauthenticated("a two-factor code is required")
-                    .reason(reason::TOTP_REQUIRED)));
-            };
-            let Some(step) = row.step_of(&code, at) else {
-                return Ok(Err(wrong_credentials()));
-            };
-            user_2fa::db::use_step(connection, &id, step, at)?;
-            Ok(Ok(true))
-        })
-        .await?;
+    let (id, totp, at) = (&user.id, login.totp, now());
+    let second = dsql::begin(conn, async |tx| {
+        let row = user_2fa::db::find(tx, id).await?;
+        let Some(row) = row.filter(|row| row.confirmed_at.is_some()) else {
+            return Ok(false);
+        };
+        let Some(code) = totp else {
+            return Err(Error::unauthenticated("a two-factor code is required")
+                .reason(reason::TOTP_REQUIRED));
+        };
+        let Some(step) = row.step_of(&code, at) else {
+            return Err(wrong_credentials());
+        };
+        user_2fa::db::use_step(tx, id, step, at).await?;
+        Ok(true)
+    })
+    .await;
     let coded = match second {
         Ok(coded) => coded,
         Err(error) => {
@@ -372,22 +417,14 @@ pub(crate) fn issue_for_key(
 ///
 /// The store.
 pub(crate) async fn invalidate_issuer(
-    db: &Db,
+    conn: &mut Conn,
     user: &User,
     session: &Session,
 ) -> Result<(), Error> {
-    let (user_id, client, at) = (user.id.clone(), session.client.clone(), now());
-    db.write(move |connection| {
-        match &client {
-            Client::User(_) => {
-                user::db::invalidate(connection, &user_id, at)?;
-            }
-            Client::Key(id) => {
-                user_key::db::invalidate(connection, &user_id, id, at)?;
-            }
-        }
-        Ok(())
-    })
-    .await?;
+    let at = now();
+    match &session.client {
+        Client::User(_) => user::db::invalidate(conn, &user.id, at).await?,
+        Client::Key(id) => user_key::db::invalidate(conn, &user.id, id, at).await?,
+    };
     Ok(())
 }

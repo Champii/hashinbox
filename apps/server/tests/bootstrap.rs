@@ -5,12 +5,13 @@
 //! nothing.
 
 use crypto::mnemonic::Mnemonic;
+use dsql::Page;
 use serde_json::{Value, json};
 
 use super::support::db::fresh;
 use crate::{
     auth,
-    db::{Db, Page},
+    db::Db,
     models::{setting, user},
     usecase::{
         bootstrap::bootstrap,
@@ -38,16 +39,24 @@ async fn signs_in(db: &Db, credential: Credential) -> bool {
         scopes: None,
         ttl: None,
     };
-    sessions::login(db, login).await.is_ok()
+    let mut conn = db.conn().await.expect("a connection");
+    let Ok(claim) = sessions::claim(&mut conn, &login).await else {
+        return false;
+    };
+    let Ok(proven) = claim.check(&login).await else {
+        return false;
+    };
+    sessions::login(&mut conn, proven, login).await.is_ok()
 }
 
 /// The users kept and the `instance` setting.
 async fn kept(db: &Db) -> (Option<user::User>, String, bool) {
-    db.read(|connection| {
-        Ok((
-            user::db::find_by_email(connection, EMAIL)?,
-            setting::instance(connection)?,
-            setting::recovery_passphrase(connection)?.is_some(),
+    let mut conn = db.conn().await.expect("a connection");
+    dsql::read(&mut conn, async |tx| {
+        anyhow::Ok((
+            user::db::find_by_email(tx, EMAIL).await?,
+            setting::instance(tx).await?,
+            setting::recovery_passphrase(tx).await?.is_some(),
         ))
     })
     .await
@@ -103,8 +112,9 @@ async fn a_second_start_changes_nothing_and_no_config_nothing() {
         after: None,
         limit: 10,
     };
-    let users = db.read(|connection| Ok(user::db::find_page(connection, page)?));
-    assert_eq!(users.await.expect("a read").len(), 1);
+    let mut conn = db.conn().await.expect("a connection");
+    let users = user::db::find_page(&mut conn, page).await.expect("a read");
+    assert_eq!(users.len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

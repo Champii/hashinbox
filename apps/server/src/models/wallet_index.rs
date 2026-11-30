@@ -225,6 +225,7 @@ impl WalletIndex {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
+    use dsql::{Conn, prelude::RunQueryDsl};
 
     /// One `wallet_index` row.
     #[derive(Queryable, Selectable, Insertable)]
@@ -333,8 +334,8 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When the read fails or a stored value does not decode.
-    pub(crate) fn find_at_tip(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_at_tip(
+        conn: &mut Conn,
         id: impl AsRef<str>,
     ) -> anyhow::Result<Option<WalletIndex>> {
         diesel::sql_query(
@@ -345,7 +346,8 @@ pub(crate) mod db {
             WHERE id = ?1",
         )
         .bind::<Text, _>(id.as_ref())
-        .get_result::<IndexRow>(connection)
+        .get_result::<IndexRow>(conn)
+        .await
         .optional()?
         .map(WalletIndex::try_from)
         .transpose()
@@ -394,10 +396,7 @@ pub(crate) mod db {
     ///
     /// When its birthday is out of range, its wallet is not kept, or the
     /// write fails.
-    pub(crate) fn insert(
-        connection: &mut SqliteConnection,
-        index: &base::WalletIndex,
-    ) -> anyhow::Result<()> {
+    pub(crate) async fn insert(conn: &mut Conn, index: &base::WalletIndex) -> anyhow::Result<()> {
         let id = WalletIndexId::of(&index.address, &index.asset)?;
         let row = Row {
             wallet_id: id.wallet.clone(),
@@ -412,15 +411,16 @@ pub(crate) mod db {
         diesel::insert_into(wallet_index::table)
             .values(&row)
             .on_conflict_do_nothing()
-            .execute(connection)?;
+            .execute(conn)
+            .await?;
         Ok(())
     }
 
     /// Of `wanted` (address, asset), those whose address is a keyed wallet
     /// holding the asset now: a positive balance, pending legs counted. One
     /// read, whatever their networks.
-    pub(crate) fn find_held<'a>(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_held<'a>(
+        conn: &mut Conn,
         wanted: impl IntoIterator<Item = (&'a Address, &'a Asset)>,
     ) -> QueryResult<Vec<(Address, Asset)>> {
         use diesel::sql_types::Text;
@@ -465,7 +465,8 @@ pub(crate) mod db {
                AND balance_pending != '0' AND balance_pending NOT LIKE '-%'",
         )
         .bind::<Text, _>(wanted)
-        .load(connection)?;
+        .load(conn)
+        .await?;
         Ok(held
             .into_iter()
             .map(|held| {
@@ -480,10 +481,11 @@ pub(crate) mod db {
     }
 
     /// How many distinct wallets of every network are indexed.
-    pub(crate) fn count_addresses(connection: &mut SqliteConnection) -> QueryResult<i64> {
+    pub(crate) async fn count_addresses(conn: &mut Conn) -> QueryResult<i64> {
         wallet_index::table
             .select(sql::<BigInt>("COUNT(DISTINCT wallet_id)"))
-            .get_result(connection)
+            .get_result(conn)
+            .await
     }
 
     /// Every index of `network`.
@@ -491,8 +493,8 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When the read fails or a stored value does not decode.
-    pub(crate) fn find_all(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_all(
+        conn: &mut Conn,
         network: &Network,
     ) -> anyhow::Result<Vec<base::WalletIndex>> {
         let rows: Vec<Row> = wallet_index::table
@@ -501,7 +503,8 @@ pub(crate) mod db {
             .filter(wallet::network.eq(&network.name))
             .select(Row::as_select())
             .order((wallet::address, wallet_index::asset))
-            .load(connection)?;
+            .load(conn)
+            .await?;
         rows.into_iter().map(Row::progress).collect()
     }
 
@@ -515,8 +518,8 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When the read fails or a stored value does not decode.
-    pub(crate) fn find_behind(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_behind(
+        conn: &mut Conn,
         network: &Network,
         below: i64,
         limit: i64,
@@ -530,14 +533,15 @@ pub(crate) mod db {
             .select(Row::as_select())
             .order((sql::<BigInt>(NEXT), wallet::address, wallet_index::asset))
             .limit(limit)
-            .load(connection)?;
+            .load(conn)
+            .await?;
         rows.into_iter().map(Row::progress).collect()
     }
 
     /// The lowest next position of `network`'s indexes at or above `from`
     /// and at or below `through` (`None`: no upper bound), in one query.
-    pub(crate) fn find_next(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_next(
+        conn: &mut Conn,
         network: &Network,
         from: i64,
         through: Option<i64>,
@@ -564,16 +568,14 @@ pub(crate) mod db {
         .bind::<Text, _>(&network.name)
         .bind::<BigInt, _>(from)
         .bind::<Nullable<BigInt>, _>(through)
-        .get_result(connection)?;
+        .get_result(conn)
+        .await?;
         Ok(row.next)
     }
 
     /// Moves every index `block` (kept) applies to onto its position;
     /// their ids.
-    pub(crate) fn advance(
-        connection: &mut SqliteConnection,
-        block: &Block,
-    ) -> QueryResult<BTreeSet<String>> {
+    pub(crate) async fn advance(conn: &mut Conn, block: &Block) -> QueryResult<BTreeSet<String>> {
         // Moves every indexing (state 0) index of network `?1`, `?2` that
         // the block at position `?3` (its parent at position `?4`) applies
         // to onto it, and answers their ids: birthday at or below it, and
@@ -605,7 +607,8 @@ pub(crate) mod db {
         .bind::<Text, _>(&block.network)
         .bind::<BigInt, _>(block.position)
         .bind::<Nullable<BigInt>, _>(block.parent_position)
-        .load(connection)?;
+        .load(conn)
+        .await?;
         Ok(rows.into_iter().map(|row| row.id).collect())
     }
 
@@ -614,8 +617,8 @@ pub(crate) mod db {
     /// transaction its transaction index finds in `mined` keeps its legs of
     /// them: reading `mined` again writes them again, and a settle at or
     /// above it counts them.
-    pub(crate) fn find_behind_block(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_behind_block(
+        conn: &mut Conn,
         mined: &Block,
         ids: &BTreeSet<String>,
     ) -> QueryResult<BTreeSet<String>> {
@@ -623,7 +626,8 @@ pub(crate) mod db {
             .filter(wallet_index::id.eq_any(ids))
             .filter(wallet_index::indexed_at.lt(mined.position))
             .select(wallet_index::id)
-            .load::<String>(connection)
+            .load::<String>(conn)
+            .await
             .map(|found| found.into_iter().collect())
     }
 
@@ -632,8 +636,8 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When a value is out of range or the write fails.
-    pub(crate) fn move_start(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn move_start(
+        conn: &mut Conn,
         index: &base::WalletIndex,
         start: u64,
     ) -> anyhow::Result<()> {
@@ -643,7 +647,8 @@ pub(crate) mod db {
                 .filter(wallet_index::indexed_at.is_null()),
         )
         .set(wallet_index::birthday.eq(int(start)?))
-        .execute(connection)?;
+        .execute(conn)
+        .await?;
         Ok(())
     }
 
@@ -653,8 +658,8 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When a part of the address holds a dot, or the write fails.
-    pub(crate) fn set_state(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn set_state(
+        conn: &mut Conn,
         address: &Address,
         asset: Option<&str>,
         state: base::IndexState,
@@ -666,37 +671,41 @@ pub(crate) mod db {
         );
         let wallet_id = WalletId::of(address)?;
         Ok(match asset {
-            Some(asset) => diesel::update(
-                wallet_index::table.find(Id::child(wallet_id.id(), &[asset])?.to_string()),
-            )
-            .set(changes)
-            .execute(connection)?,
-            None => diesel::update(
-                wallet_index::table.filter(wallet_index::wallet_id.eq(wallet_id.as_ref())),
-            )
-            .set(changes)
-            .execute(connection)?,
+            Some(asset) => {
+                diesel::update(
+                    wallet_index::table.find(Id::child(wallet_id.id(), &[asset])?.to_string()),
+                )
+                .set(changes)
+                .execute(conn)
+                .await?
+            }
+            None => {
+                diesel::update(
+                    wallet_index::table.filter(wallet_index::wallet_id.eq(wallet_id.as_ref())),
+                )
+                .set(changes)
+                .execute(conn)
+                .await?
+            }
         })
     }
 
     /// Resumes index `id`, indexing, clearing its reason; how many (0 or 1).
-    pub(crate) fn resume(
-        connection: &mut SqliteConnection,
-        id: impl AsRef<str>,
-    ) -> QueryResult<usize> {
+    pub(crate) async fn resume(conn: &mut Conn, id: impl AsRef<str>) -> QueryResult<usize> {
         diesel::update(wallet_index::table.find(id.as_ref()))
             .set((
                 wallet_index::state.eq(code(base::IndexState::Indexing)),
                 wallet_index::reason.eq(None::<String>),
             ))
-            .execute(connection)
+            .execute(conn)
+            .await
     }
 
     /// Unsets the progress of index `id` when it is indexing, its birthday
     /// at most `below`, the block under the chain's line: its next block is
     /// below the line, so the indexer settles it again. How many (0 or 1).
-    pub(crate) fn reconcile(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn reconcile(
+        conn: &mut Conn,
         id: impl AsRef<str>,
         below: i64,
     ) -> QueryResult<usize> {
@@ -711,13 +720,14 @@ pub(crate) mod db {
                 .bind::<BigInt, _>(below)
                 .sql(")")),
         ))
-        .execute(connection)
+        .execute(conn)
+        .await
     }
 
     /// Settles index `id` at `position`: it continues from the one after,
     /// its birthday there.
-    pub(crate) fn settle(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn settle(
+        conn: &mut Conn,
         id: impl AsRef<str>,
         position: i64,
     ) -> QueryResult<usize> {
@@ -726,7 +736,8 @@ pub(crate) mod db {
                 wallet_index::birthday.eq(position),
                 wallet_index::indexed_at.eq(position),
             ))
-            .execute(connection)
+            .execute(conn)
+            .await
     }
 
     /// Restarts index `id` at `birthday` (a jump): unstarted, indexing; its
@@ -735,8 +746,8 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When `birthday` is out of range or the write fails.
-    pub(crate) fn restart(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn restart(
+        conn: &mut Conn,
         id: impl AsRef<str>,
         birthday: u64,
     ) -> anyhow::Result<()> {
@@ -746,24 +757,24 @@ pub(crate) mod db {
                 wallet_index::indexed_at.eq(None::<i64>),
                 wallet_index::state.eq(code(base::IndexState::Indexing)),
             ))
-            .execute(connection)?;
+            .execute(conn)
+            .await?;
         Ok(())
     }
 
     /// Forgets index `id`; how many went (0 or 1).
-    pub(crate) fn delete(
-        connection: &mut SqliteConnection,
-        id: impl AsRef<str>,
-    ) -> QueryResult<usize> {
-        diesel::delete(wallet_index::table.find(id.as_ref())).execute(connection)
+    pub(crate) async fn delete(conn: &mut Conn, id: impl AsRef<str>) -> QueryResult<usize> {
+        diesel::delete(wallet_index::table.find(id.as_ref()))
+            .execute(conn)
+            .await
     }
 
     /// Caps every index of `network` indexed through a position above `to`
     /// at `to` (a reorg's: `MIN(indexed_at, to)`), or unsets it when `to` is
     /// below its birthday; it reads on from the next block kept above `to`
     /// ([`advance`]). How many.
-    pub(crate) fn cap_indexed_at(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn cap_indexed_at(
+        conn: &mut Conn,
         network: &Network,
         to: i64,
     ) -> QueryResult<usize> {
@@ -782,7 +793,8 @@ pub(crate) mod db {
         .bind::<Text, _>(network.chain.as_str())
         .bind::<Text, _>(&network.name)
         .bind::<BigInt, _>(to)
-        .execute(connection)
+        .execute(conn)
+        .await
     }
 
     /// The fully indexed indexes of `network` that `selector` picks:
@@ -796,13 +808,14 @@ pub(crate) mod db {
     ///
     /// When a read fails, a stored value does not decode or a confirmed
     /// balance is negative.
-    pub(crate) fn select(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn select(
+        conn: &mut Conn,
         network: &Network,
         selector: &Selector,
         confirmed: i64,
     ) -> anyhow::Result<Vec<Index>> {
-        read(connection, network, selector, confirmed, true)?
+        read(conn, network, selector, confirmed, true)
+            .await?
             .into_iter()
             .map(WalletIndex::index)
             .collect()
@@ -814,8 +827,8 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// As [`select`], or when a part of a pair holds a dot.
-    pub(crate) fn find(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find(
+        conn: &mut Conn,
         network: &Network,
         wanted: &[(Address, Asset)],
         confirmed: i64,
@@ -824,7 +837,7 @@ pub(crate) mod db {
             .iter()
             .map(|(address, asset)| Ok(String::from(WalletIndexId::of(address, asset)?)))
             .collect::<anyhow::Result<_>>()?;
-        select(connection, network, &Selector::Ids(ids), confirmed)
+        select(conn, network, &Selector::Ids(ids), confirmed).await
     }
 
     /// The indexes `ids` of `network` (kept ones; fully indexed or not), as
@@ -862,14 +875,15 @@ pub(crate) mod db {
     }
 
     /// The first of `ids` not kept, in their order; `None` when each is.
-    pub(crate) fn find_missing(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_missing(
+        conn: &mut Conn,
         ids: &[String],
     ) -> QueryResult<Option<String>> {
         let kept: BTreeSet<String> = wallet_index::table
             .filter(wallet_index::id.eq_any(ids))
             .select(wallet_index::id)
-            .load(connection)?
+            .load(conn)
+            .await?
             .into_iter()
             .collect();
         Ok(ids.iter().find(|id| !kept.contains(*id)).cloned())
@@ -877,25 +891,26 @@ pub(crate) mod db {
 
     /// The kept wallet indexes of `indexes` as a pending transaction spends
     /// from them.
-    pub(crate) fn find_spending(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_spending(
+        conn: &mut Conn,
         indexes: Vec<&String>,
     ) -> QueryResult<Vec<Spending>> {
         wallet_index_with_balance::table
             .filter(wallet_index_with_balance::id.eq_any(indexes))
             .select(Spending::as_select())
-            .load(connection)
+            .load(conn)
+            .await
     }
 
     #[cfg(test)]
-    pub(crate) fn find_by_ids(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_by_ids(
+        conn: &mut Conn,
         network: &Network,
         ids: &[impl AsRef<str>],
         confirmed: i64,
     ) -> anyhow::Result<std::collections::BTreeMap<String, WalletIndex>> {
         let picked = Selector::Ids(ids.iter().map(|id| id.as_ref().to_owned()).collect());
-        let found = read(connection, network, &picked, confirmed, false)?;
+        let found = read(conn, network, &picked, confirmed, false).await?;
         Ok(found
             .into_iter()
             .map(|one| (one.id.clone().into(), one))
@@ -906,8 +921,8 @@ pub(crate) mod db {
     /// and indexed through a position at or above `confirmed` when
     /// `fully_indexed`,
     /// with the view's balances at the confirmed position, in one query.
-    fn read(
-        connection: &mut SqliteConnection,
+    async fn read(
+        conn: &mut Conn,
         network: &Network,
         selector: &Selector,
         confirmed: i64,
@@ -960,7 +975,7 @@ pub(crate) mod db {
         for value in binds {
             query = query.bind::<Text, _>(value);
         }
-        let rows: Vec<IndexRow> = query.load(connection)?;
+        let rows: Vec<IndexRow> = query.load(conn).await?;
         rows.into_iter()
             .map(|row| {
                 let index = WalletIndex::try_from(row)?;

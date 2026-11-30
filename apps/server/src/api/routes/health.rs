@@ -86,7 +86,7 @@ impl From<Vec<Network>> for ReadResponse {
 )]
 async fn read(State(state): State<Arc<AppState>>) -> (StatusCode, Json<ReadResponse>) {
     // A failed read is not ready.
-    let networks = state.db.read(network::db::find_all).await;
+    let networks = dsql::with_conn(&state.db, network::db::find_all).await;
     let health = ReadResponse::from(networks.unwrap_or_default());
     let status = if health.ready {
         StatusCode::OK

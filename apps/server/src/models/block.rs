@@ -235,9 +235,11 @@ impl Block {
 }
 
 /// Its position.
-impl crate::db::Keyed for Block {
-    fn key(&self) -> String {
-        self.position.to_string()
+impl dsql::Keyed for Block {
+    type Key = i64;
+
+    fn key(&self) -> i64 {
+        self.position
     }
 }
 
@@ -245,12 +247,12 @@ impl crate::db::Keyed for Block {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
-    use crate::db::Page;
+    use dsql::{Conn, Page, prelude::RunQueryDsl};
 
     /// One `block` row.
     #[derive(Queryable, QueryableByName, Selectable)]
     #[diesel(table_name = block, check_for_backend(Sqlite))]
-    pub(in crate::models) struct Row {
+    struct Row {
         id: BlockId,
         chain: String,
         network: String,
@@ -300,7 +302,7 @@ pub(crate) mod db {
     ///
     /// When another block of its network is kept at its position, a value
     /// does not decode or a write fails.
-    pub(crate) fn save(connection: &mut SqliteConnection, block: &mut Block) -> anyhow::Result<()> {
+    pub(crate) async fn save(conn: &mut Conn, block: &mut Block) -> anyhow::Result<()> {
         let parent = block
             .parent_hash
             .clone()
@@ -310,7 +312,8 @@ pub(crate) mod db {
             Some(parent) => block::table
                 .find(parent)
                 .select(block::id)
-                .first::<BlockId>(connection)
+                .first::<BlockId>(conn)
+                .await
                 .optional()?,
             None => None,
         };
@@ -318,7 +321,8 @@ pub(crate) mod db {
             .values(&*block)
             .on_conflict(block::id)
             .do_nothing()
-            .execute(connection);
+            .execute(conn)
+            .await;
         let added = match added {
             Err(diesel::result::Error::DatabaseError(
                 diesel::result::DatabaseErrorKind::UniqueViolation,
@@ -341,14 +345,15 @@ pub(crate) mod db {
                 .filter(block::parent_hash.eq(&block.hash)),
         )
         .set(block::parent.eq(&block.id))
-        .execute(connection)?;
+        .execute(conn)
+        .await?;
         Ok(())
     }
 
-    /// At most `page.limit` blocks of `network` below position
-    /// `page.after` when given, latest first.
-    pub(crate) fn find_page(
-        connection: &mut SqliteConnection,
+    /// At most `page.limit` blocks of `network` below position `page.after`
+    /// when given, latest first.
+    pub(crate) async fn find_page(
+        conn: &mut Conn,
         network: &Network,
         page: Page<i64>,
     ) -> QueryResult<Vec<Block>> {
@@ -356,47 +361,46 @@ pub(crate) mod db {
         if let Some(before) = page.after {
             query = query.filter(block::position.lt(before));
         }
-        query
+        let rows = query
             .order(block::position.desc())
             .limit(page.limit)
             .select(Row::as_select())
-            .load(connection)
-            .map(|rows| rows.into_iter().map(Block::from).collect())
+            .load(conn)
+            .await?;
+        Ok(rows.into_iter().map(Block::from).collect())
     }
 
     /// The block of `network` at `position`.
-    pub(crate) fn find_by_position(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_by_position(
+        conn: &mut Conn,
         network: &Network,
         position: i64,
     ) -> QueryResult<Option<Block>> {
-        of!(network)
+        let row = of!(network)
             .filter(block::position.eq(position))
             .select(Row::as_select())
-            .first(connection)
-            .optional()
-            .map(|row| row.map(Block::from))
+            .first(conn)
+            .await
+            .optional()?;
+        Ok(row.map(Block::from))
     }
 
     /// How many blocks of every network are kept.
-    pub(crate) fn count(connection: &mut SqliteConnection) -> QueryResult<i64> {
-        block::table.count().get_result(connection)
+    pub(crate) async fn count(conn: &mut Conn) -> QueryResult<i64> {
+        block::table.count().get_result(conn).await
     }
 
     /// The stamp (Unix seconds) of the newest block of any network.
-    pub(crate) fn find_newest_stamp(connection: &mut SqliteConnection) -> QueryResult<Option<i64>> {
+    pub(crate) async fn find_newest_stamp(conn: &mut Conn) -> QueryResult<Option<i64>> {
         block::table
             .select(diesel::dsl::max(block::timestamp))
-            .first(connection)
+            .first(conn)
+            .await
     }
 
-    /// How many blocks of every network are stamped in each hour from
-    /// `since` (Unix seconds) on, as (hour, count); hour 0 starts at
-    /// `since`.
-    pub(crate) fn count_by_hour(
-        connection: &mut SqliteConnection,
-        since: i64,
-    ) -> QueryResult<Vec<(i64, i64)>> {
+    /// How many blocks of every network are stamped in each hour from `since`
+    /// (Unix seconds) on, as (hour, count); hour 0 starts at `since`.
+    pub(crate) async fn count_by_hour(conn: &mut Conn, since: i64) -> QueryResult<Vec<(i64, i64)>> {
         block::table
             .filter(block::timestamp.ge(since))
             .group_by(diesel::dsl::sql::<BigInt>("hour"))
@@ -406,28 +410,30 @@ pub(crate) mod db {
                     .sql(") / 3600 AS hour"),
                 diesel::dsl::count_star(),
             ))
-            .load(connection)
+            .load(conn)
+            .await
     }
 
     /// The block of `network` right below `position`.
-    pub(crate) fn find_below(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_below(
+        conn: &mut Conn,
         network: &Network,
         position: i64,
     ) -> QueryResult<Option<Block>> {
-        of!(network)
+        let row = of!(network)
             .filter(block::position.lt(position))
             .order(block::position.desc())
             .select(Row::as_select())
-            .first(connection)
-            .optional()
-            .map(|row| row.map(Block::from))
+            .first(conn)
+            .await
+            .optional()?;
+        Ok(row.map(Block::from))
     }
 
     /// The height of `network`'s newest kept block at or below `position`;
     /// `None`: none kept.
-    pub(crate) fn find_height_at_or_below(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_height_at_or_below(
+        conn: &mut Conn,
         network: &Network,
         position: i64,
     ) -> QueryResult<Option<i64>> {
@@ -435,49 +441,54 @@ pub(crate) mod db {
             .filter(block::position.le(position))
             .order(block::position.desc())
             .select(block::height)
-            .first(connection)
+            .first(conn)
+            .await
             .optional()
     }
 
     /// Deletes every block of `network` at or above `from` (a reorg's: the
-    /// transactions and legs there are taken back first, but rewards, which
-    /// go with it by cascade), and a kept child's `parent` is set NULL.
-    /// How many.
-    pub(crate) fn delete_from(
-        connection: &mut SqliteConnection,
+    /// transactions and legs there are taken back first, but rewards, which go
+    /// with it by cascade), and a kept child's `parent` is set NULL. How many.
+    pub(crate) async fn delete_from(
+        conn: &mut Conn,
         network: &Network,
         from: i64,
     ) -> QueryResult<usize> {
-        diesel::delete(of!(network).filter(block::position.ge(from))).execute(connection)
+        diesel::delete(of!(network).filter(block::position.ge(from)))
+            .execute(conn)
+            .await
     }
 
     /// Deletes the blocks of `network` below position `below` that nothing
     /// needs: no leg, no transaction; the newest block always stays (the
-    /// indexer checks it is still on the chain). Never a block with
-    /// history: nothing cascades. How many.
-    pub(crate) fn prune(
-        connection: &mut SqliteConnection,
+    /// indexer checks it is still on the chain). Never a block with history:
+    /// nothing cascades. How many.
+    pub(crate) async fn prune(
+        conn: &mut Conn,
         network: &Network,
         below: i64,
     ) -> QueryResult<usize> {
-        diesel::sql_query(
-            r#"
-            DELETE FROM block
-            WHERE chain = ?1
-              AND network = ?2
-              AND position < ?3
-              AND position < (
-                  SELECT MAX(newest.position)
-                  FROM block AS newest
-                  WHERE newest.chain = ?1
-                    AND newest.network = ?2
-              )
-              AND NOT EXISTS (SELECT 1 FROM leg WHERE leg.block = block.id)
-              AND NOT EXISTS (SELECT 1 FROM "transaction" AS t WHERE t.block = block.id)"#,
-        )
-        .bind::<Text, _>(network.chain.as_str())
-        .bind::<Text, _>(&network.name)
-        .bind::<BigInt, _>(below)
-        .execute(connection)
+        diesel::sql_query(PRUNE)
+            .bind::<Text, _>(network.chain.as_str())
+            .bind::<Text, _>(&network.name)
+            .bind::<BigInt, _>(below)
+            .execute(conn)
+            .await
     }
+
+    /// Deletes the blocks of a network (`?1`, `?2`) below position `?3` that
+    /// nothing needs, the newest kept ([`prune`]).
+    const PRUNE: &str = r#"
+        DELETE FROM block
+        WHERE chain = ?1
+          AND network = ?2
+          AND position < ?3
+          AND position < (
+              SELECT MAX(newest.position)
+              FROM block AS newest
+              WHERE newest.chain = ?1
+                AND newest.network = ?2
+          )
+          AND NOT EXISTS (SELECT 1 FROM leg WHERE leg.block = block.id)
+          AND NOT EXISTS (SELECT 1 FROM "transaction" AS t WHERE t.block = block.id)"#;
 }

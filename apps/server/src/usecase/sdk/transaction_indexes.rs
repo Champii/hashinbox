@@ -28,9 +28,10 @@ impl TransactionIndexStore for Stores {
     ) -> Future<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let index = index.index().await?;
-            self.db
-                .write(move |connection| transaction_index::db::insert(connection, &index))
-                .await
+            dsql::with_conn(&self.db, async |c| {
+                transaction_index::db::insert(c, &index).await
+            })
+            .await
         })
     }
 
@@ -38,11 +39,12 @@ impl TransactionIndexStore for Stores {
         &'a self,
         network: &'a Network,
     ) -> Future<'a, anyhow::Result<Vec<TransactionIndex>>> {
-        let network = network.clone();
-        Box::pin(
-            self.db
-                .read(move |connection| transaction_index::db::find_all(connection, &network)),
-        )
+        Box::pin(async move {
+            dsql::with_conn(&self.db, async |c| {
+                transaction_index::db::find_all(c, network).await
+            })
+            .await
+        })
     }
 
     fn move_start<'a>(
@@ -52,9 +54,10 @@ impl TransactionIndexStore for Stores {
     ) -> Future<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let id = id(index)?;
-            self.db
-                .write(move |connection| transaction_index::db::move_start(connection, &id, start))
-                .await
+            dsql::with_conn(&self.db, async |c| {
+                transaction_index::db::move_start(c, &id, start).await
+            })
+            .await
         })
     }
 
@@ -65,13 +68,12 @@ impl TransactionIndexStore for Stores {
         reason: Option<&'a str>,
     ) -> Future<'a, anyhow::Result<()>> {
         Box::pin(async move {
-            let (id, reason) = (id(index)?, reason.map(str::to_owned));
-            self.db
-                .write(move |connection| {
-                    transaction_index::db::set_state(connection, &id, state, reason.as_deref())?;
-                    Ok(())
-                })
-                .await
+            let id = id(index)?;
+            dsql::with_conn(&self.db, async |c| {
+                transaction_index::db::set_state(c, &id, state, reason).await
+            })
+            .await?;
+            Ok(())
         })
     }
 
@@ -82,17 +84,17 @@ impl TransactionIndexStore for Stores {
         confirmed: &'a Confirmed,
     ) -> Future<'a, anyhow::Result<()>> {
         Box::pin(async move {
-            let (id, confirmed) = (id(index)?, *confirmed);
-            self.db
-                .write(move |connection| {
-                    // Found: its outcome on its transaction row, as a block
-                    // read would leave it.
-                    if let Some(found) = confirmed.found {
-                        transaction::db::set_mined(connection, &id, found, confirmed.reverted)?;
-                    }
-                    transaction_index::db::settle(connection, &id, &confirmed)
-                })
-                .await
+            let id = id(index)?;
+            let mut conn = self.db.conn().await?;
+            dsql::begin(&mut conn, async |tx| {
+                // Found: its outcome on its transaction row, as a block
+                // read would leave it.
+                if let Some(found) = confirmed.found {
+                    transaction::db::set_mined(tx, &id, found, confirmed.reverted).await?;
+                }
+                transaction_index::db::settle(tx, &id, confirmed).await
+            })
+            .await
         })
     }
 
@@ -101,26 +103,25 @@ impl TransactionIndexStore for Stores {
     fn give_up<'a>(&'a self, index: &'a TransactionIndex) -> Future<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let id = id(index)?;
-            self.db
-                .write(move |connection| {
-                    // Given up whether or not its transaction is pending.
-                    transaction_index::db::give_up(connection, &[&id], Why::Jump.as_str())?;
-                    indexes::forget(connection, &[&id], Why::Jump)?;
-                    Ok(())
-                })
-                .await
+            let mut conn = self.db.conn().await?;
+            dsql::begin(&mut conn, async |tx| {
+                // Given up whether or not its transaction is pending.
+                transaction_index::db::give_up(tx, &[&id], Why::Jump.as_str()).await?;
+                indexes::forget(tx, &[&id], Why::Jump).await?;
+                anyhow::Ok(())
+            })
+            .await
         })
     }
 
     fn delete<'a>(&'a self, index: &'a TransactionIndex) -> Future<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let id = id(index)?;
-            self.db
-                .write(move |connection| {
-                    transaction_index::db::delete(connection, &id)?;
-                    Ok(())
-                })
-                .await
+            dsql::with_conn(&self.db, async |c| {
+                transaction_index::db::delete(c, &id).await
+            })
+            .await?;
+            Ok(())
         })
     }
 
@@ -128,12 +129,14 @@ impl TransactionIndexStore for Stores {
         &'a self,
         sender: &'a Address,
     ) -> Future<'a, anyhow::Result<Vec<base::Transaction>>> {
-        let sender = sender.clone();
-        Box::pin(self.db.read(move |connection| {
-            transaction::db::find_sent_by(connection, &sender)?
-                .into_iter()
-                .map(Transaction::transaction)
-                .collect()
-        }))
+        Box::pin(async move {
+            dsql::with_conn(&self.db, async |c| {
+                transaction::db::find_sent_by(c, sender).await
+            })
+            .await?
+            .into_iter()
+            .map(Transaction::transaction)
+            .collect()
+        })
     }
 }

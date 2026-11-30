@@ -1,12 +1,11 @@
 //! The job queue as kept: every job, where it is, why it failed, what it was
 //! given and what its worker has done so far.
 
+use dsql::{Conn, Keyed, Page};
+
 use super::workers::broadcast;
 use crate::error::Error;
-use crate::{
-    db::{Db, Keyed, Page},
-    models::task,
-};
+use crate::models::task;
 
 /// One job of the queue: the job, when it was queued and last written (Unix
 /// ms), and for a broadcast, the transaction it recorded (txid) and whether
@@ -34,10 +33,12 @@ impl Job {
     }
 }
 
-/// `"{updated_at}:{id}"`.
+/// `(updated_at, id)`, written `"{updated_at}:{id}"`.
 impl Keyed for Job {
-    fn key(&self) -> String {
-        format!("{}:{}", self.updated_at, self.job.id.0)
+    type Key = (i64, i64);
+
+    fn key(&self) -> (i64, i64) {
+        (self.updated_at, self.job.id.0.cast_signed())
     }
 }
 
@@ -48,20 +49,14 @@ impl Keyed for Job {
 ///
 /// The read, or a job that does not read back.
 pub(crate) async fn list_page(
-    db: &Db,
+    conn: &mut Conn,
     network: Option<base::Network>,
     kind: Option<String>,
     status: Option<tasks::Status>,
     page: Page<(i64, i64)>,
 ) -> Result<Vec<Job>, Error> {
-    let rows = db
-        .read(move |connection| {
-            let status = status.map(task::status);
-            let rows =
-                task::db::find_page(connection, network.as_ref(), kind.as_deref(), status, page)?;
-            Ok(rows)
-        })
-        .await?;
+    let status = status.map(task::status);
+    let rows = task::db::find_page(conn, network.as_ref(), kind.as_deref(), status, page).await?;
     Ok(rows
         .into_iter()
         .map(Job::new)
@@ -73,12 +68,11 @@ pub(crate) async fn list_page(
 /// # Errors
 ///
 /// Not found for an unknown id; the read, or a job that does not read back.
-pub(crate) async fn read(db: &Db, id: &str) -> Result<Job, Error> {
+pub(crate) async fn read(conn: &mut Conn, id: &str) -> Result<Job, Error> {
     let Ok(id) = id.parse() else {
         return Err(Error::not_found("job does not exist"));
     };
-    let row = db
-        .read(move |connection| Ok(task::db::find_by_id(connection, id)?))
+    let row = task::db::find_by_id(conn, id)
         .await?
         .ok_or_else(|| Error::not_found("job does not exist"))?;
     Ok(Job::new(row)?)

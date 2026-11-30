@@ -16,6 +16,7 @@ use base::{
     Block, BlockHash, BlockHeader, BlockStore, Blocks, Decimal, Leg, Transaction, TransactionId,
     TransactionState,
 };
+use dsql::prelude::SimpleAsyncConnection as _;
 use http_body_util::BodyExt as _;
 use rpc::Client as _;
 use serde_json::{Value, json};
@@ -355,17 +356,17 @@ async fn wallets_balance_legs_and_sends() {
         StatusCode::SERVICE_UNAVAILABLE,
         "no index yet: {health}"
     );
-    db.write(|connection| {
-        use diesel::connection::SimpleConnection as _;
-        Ok(connection.batch_execute(
+    db.conn()
+        .await
+        .unwrap()
+        .batch_execute(
             "INSERT INTO network_index (chain, network, tip, confirmed)
              VALUES ('bitcoin', 'regtest', 5, 4);
              INSERT INTO network_endpoint (chain, network, url, position)
              VALUES ('bitcoin', 'regtest', 'http://ready.invalid/', 0)",
-        )?)
-    })
-    .await
-    .unwrap();
+        )
+        .await
+        .unwrap();
     let (status, health) = call(&router, Method::GET, "/health", None).await;
     assert_eq!((status, &health["ready"]), (StatusCode::OK, &json!(true)));
     assert_eq!(health["networks"][0]["indexing"]["tip"], 5, "{health}");
@@ -377,7 +378,7 @@ async fn wallets_balance_legs_and_sends() {
     let nodes = serde_json::from_value(stored.clone()).unwrap();
     let nodes = crate::models::RpcEndpoints::new(nodes).unwrap();
     let network = base::Network::new(base::Chain::new("bitcoin"), "regtest");
-    db.write(move |connection| crate::models::endpoint::db::replace(connection, &network, &nodes))
+    crate::models::endpoint::db::replace(&mut db.conn().await.unwrap(), &network, &nodes)
         .await
         .unwrap();
     let urls = |nodes: &Value| -> Value {
@@ -592,12 +593,12 @@ async fn a_start_past_the_depth_limit_is_refused_and_an_index_pauses_resumes_and
         (&json!(80), &json!(80))
     );
     assert_eq!(index["indexed_through"], Value::Null);
-    db.write(|connection| {
-        use diesel::connection::SimpleConnection as _;
-        Ok(connection.batch_execute("UPDATE network SET max_depth = 30")?)
-    })
-    .await
-    .unwrap();
+    db.conn()
+        .await
+        .unwrap()
+        .batch_execute("UPDATE network SET max_depth = 30")
+        .await
+        .unwrap();
     let (_, networks) = call(&router, Method::GET, "/v1/networks", None).await;
     assert_eq!(networks["networks"][0]["max_depth"], 30);
     // No node told a tip yet, and none is stored: the list asks no node.
@@ -831,7 +832,6 @@ async fn a_network_asset_icon_is_served_and_an_unknown_one_is_not() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failing_index_step_leaves_its_reason_on_the_job_and_health_not_ready() {
-    use diesel::connection::SimpleConnection as _;
     use tasks::{Admission, Store as _, Task, Worker as _, testing::claim};
 
     use crate::usecase::workers::index::{Index, Target};
@@ -849,7 +849,10 @@ async fn a_failing_index_step_leaves_its_reason_on_the_job_and_health_not_ready(
         panic!("the first index job");
     };
     // The block store fails, so every indexer step does.
-    db.write(|connection| Ok(connection.batch_execute("DROP TABLE block")?))
+    db.conn()
+        .await
+        .unwrap()
+        .batch_execute("DROP TABLE block")
         .await
         .expect("dropped");
     let now = tasks::now();
@@ -901,13 +904,13 @@ async fn a_failing_index_step_leaves_its_reason_on_the_job_and_health_not_ready(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_trigger_run_shows_its_jobs_and_how_they_ended() {
-    use diesel::connection::SimpleConnection as _;
-
     let (_, db, _directory) = seeded().await;
     let container = container(&db, Arc::new(Script::default()));
     // One run that queued two sends: one succeeded, one failed.
-    db.write(|connection| {
-        Ok(connection.batch_execute(
+    db.conn()
+        .await
+        .unwrap()
+        .batch_execute(
             r#"INSERT INTO q (id, topic, kind, status, run_at, attempts, reason, input,
                created_at, updated_at) VALUES
              (7,'n.a','broadcast',2,0,1,NULL,'{}',0,0),
@@ -919,10 +922,9 @@ async fn a_trigger_run_shows_its_jobs_and_how_they_ended() {
              INSERT INTO trigger_run (id, "trigger", started_at, jobs, stats)
                VALUES ('t.5','t',5,'["7","8"]',
                 '{"selected":3,"kept":2,"checked":true,"jobs":2}');"#,
-        )?)
-    })
-    .await
-    .expect("seeded");
+        )
+        .await
+        .expect("seeded");
     let state = Arc::new(AppState {
         container,
         db: db.clone(),
@@ -1113,13 +1115,14 @@ async fn a_reconciled_index_reads_null_skips_triggers_and_settles_again() {
     assert_eq!(index["indexed_through"], 5, "{index}");
     assert_eq!(index["balance_pending"], "5500000000", "{index}");
     // What a trigger round reads: the fully indexed indexes.
-    let fully = || {
-        db.read(|connection| {
-            let network = super::support::scripted::network();
-            let alice = base::Address::new(network.clone(), "alice");
-            let wanted = [(alice, base::Asset::native(network.clone()))];
-            crate::models::wallet_index::db::find(connection, &network, &wanted, 0)
+    let fully = async || {
+        let network = super::support::scripted::network();
+        let alice = base::Address::new(network.clone(), "alice");
+        let wanted = [(alice, base::Asset::native(network.clone()))];
+        dsql::with_conn(&db, async |c| {
+            crate::models::wallet_index::db::find(c, &network, &wanted, 0).await
         })
+        .await
     };
     assert_eq!(fully().await.expect("a read").len(), 1);
 
@@ -1299,15 +1302,14 @@ async fn stored(
 ) -> Vec<i64> {
     let nodes = urls.into_iter().map(rpc::Endpoint::new).collect();
     let nodes = crate::models::RpcEndpoints::new(nodes).unwrap();
-    db.write(move |connection| {
-        crate::models::endpoint::db::replace(connection, &network(), &nodes)
-    })
-    .await
-    .unwrap();
-    let networks = crate::usecase::Networks::new(db.clone()).await.unwrap();
-    networks.load(&network(), container).unwrap();
-    let stored = db.read(|connection| crate::models::network::db::find(connection, &network()));
-    stored.await.unwrap().expect("the network").endpoints.ids()
+    let mut conn = db.conn().await.unwrap();
+    crate::models::endpoint::db::replace(&mut conn, &network(), &nodes)
+        .await
+        .unwrap();
+    let stored = crate::models::network::db::find(&mut conn, &network()).await;
+    let stored = stored.unwrap().expect("the network");
+    crate::usecase::networks::load(container, &network(), Some(&stored)).unwrap();
+    stored.endpoints.ids()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1518,7 +1520,9 @@ async fn a_node_of_another_chain_is_disabled_by_the_probe() {
     let queue = crate::usecase::tasks::queue(db.clone());
     let router = app(&container, &db, &queue).await;
     let ids = stored(&container, &db, vec![answering(1).await]).await;
-    let networks = db.read(crate::models::network::db::find_all).await.unwrap();
+    let networks = crate::models::network::db::find_all(&mut db.conn().await.unwrap())
+        .await
+        .unwrap();
     let stored = networks.iter().find(|n| n.key() == network()).unwrap();
     let mut config = base::NetworkConfig::from(stored);
     config.chain_id = Some("elsewhere".to_owned());
@@ -1635,8 +1639,9 @@ async fn the_last_node_disabled_by_its_guard_idles_the_index_job() {
     let (status, health) = call(&router, Method::GET, "/health", None).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{health}");
 
-    let networks = crate::usecase::Networks::new(db.clone()).await.unwrap();
-    networks.load(&network(), &container).unwrap();
+    let mut conn = db.conn().await.unwrap();
+    let stored = crate::models::network::db::find(&mut conn, &network()).await;
+    crate::usecase::networks::load(&container, &network(), stored.unwrap().as_ref()).unwrap();
     assert!(transport.has_no_node(), "the next load leaves it out");
     let (_, networks) = call(&router, Method::GET, "/v1/networks", None).await;
     assert_eq!(enabled(&networks["networks"][0]), 0, "{networks}");
@@ -1762,7 +1767,7 @@ async fn rpc_http_carries_its_fields_and_the_network_and_node_spans() {
 /// the node is not there yet, not failing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_range_beyond_the_head_is_debug_and_not_a_failure() {
-    use diesel::prelude::*;
+    use dsql::prelude::*;
     use tracing::instrument::WithSubscriber as _;
 
     use crate::models::schema::network_endpoint_stats as stats;
@@ -1795,12 +1800,11 @@ async fn a_range_beyond_the_head_is_debug_and_not_a_failure() {
     assert_eq!(http[0]["fields"]["rpc_errors"], "-32602");
     let id = ids[0];
     let counted = super::support::until("the call counted", || async {
-        let read = db.read(move |connection| {
-            let counts = stats::table.filter(stats::endpoint_id.eq(id));
-            let counts = counts.select((stats::calls, stats::failed_calls));
-            Ok(counts.first::<(i64, i64)>(connection)?)
-        });
-        let counts = read.await.map_err(|error| error.to_string())?;
+        let mut conn = db.conn().await.map_err(|error| error.to_string())?;
+        let counts = stats::table.filter(stats::endpoint_id.eq(id));
+        let counts = counts.select((stats::calls, stats::failed_calls));
+        let read = counts.first::<(i64, i64)>(&mut conn).await;
+        let counts = read.map_err(|error| error.to_string())?;
         (counts.0 == 1)
             .then_some(counts)
             .ok_or(format!("{counts:?}"))
@@ -1856,7 +1860,7 @@ async fn an_index_run_logs_one_step_in_its_job_and_network() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn kept_logs_go_to_the_table_list_newest_first_and_prune() {
-    use diesel::{connection::SimpleConnection as _, prelude::*};
+    use dsql::prelude::*;
     use tracing::instrument::WithSubscriber as _;
 
     use crate::{models::schema::log, usecase::workers::prune::Prune};
@@ -1943,27 +1947,22 @@ async fn kept_logs_go_to_the_table_list_newest_first_and_prune() {
     // Debug a day and more old goes; info goes only past 30 days.
     let day = now - 25 * 60 * 60 * 1000;
     let month = now - 31 * 24 * 60 * 60 * 1000;
-    db.write(move |connection| {
-        connection.batch_execute(&format!(
+    db.conn()
+        .await
+        .unwrap()
+        .batch_execute(&format!(
             "INSERT INTO log (at, level, target, message, fields) VALUES
                 ({day}, 'debug', 'old.debug', 'm', '{{}}'),
                 ({day}, 'trace', 'old.trace', 'm', '{{}}'),
                 ({day}, 'info', 'old.info', 'm', '{{}}'),
                 ({month}, 'error', 'ancient', 'm', '{{}}');"
-        ))?;
-        Ok(())
-    })
-    .await
-    .unwrap();
-    let job = run_once(&queue, Prune::new(db.clone(), container.clone()), &()).await;
-    assert_eq!(job.reason, None, "{job:?}");
-    let kept: Vec<String> = db
-        .read(move |connection| {
-            let targets = log::table.select(log::target).order(log::target.asc());
-            Ok(targets.load(connection)?)
-        })
+        ))
         .await
         .unwrap();
+    let job = run_once(&queue, Prune::new(db.clone(), container.clone()), &()).await;
+    assert_eq!(job.reason, None, "{job:?}");
+    let targets = log::table.select(log::target).order(log::target.asc());
+    let kept: Vec<String> = targets.load(&mut db.conn().await.unwrap()).await.unwrap();
     assert_eq!(kept, ["api", "index.reorg", "index.step", "old.info"]);
 }
 
@@ -1972,15 +1971,17 @@ async fn kept_logs_go_to_the_table_list_newest_first_and_prune() {
 /// goes however few its job has.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_prune_caps_each_job_and_each_network_outside_a_job() {
-    use diesel::{connection::SimpleConnection as _, prelude::*};
+    use dsql::prelude::*;
 
     use crate::{models::schema::log, usecase::workers::prune::Prune};
 
     let (_, db, _directory) = seeded().await;
     let container = container(&db, Arc::new(Script::default()));
     let queue = crate::usecase::tasks::queue(db.clone());
-    db.write(|connection| {
-        Ok(connection.batch_execute(
+    db.conn()
+    .await
+    .unwrap()
+    .batch_execute(
             "INSERT INTO q (id, topic, kind, status, run_at, attempts, reason, input,
                created_at, updated_at) VALUES
              (901,'n.a','broadcast',0,0,0,NULL,'{}',0,0),
@@ -1997,18 +1998,14 @@ async fn the_prune_caps_each_job_and_each_network_outside_a_job() {
                FROM n WHERE i <= 10002;
              INSERT INTO log (at, level, target, message, fields, job_id)
                VALUES (0, 'info', 'small', 'ancient', '{}', 902);",
-        )?)
-    })
+        )
     .await
     .expect("seeded");
     let job = run_once(&queue, Prune::new(db.clone(), container.clone()), &()).await;
     assert_eq!(job.reason, None, "{job:?}");
-    let kept: Vec<(String, Option<String>)> = db
-        .read(|connection| {
-            Ok(log::table
-                .select((log::target, log::message))
-                .load(connection)?)
-        })
+    let kept: Vec<(String, Option<String>)> = log::table
+        .select((log::target, log::message))
+        .load(&mut db.conn().await.unwrap())
         .await
         .unwrap();
     for (target, count, oldest) in [
@@ -2036,7 +2033,6 @@ async fn the_prune_caps_each_job_and_each_network_outside_a_job() {
 /// trigger, and one `trigger.round.acted` with the counts.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_trigger_round_logs_each_trigger_and_its_counts() {
-    use diesel::connection::SimpleConnection as _;
     use tracing::instrument::WithSubscriber as _;
 
     use crate::usecase::workers::{index::Target, trigger::Round};
@@ -2047,8 +2043,10 @@ async fn a_trigger_round_logs_each_trigger_and_its_counts() {
     let router = app(&container, &db, &queue).await;
     // A keyed payer and a watched payee, both indexed through block 0, the
     // confirmed one.
-    db.write(|connection| {
-        Ok(connection.batch_execute(
+    db.conn()
+        .await
+        .unwrap()
+        .batch_execute(
             "INSERT INTO wallet (id, chain, network, address, curve, secret) VALUES
               ('bitcoin.regtest.payer','bitcoin','regtest','payer','secp256k1',x'01'),
               ('bitcoin.regtest.payee','bitcoin','regtest','payee',NULL,NULL);
@@ -2059,10 +2057,9 @@ async fn a_trigger_round_logs_each_trigger_and_its_counts() {
              INSERT INTO network_index (chain, network, tip, confirmed)
                VALUES ('bitcoin','regtest',0,0)
                ON CONFLICT (chain, network) DO UPDATE SET tip = 0, confirmed = 0;",
-        )?)
-    })
-    .await
-    .expect("seeded");
+        )
+        .await
+        .expect("seeded");
     // Pays while the payer is one index or more; waits for five.
     let trigger = |id: &str, count: &str| {
         json!({

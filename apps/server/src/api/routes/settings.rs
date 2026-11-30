@@ -61,7 +61,7 @@ async fn list(
 ) -> Result<Json<ListResponse>, Error> {
     scope::require!(session, "com.hashinbox.settings:read");
     Ok(Json(ListResponse {
-        settings: settings::list(&state.db).await?,
+        settings: dsql::with_conn(&state.db, settings::list).await?,
     }))
 }
 
@@ -111,6 +111,9 @@ async fn write(
     scope::require!(caller, "com.hashinbox.settings");
     let Json(request) = request?;
     Ok(Json(
-        settings::write(&state.db, &path.key, request.value).await?,
+        dsql::with_conn(&state.db, async |c| {
+            settings::write(c, &path.key, request.value).await
+        })
+        .await?,
     ))
 }

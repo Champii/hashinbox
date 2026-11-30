@@ -136,8 +136,11 @@ async fn send(
         amount: request.amount,
         fee: request.fee.into(),
     };
-    let (container, db, queue) = (&state.container, &state.db, &state.queue);
-    let job = wallets::send(container, db, queue, &id, &request.asset, transfer).await?;
+    let (container, queue) = (&state.container, &state.queue);
+    let job = dsql::with_conn(&state.db, async |c| {
+        wallets::send(container, c, queue, &id, &request.asset, transfer).await
+    })
+    .await?;
     let job = job.to_string();
     Ok((StatusCode::ACCEPTED, Json(SendResponse { job })))
 }

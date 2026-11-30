@@ -10,6 +10,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use dsql::{Conn, Page, Pooled};
 use futures_util::{Stream, StreamExt as _};
 use tokio::sync::{broadcast, mpsc};
 use tracing::{
@@ -29,7 +30,7 @@ use tracing_subscriber::{
 
 use crate::error::Error;
 use crate::{
-    db::{Db, Page},
+    db::Db,
     events,
     models::{Log, LogFilter, log},
 };
@@ -130,9 +131,8 @@ impl DbLayer {
             let mut batch = Vec::with_capacity(BATCH);
             while receiver.recv_many(&mut batch, BATCH).await > 0 {
                 let logs = std::mem::take(&mut batch);
-                let _lost = db
-                    .write(move |connection| Ok(log::db::insert_all(connection, &logs)?))
-                    .await;
+                let written = dsql::with_conn(&db, async |c| log::db::insert_all(c, logs).await);
+                let _lost = written.await;
             }
         });
         Self { sender, feed }
@@ -287,12 +287,11 @@ impl Fields {
 ///
 /// The read.
 pub(crate) async fn find_page(
-    db: &Db,
+    conn: &mut Conn,
     filter: LogFilter,
     page: Page<i64>,
 ) -> Result<Vec<Log>, Error> {
-    let logs = db.read(move |connection| Ok(log::db::find_page(connection, &filter, page)?));
-    Ok(logs.await?)
+    Ok(log::db::find_page(conn, &filter, page).await?)
 }
 
 /// Every event (`target`) an entry is kept of, each once, in order.
@@ -300,10 +299,8 @@ pub(crate) async fn find_page(
 /// # Errors
 ///
 /// The read.
-pub(crate) async fn targets(db: &Db) -> Result<Vec<String>, Error> {
-    Ok(db
-        .read(|connection| Ok(log::db::find_targets(connection)?))
-        .await?)
+pub(crate) async fn targets(conn: &mut Conn) -> Result<Vec<String>, Error> {
+    Ok(log::db::find_targets(conn).await?)
 }
 
 /// What a feed listener hears.
@@ -317,16 +314,16 @@ pub(crate) enum Heard {
 /// Every entry `filter` reads from now on, and each count missed by
 /// lagging; ends when the feed does. With `after` (an entry's id), first
 /// every entry since it: those the feed holds, and before them, when it no
-/// longer holds all, the stored ones. None is sent twice.
+/// longer holds all, the stored ones, read on `conn`. None is sent twice.
 pub(crate) fn listen(
-    db: Db,
+    conn: Pooled,
     feed: &Feed,
     filter: LogFilter,
     after: Option<i64>,
 ) -> impl Stream<Item = Heard> + use<> {
     let (receiver, recent, from) = feed.resume(after.unwrap_or(i64::MAX));
     let gap = after.filter(|after| after + 1 < from);
-    let stored = stored(db, filter.clone(), gap, from);
+    let stored = stored(conn, filter.clone(), gap, from);
     let held = recent.into_iter().filter({
         let filter = filter.clone();
         move |log| filter.matches(log)
@@ -350,26 +347,31 @@ pub(crate) fn listen(
 }
 
 /// The stored entries `filter` reads after `after` and before `before`,
-/// oldest first, a page at a time; none without `after`. A failed read
-/// ends them.
-fn stored(db: Db, filter: LogFilter, after: Option<i64>, before: i64) -> impl Stream<Item = Heard> {
+/// oldest first, a page at a time, read on `conn`; none without `after`. A
+/// failed read ends them. `conn` goes back to the pool when they end.
+fn stored(
+    conn: Pooled,
+    filter: LogFilter,
+    after: Option<i64>,
+    before: i64,
+) -> impl Stream<Item = Heard> {
     let oldest_first = LogFilter {
         after: filter.after.or(Some(0)),
         ..filter
     };
-    let pages = futures_util::stream::unfold(after, move |cursor| {
-        let (db, filter) = (db.clone(), oldest_first.clone());
+    let pages = futures_util::stream::unfold((after, conn), move |(cursor, mut conn)| {
+        let filter = oldest_first.clone();
         async move {
             let page = Page {
                 after: Some(cursor?),
                 limit: PAGE,
             };
-            let logs = find_page(&db, filter, page).await.ok()?;
+            let logs = find_page(&mut conn, filter, page).await.ok()?;
             let logs: Vec<Log> = logs.into_iter().filter(|log| log.id < before).collect();
             let full = i64::try_from(logs.len()) == Ok(PAGE);
             let next = logs.last().map(|log| log.id).filter(|_| full);
             let heard = logs.into_iter().map(|log| Heard::Entry(Box::new(log)));
-            Some((futures_util::stream::iter(heard), next))
+            Some((futures_util::stream::iter(heard), (next, conn)))
         }
     });
     pages.flatten()

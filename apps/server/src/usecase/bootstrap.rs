@@ -87,7 +87,7 @@ fn refused(field: &str, error: &Error) -> anyhow::Error {
 /// Any problem with `config`, naming the field; nothing is written then.
 /// A config with no `root` while no user exists. The store.
 pub(crate) async fn bootstrap(db: &Db, config: Option<&str>) -> anyhow::Result<bool> {
-    let exists = db.read(|connection| Ok(user::db::any(connection)?)).await?;
+    let exists = user::db::any(&mut *db.conn().await?).await?;
     let Some(config) = config else {
         return Ok(exists);
     };
@@ -119,17 +119,22 @@ pub(crate) async fn bootstrap(db: &Db, config: Option<&str>) -> anyhow::Result<b
         keys.push(setting::RECOVERY_PASSPHRASE.to_owned());
     }
     let (email, at) = (root.email.clone(), now());
-    db.write(move |connection| {
-        users::insert_root(connection, &root)?.map_err(|error| refused("root", &error))?;
+    let mut conn = db.conn().await?;
+    dsql::begin(&mut conn, async |tx| {
+        users::insert_root(tx, &root)
+            .await?
+            .map_err(|error| refused("root", &error))?;
         for (key, value) in settings {
-            setting::write(connection, &key, value, at)
+            setting::write(tx, &key, value, at)
+                .await
                 .map_err(|error| refused(&format!("settings.{key}"), &error))?;
         }
         if let Some(hash) = recovery {
-            setting::put(connection, setting::RECOVERY_PASSPHRASE, json!(hash), at)
+            setting::put(tx, setting::RECOVERY_PASSPHRASE, json!(hash), at)
+                .await
                 .map_err(|error| refused(&passphrase, &error))?;
         }
-        Ok(())
+        anyhow::Ok(())
     })
     .await?;
     let settings = if keys.is_empty() {

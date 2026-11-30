@@ -3,6 +3,7 @@
 //! filters: network, job, wallet, transaction, trigger, market, level,
 //! event and time; and every event's message template (`/v1/logs/messages`).
 
+use dsql::{Page, Paged as _};
 use std::{collections::BTreeMap, convert::Infallible, sync::Arc};
 
 use axum::{
@@ -23,7 +24,6 @@ use crate::models::Session;
 
 use crate::{
     api::AppState,
-    db::{Page, Paged as _},
     events,
     models::{Log, LogFilter},
     usecase::logs::{self, Heard},
@@ -129,7 +129,7 @@ impl LogQuery {
 /// The page `index` asks for.
 fn page(index: Result<Query<IndexParams>, QueryRejection>) -> Result<Page<i64>, Error> {
     let Query(index) = index?;
-    index.page("logs", |cursor| cursor.parse().ok())
+    index.page("logs")
 }
 
 #[scope::utoipa(
@@ -164,7 +164,7 @@ async fn list(
     let Query(query) = query?;
     let (filter, page) = (query.filter()?, page(index)?);
     let limit = page.limit;
-    let logs = logs::find_page(&state.db, filter, page).await?;
+    let logs = dsql::with_conn(&state.db, async |c| logs::find_page(c, filter, page).await).await?;
     Ok(Json(ListResponse::new(logs, limit)))
 }
 
@@ -197,7 +197,7 @@ async fn list_targets(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<TargetsResponse>, Error> {
     scope::require!(session, "com.hashinbox.logs:read");
-    let targets = logs::targets(&state.db).await?;
+    let targets = dsql::with_conn(&state.db, logs::targets).await?;
     Ok(Json(TargetsResponse { targets }))
 }
 
@@ -291,7 +291,8 @@ async fn stream(
         .map(str::parse)
         .transpose()
         .map_err(|_| Error::invalid_argument("logs cursor is invalid"))?;
-    let events = logs::listen(state.db.clone(), &state.logs, filter, after);
+    let conn = state.db.conn().await?;
+    let events = logs::listen(conn, &state.logs, filter, after);
     let events = events.map(|heard| event(&heard));
     Ok(http_server::sse::windowed(events, state.stream_window))
 }

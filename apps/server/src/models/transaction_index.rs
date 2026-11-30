@@ -87,6 +87,7 @@ impl TryFrom<TransactionIndex> for base::TransactionIndex {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
+    use dsql::{Conn, prelude::RunQueryDsl};
 
     /// Every `transaction_index` row with its transaction row's state and
     /// its network's confirmed position (none while its tip is unknown),
@@ -130,8 +131,8 @@ pub(crate) mod db {
     ///
     /// When a part of its id holds a dot, a position is out of range, or the
     /// write fails.
-    pub(crate) fn insert(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn insert(
+        conn: &mut Conn,
         index: &base::TransactionIndex,
     ) -> anyhow::Result<()> {
         let transaction = &index.transaction;
@@ -148,7 +149,8 @@ pub(crate) mod db {
                 transaction_index::reason.eq(&index.progress.reason),
             ))
             .on_conflict_do_nothing()
-            .execute(connection)?;
+            .execute(conn)
+            .await?;
         Ok(())
     }
 
@@ -157,15 +159,16 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When a read fails or a stored value does not decode.
-    pub(crate) fn find_all(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_all(
+        conn: &mut Conn,
         network: &Network,
     ) -> anyhow::Result<Vec<base::TransactionIndex>> {
         read!()
             .filter(transaction_index::chain.eq(network.chain.as_str()))
             .filter(transaction_index::network.eq(&network.name))
             .order(transaction_index::id)
-            .load::<TransactionIndex>(connection)?
+            .load::<TransactionIndex>(conn)
+            .await?
             .into_iter()
             .map(base::TransactionIndex::try_from)
             .collect()
@@ -176,13 +179,14 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When a read fails or a stored value does not decode.
-    pub(crate) fn find(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find(
+        conn: &mut Conn,
         id: impl AsRef<str>,
     ) -> anyhow::Result<Option<base::TransactionIndex>> {
         read!()
             .filter(transaction_index::id.eq(id.as_ref()))
-            .first::<TransactionIndex>(connection)
+            .first::<TransactionIndex>(conn)
+            .await
             .optional()?
             .map(base::TransactionIndex::try_from)
             .transpose()
@@ -193,10 +197,7 @@ pub(crate) mod db {
     /// indexed through its parent's position (any position from the
     /// parent's up to the block's), or unstarted with that parent below
     /// their start (none: the chain's first). How many.
-    pub(crate) fn set_indexed_at(
-        connection: &mut SqliteConnection,
-        block: &Block,
-    ) -> QueryResult<usize> {
+    pub(crate) async fn set_indexed_at(conn: &mut Conn, block: &Block) -> QueryResult<usize> {
         diesel::update(
             transaction_index::table
                 .filter(transaction_index::chain.eq(&block.chain))
@@ -215,15 +216,16 @@ pub(crate) mod db {
                 ),
         )
         .set(transaction_index::indexed_at.eq(block.position))
-        .execute(connection)
+        .execute(conn)
+        .await
     }
 
     /// Sets found at `block`'s position the indexes moved onto it
     /// ([`set_indexed_at`], first) whose transaction is in it (`ids`), in
     /// one statement; their ids, the answer. Expiry is not judged here: one
     /// not found reads on.
-    pub(crate) fn set_found_at(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn set_found_at(
+        conn: &mut Conn,
         block: &Block,
         ids: &[&str],
     ) -> QueryResult<BTreeSet<String>> {
@@ -235,38 +237,42 @@ pub(crate) mod db {
         )
         .set(transaction_index::found_at.eq(block.position))
         .returning(transaction_index::id)
-        .get_results(connection)?;
+        .get_results(conn)
+        .await?;
         Ok(found.into_iter().collect())
     }
 
     /// Caps every index of `network` at `to` (a reorg's): one indexed
     /// through a position above it is indexed through `to`
     /// (`MIN(indexed_at, to)`), or unset when `to` is below its start.
-    pub(crate) fn cap_indexed_at(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn cap_indexed_at(
+        conn: &mut Conn,
         network: &Network,
         to: i64,
     ) -> QueryResult<()> {
         let above = of!(network).filter(transaction_index::indexed_at.gt(to));
         diesel::update(above.filter(transaction_index::broadcasted_at.le(to)))
             .set(transaction_index::indexed_at.eq(to))
-            .execute(connection)?;
+            .execute(conn)
+            .await?;
         diesel::update(above)
             .set(transaction_index::indexed_at.eq(None::<i64>))
-            .execute(connection)?;
+            .execute(conn)
+            .await?;
         Ok(())
     }
 
     /// Clears every index of `network` found at or above `from` (a
     /// reorg's): it reads on. How many.
-    pub(crate) fn clear_found_from(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn clear_found_from(
+        conn: &mut Conn,
         network: &Network,
         from: i64,
     ) -> QueryResult<usize> {
         diesel::update(of!(network).filter(transaction_index::found_at.ge(from)))
             .set(transaction_index::found_at.eq(None::<i64>))
-            .execute(connection)
+            .execute(conn)
+            .await
     }
 
     /// Moves the start of `index` to `start` while it has not started.
@@ -274,8 +280,8 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When a value is out of range or the write fails.
-    pub(crate) fn move_start(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn move_start(
+        conn: &mut Conn,
         id: impl AsRef<str>,
         start: u64,
     ) -> anyhow::Result<()> {
@@ -285,13 +291,14 @@ pub(crate) mod db {
                 .filter(transaction_index::indexed_at.is_null()),
         )
         .set(transaction_index::broadcasted_at.eq(int(start)?))
-        .execute(connection)?;
+        .execute(conn)
+        .await?;
         Ok(())
     }
 
     /// Sets the state and reason of index `id`.
-    pub(crate) fn set_state(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn set_state(
+        conn: &mut Conn,
         id: impl AsRef<str>,
         state: IndexState,
         reason: Option<&str>,
@@ -301,7 +308,8 @@ pub(crate) mod db {
                 transaction_index::state.eq(code(state)),
                 transaction_index::reason.eq(reason),
             ))
-            .execute(connection)
+            .execute(conn)
+            .await
     }
 
     /// Settles index `id` as `confirmed` tells: indexed through its
@@ -313,8 +321,8 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When a position is out of range or a write fails.
-    pub(crate) fn settle(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn settle(
+        conn: &mut Conn,
         id: impl AsRef<str>,
         confirmed: &Confirmed,
     ) -> anyhow::Result<()> {
@@ -325,14 +333,15 @@ pub(crate) mod db {
                 transaction_index::found_at.eq(found),
                 transaction_index::reason.eq(found.is_none().then_some(Why::Settled.as_str())),
             ))
-            .execute(connection)?;
+            .execute(conn)
+            .await?;
         Ok(())
     }
 
     /// Gives up the indexes of `ids` (transaction ids), for `reason`: their
     /// transactions were forgotten. One found stays found.
-    pub(crate) fn give_up(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn give_up(
+        conn: &mut Conn,
         ids: &[impl AsRef<str>],
         reason: &str,
     ) -> QueryResult<usize> {
@@ -346,14 +355,14 @@ pub(crate) mod db {
             transaction_index::state.eq(code(IndexState::NoData)),
             transaction_index::reason.eq(reason),
         ))
-        .execute(connection)
+        .execute(conn)
+        .await
     }
 
     /// Forgets index `id`; how many went (0 or 1).
-    pub(crate) fn delete(
-        connection: &mut SqliteConnection,
-        id: impl AsRef<str>,
-    ) -> QueryResult<usize> {
-        diesel::delete(transaction_index::table.find(id.as_ref())).execute(connection)
+    pub(crate) async fn delete(conn: &mut Conn, id: impl AsRef<str>) -> QueryResult<usize> {
+        diesel::delete(transaction_index::table.find(id.as_ref()))
+            .execute(conn)
+            .await
     }
 }

@@ -11,19 +11,13 @@ use crate::models::wallet_index;
 impl Holdings for Stores {
     fn holds<'a>(&'a self, spends: &'a Spends) -> Future<'a, anyhow::Result<Vec<bool>>> {
         Box::pin(async move {
-            let wanted: Vec<(Address, Asset)> = spends
-                .recipients()
-                .map(|(to, asset)| (to.clone(), asset.clone()))
-                .collect();
-            let held: BTreeSet<(Address, Asset)> = self
-                .db
-                .read(move |connection| {
-                    let wanted = wanted.iter().map(|(to, asset)| (to, asset));
-                    Ok(wallet_index::db::find_held(connection, wanted)?
-                        .into_iter()
-                        .collect())
-                })
-                .await?;
+            let wanted = spends.recipients();
+            let held: BTreeSet<(Address, Asset)> = dsql::with_conn(&self.db, async |c| {
+                wallet_index::db::find_held(c, wanted).await
+            })
+            .await?
+            .into_iter()
+            .collect();
             Ok(spends
                 .iter()
                 .map(|spend| {

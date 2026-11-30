@@ -5,6 +5,7 @@
 //!
 //! - [`Conn`], [`Backend`] and [`Pool`]: the connection, its backend and the
 //!   pool, opened by [`Pool::open`];
+//! - [`with_conn`]: a connection borrowed for one piece of work;
 //! - [`begin`] and [`read`]: a write and a read transaction on a connection,
 //!   passing through when it is already in one;
 //! - [`Json`] and [`text!`]: column types stored as text on every backend;
@@ -12,7 +13,8 @@
 //!   amounts, `decimal::Decimal` in Rust;
 //! - [`InsertAll`]: many rows in one go, `table.insert_all(conn, rows)`;
 //!   never a loop of single inserts;
-//! - [`Page`], [`Keyed`], [`Paged`] and [`after`]: keyset paging;
+//! - [`Page`], [`Cursor`], [`Keyed`], [`Paged`], [`after`] and [`before`]:
+//!   keyset paging, a key out as a cursor and back;
 //! - [`choose`], [`sqlite!`] and [`pg!`]: what differs per backend, picked
 //!   when building.
 //!
@@ -35,13 +37,15 @@ mod tx;
 mod types;
 
 pub use backend::{batch, choose};
-pub use conn::{Backend, Config, Conn, Pool, Pooled};
+pub use conn::{Backend, Config, Conn, Pool, Pooled, with_conn};
 #[cfg(feature = "sqlite")]
 pub use conn::{OnConnect, Raw};
 #[cfg(feature = "decimal")]
 pub use decimal::{PG_SUM_DECIMAL, sql_types, sum_decimal};
 pub use insert::InsertAll;
-pub use page::{After, Keyed, Page, Paged, after};
+pub use page::{
+    After, Before, Cursor, DEFAULT_LIMIT, Keyed, MAX_LIMIT, Page, PageError, Paged, after, before,
+};
 pub use tx::{begin, in_transaction, read};
 pub use types::{Json, int, uint, write_text};
 

@@ -23,7 +23,7 @@ use std::{num::NonZeroUsize, sync::Arc, time::Instant};
 
 use ::trigger::{Decision, actions::Registry};
 use anyhow::ensure;
-use diesel::SqliteConnection;
+use dsql::Conn;
 use tasks::{Ack, Job, OnLock, Policy, Status, Topic, Worker};
 use tracing::Instrument as _;
 
@@ -91,37 +91,30 @@ impl Worker for Round {
         let round = async {
             let started = Instant::now();
             let service = self.container.service(&network)?;
-            let (actions, fees, assets) = (
-                self.actions.clone(),
-                service.wallets.factory.fees(),
-                service.assets.clone(),
-            );
-            let (now, runtime, at, span) = (
-                tasks::now(),
-                tokio::runtime::Handle::current(),
-                network.clone(),
-                tracing::Span::current(),
-            );
+            let fees = service.wallets.factory.fees();
+            let now = tasks::now();
+            let mut conn = self.db.conn().await?;
             // One read: the confirmed position, the triggers and every
             // wallet read agree.
-            let decided = self.db.read(move |connection| {
-                let Some(confirmed) = network_index::db::find_confirmed(connection, &at)? else {
-                    return Ok(None);
+            let decided = dsql::read(&mut conn, async |tx| {
+                let Some(confirmed) = network_index::db::find_confirmed(tx, &network).await? else {
+                    return anyhow::Ok(None);
                 };
-                let triggers = trigger::db::find_enabled(connection, &at)?;
+                let triggers = trigger::db::find_enabled(tx, &network).await?;
                 let round = ::trigger::Round::new(
-                    &actions,
+                    &self.actions,
                     fees,
-                    &assets,
-                    at.clone(),
+                    &service.assets,
+                    network.clone(),
                     uint(confirmed)?,
                     now,
                 );
-                let mut store = Sqlite::new(connection, at, confirmed);
-                let decided = round.run(&mut store, triggers).instrument(span);
-                Ok(Some(runtime.block_on(decided)))
+                let mut store = Sqlite::new(tx, network.clone(), confirmed);
+                Ok(Some(round.run(&mut store, triggers).await))
             });
-            let Some(decided) = decided.await? else {
+            let decided = decided.await?;
+            drop(conn);
+            let Some(decided) = decided else {
                 return anyhow::Ok(Ack::Idle);
             };
             let (evaluated, mut fired, mut refused, mut wallets) = (decided.len(), 0, 0, 0);
@@ -160,10 +153,8 @@ impl Worker for Round {
             let jobs = if decided.is_empty() {
                 Vec::new()
             } else {
-                let saved = self
-                    .db
-                    .write(move |connection| save(connection, &job, now, &decided));
-                saved.await?
+                let mut conn = self.db.conn().await?;
+                dsql::begin(&mut conn, async |tx| save(tx, &job, now, &decided).await).await?
             };
             for ((trigger_id, input), job_id) in payments.into_iter().zip(&jobs) {
                 let send = serde_json::from_value::<SendIntent>(input).ok();
@@ -211,8 +202,8 @@ impl Worker for Round {
 /// each is admitted. The `round` itself ends in the same write, fenced by
 /// its attempt: a crash before its ack never runs it again to decide
 /// twice, and a run that lost its claim writes nothing.
-fn save(
-    connection: &mut SqliteConnection,
+async fn save(
+    conn: &mut Conn,
     round: &Job,
     now: u64,
     decided: &[Decision<Job>],
@@ -220,22 +211,21 @@ fn save(
     let now = int(now)?;
     let mut queued = Vec::new();
     for one in decided {
-        trigger::db::set_last_round(connection, &one.trigger, &one.last)?;
+        trigger::db::set_last_round(conn, &one.trigger, &one.last).await?;
         if one.effects.is_empty() {
             continue;
         }
-        let jobs = one
-            .effects
-            .iter()
-            .map(|job| Ok(task::db::insert(connection, &Row::try_from(job)?, now)?))
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut jobs = Vec::with_capacity(one.effects.len());
+        for job in &one.effects {
+            jobs.push(task::db::insert(conn, &Row::try_from(job)?, now).await?);
+        }
         queued.extend(&jobs);
         let run = TriggerRun {
             jobs: Json(jobs.iter().map(ToString::to_string).collect()),
             stats: Json(one.last.stats),
             ..TriggerRun::new(&one.trigger, now)
         };
-        trigger_run::db::insert(connection, &run)?;
+        trigger_run::db::insert(conn, &run).await?;
     }
     let status = if queued.is_empty() {
         Status::Idle
@@ -248,7 +238,7 @@ fn save(
     })?;
     let (id, attempt) = (int(round.id.0)?, i32::try_from(round.attempts)?);
     ensure!(
-        task::db::update(connection, id, attempt, &row, now)?,
+        task::db::update(conn, id, attempt, &row, now).await?,
         "the round has ended"
     );
     Ok(queued)

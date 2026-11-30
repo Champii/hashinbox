@@ -18,6 +18,7 @@
 
 use std::{sync::Arc, time::Duration};
 
+use dsql::Conn;
 use tasks::{Ack, Context, Policy, Store, StoreError, Topic, Worker, millis};
 
 use super::{FOREVER, TIMEOUT, trigger};
@@ -72,15 +73,12 @@ impl Prune {
     /// # Errors
     ///
     /// When a read or a write fails.
-    pub(crate) async fn blocks(&self) -> anyhow::Result<()> {
-        for network in self.db.read(network::db::find_all).await? {
+    pub(crate) async fn blocks(&self, conn: &mut Conn) -> anyhow::Result<()> {
+        for network in network::db::find_all(conn).await? {
             let Some(line) = self.line(&network) else {
                 continue;
             };
-            let (below, key) = (int(line)?, network.key());
-            self.db
-                .write(move |connection| Ok(block::db::prune(connection, &key, below)?))
-                .await?;
+            block::db::prune(conn, &network.key(), int(line)?).await?;
         }
         Ok(())
     }
@@ -130,16 +128,16 @@ impl Worker for Prune {
             return Ack::Fail("now is above range".into());
         };
         let pruned = async {
-            self.db
-                .write(move |connection| {
-                    task::db::delete_done_before(connection, &RECURRING, before)?;
-                    log::db::prune(connection, routine_before, history_before)?;
-                    log::db::delete_beyond_per_job(connection, LOGS_PER_JOB)?;
-                    log::db::delete_jobless_beyond_per_network(connection, LOGS_PER_NETWORK)?;
-                    Ok(())
-                })
-                .await?;
-            self.blocks().await
+            let mut conn = self.db.conn().await?;
+            dsql::begin(&mut conn, async |tx| {
+                task::db::delete_done_before(tx, &RECURRING, before).await?;
+                log::db::prune(tx, routine_before, history_before).await?;
+                log::db::delete_beyond_per_job(tx, LOGS_PER_JOB).await?;
+                log::db::delete_jobless_beyond_per_network(tx, LOGS_PER_NETWORK).await?;
+                anyhow::Ok(())
+            })
+            .await?;
+            self.blocks(&mut conn).await
         }
         .await;
         match pruned {

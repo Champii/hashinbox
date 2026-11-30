@@ -16,7 +16,6 @@ use diesel::{prelude::*, sqlite::Sqlite};
 use serde::Serialize;
 
 use super::{Json, schema::log, transaction::TransactionId, wallet::WalletId};
-use crate::db::{Keyed, Page};
 
 /// One kept event.
 #[derive(
@@ -201,9 +200,11 @@ fn same(wanted: Option<&String>, held: Option<&String>) -> bool {
 }
 
 /// An entry's key is its id.
-impl Keyed for Log {
-    fn key(&self) -> String {
-        self.id.to_string()
+impl dsql::Keyed for Log {
+    type Key = i64;
+
+    fn key(&self) -> i64 {
+        self.id
     }
 }
 
@@ -211,33 +212,32 @@ impl Keyed for Log {
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
+    use dsql::{Conn, InsertAll as _, Page, prelude::RunQueryDsl};
 
-    /// Stores `logs`, each its own row.
+    /// Stores `logs`, each its own row, in one statement.
     ///
     /// # Errors
     ///
-    /// When a write fails.
-    pub(crate) fn insert_all(connection: &mut SqliteConnection, logs: &[Log]) -> QueryResult<()> {
-        diesel::insert_into(log::table)
-            .values(logs)
-            .execute(connection)
-            .map(drop)
+    /// When the write fails.
+    pub(crate) async fn insert_all(conn: &mut Conn, logs: Vec<Log>) -> QueryResult<()> {
+        log::table.insert_all(conn, logs).await.map(drop)
     }
 
     /// Every event (`target`) an entry is kept of, each once, in order.
-    pub(crate) fn find_targets(connection: &mut SqliteConnection) -> QueryResult<Vec<String>> {
+    pub(crate) async fn find_targets(conn: &mut Conn) -> QueryResult<Vec<String>> {
         log::table
             .select(log::target)
             .distinct()
             .order(log::target.asc())
-            .load(connection)
+            .load(conn)
+            .await
     }
 
     /// A page of the entries `filter` reads: newest first, after the
     /// cursor's id; with `filter.after`, oldest first, from its moment and
     /// past the cursor's id.
-    pub(crate) fn find_page(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn find_page(
+        conn: &mut Conn,
         filter: &LogFilter,
         page: Page<i64>,
     ) -> QueryResult<Vec<Log>> {
@@ -279,7 +279,8 @@ pub(crate) mod db {
                 .order(log::id.desc())
                 .limit(page.limit)
                 .select(Log::as_select())
-                .load(connection);
+                .load(conn)
+                .await;
         };
         query = query.filter(log::at.ge(after));
         if let Some(cursor) = page.after {
@@ -289,29 +290,29 @@ pub(crate) mod db {
             .order(log::id.asc())
             .limit(page.limit)
             .select(Log::as_select())
-            .load(connection)
+            .load(conn)
+            .await
     }
 
     /// Deletes the `debug` and `trace` entries from before `routine_before`
     /// (Unix ms), and every entry from before `before`; how many.
-    pub(crate) fn prune(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn prune(
+        conn: &mut Conn,
         routine_before: i64,
         before: i64,
     ) -> QueryResult<usize> {
         let routine = log::level
             .eq_any(["debug", "trace"])
             .and(log::at.lt(routine_before));
-        diesel::delete(log::table.filter(routine.or(log::at.lt(before)))).execute(connection)
+        diesel::delete(log::table.filter(routine.or(log::at.lt(before))))
+            .execute(conn)
+            .await
     }
 
     /// Deletes each job's entries but its newest `keep`; how many. Per job
     /// one seek for its `keep`th newest id, then one range of `log_job`
     /// below it.
-    pub(crate) fn delete_beyond_per_job(
-        connection: &mut SqliteConnection,
-        keep: i64,
-    ) -> QueryResult<usize> {
+    pub(crate) async fn delete_beyond_per_job(conn: &mut Conn, keep: i64) -> QueryResult<usize> {
         diesel::sql_query(
             "WITH cut AS MATERIALIZED (
                 SELECT j.job_id, (
@@ -326,14 +327,15 @@ pub(crate) mod db {
             )",
         )
         .bind::<diesel::sql_types::BigInt, _>(keep.saturating_sub(1))
-        .execute(connection)
+        .execute(conn)
+        .await
     }
 
     /// Deletes the entries of no job but each network's newest `keep`, and
     /// no network's newest `keep`; how many. Per network one seek for its
     /// `keep`th newest such id, then one range of `log_network` below it.
-    pub(crate) fn delete_jobless_beyond_per_network(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn delete_jobless_beyond_per_network(
+        conn: &mut Conn,
         keep: i64,
     ) -> QueryResult<usize> {
         diesel::sql_query(
@@ -352,6 +354,7 @@ pub(crate) mod db {
             )",
         )
         .bind::<diesel::sql_types::BigInt, _>(keep.saturating_sub(1))
-        .execute(connection)
+        .execute(conn)
+        .await
     }
 }

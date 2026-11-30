@@ -1,5 +1,6 @@
 //! `/v1/networks/{chain}/{network}/blocks`: a network's last kept blocks.
 
+use dsql::Paged as _;
 use std::sync::Arc;
 
 use axum::{
@@ -15,7 +16,6 @@ use crate::models::Session;
 use super::networks::NetworkPath;
 use crate::{
     api::AppState,
-    db::Paged as _,
     models::{Block, int},
     usecase::networks,
 };
@@ -64,10 +64,12 @@ async fn list(
 ) -> Result<Json<ListResponse>, Error> {
     scope::require!(session, "com.hashinbox.networks:read");
     let Query(index) = index?;
-    let page = index.page("blocks", |cursor| cursor.parse().ok())?;
+    let page = index.page("blocks")?;
     let limit = page.limit;
-    let blocks = networks::blocks_page(&state.container, &state.db, path.network(), page);
-    let blocks = blocks.await?;
+    let blocks = dsql::with_conn(&state.db, async |c| {
+        networks::blocks_page(&state.container, c, path.network(), page).await
+    })
+    .await?;
     Ok(Json(ListResponse {
         next_cursor: blocks.cursor(limit),
         blocks,
@@ -118,5 +120,10 @@ async fn read(
 ) -> Result<Json<Block>, Error> {
     scope::require!(session, "com.hashinbox.networks:read");
     let (network, position) = path.at()?;
-    Ok(Json(networks::block(&state.db, network, position).await?))
+    Ok(Json(
+        dsql::with_conn(&state.db, async |c| {
+            networks::block(c, network, position).await
+        })
+        .await?,
+    ))
 }
