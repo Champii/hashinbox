@@ -21,6 +21,21 @@
   - collecting many UTXO inputs into one output.
 - No heavy hardware requirements: only watched wallets are indexed, never a whole chain.
 
+## What is it?
+
+If you want to receive crypto, even from just a few customers, you need tools to manage your payment flows.
+
+- You need to index wallets, track balances through blocks and understand the finality of transactions.
+- You most likely want to give each customer a wallet and know how much they sent.
+- Receiving USDT/USDC from customers means prefunding wallets with gas and sweeping them.
+- You probably want to integrate it with your existing platform.
+- What about sending funds? Tracking UTXOs, or guaranteeing that money doesn't get stuck, can be tricky.
+- You most likely don't want to rent a server farm or run your own nodes.
+- What about forwarding to cold storage? Nobody wants money sitting in hot wallets.
+- Self-custodied, self-hosted, self-responsible.
+
+hashinbox aims to solve all of these problems. We don't want third parties holding our funds.
+
 ## Install
 
 Needs Rust 1.91 or newer.
