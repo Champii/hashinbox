@@ -13,14 +13,6 @@
   <img alt="Solana" src="https://img.shields.io/badge/Solana-000000?logo=solana&amp;logoColor=white">
 </p>
 
-- Indexes wallets and their balances, ready for accounting: pending and confirmed (final) transactions.
-- Strong guarantee that a broadcast transaction is followed until it is final.
-- Rules for how balances move on-chain:
-  - swapping USDT/USDC;
-  - forwarding to cold storage;
-  - collecting many UTXO inputs into one output.
-- No heavy hardware requirements: only watched wallets are indexed, never a whole chain.
-
 ## What is it?
 
 If you want to receive crypto, even from just a few customers, you need tools to manage your payment flows.
