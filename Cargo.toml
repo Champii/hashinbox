@@ -14,6 +14,7 @@ members = [
     "packages/http-server",
     "packages/tasks",
     "packages/dsql",
+    "packages/error",
     "packages/scope",
     "packages/scope/macro",
     "packages/cligen",

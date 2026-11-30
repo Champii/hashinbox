@@ -1,0 +1,27 @@
+[package]
+name = "error"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "One error for every layer: a gRPC kind, a message, a machine reason, details, and the error that caused it."
+
+[features]
+# Database errors by kind: not found, a unique or foreign key violation, a busy store.
+diesel = ["dep:diesel"]
+# The error as an HTTP response: its kind's status and the JSON body.
+axum = ["dep:axum"]
+# The JSON body's OpenAPI schema.
+utoipa = ["dep:utoipa"]
+
+[dependencies]
+serde = { workspace = true, features = ["derive", "std"] }
+diesel = { version = "=2.3.14", default-features = false, optional = true }
+axum = { version = "0.8", default-features = false, features = ["json"], optional = true }
+utoipa = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+diesel = { version = "=2.3.14", default-features = false }
+
+[lints]
+workspace = true
