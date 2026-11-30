@@ -13,6 +13,7 @@ members = [
     "packages/rpc",
     "packages/http-server",
     "packages/tasks",
+    "packages/dsql",
     "packages/scope",
     "packages/scope/macro",
     "packages/cligen",

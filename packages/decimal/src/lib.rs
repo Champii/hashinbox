@@ -4,6 +4,8 @@
 
 mod error;
 mod notation;
+#[cfg(feature = "diesel")]
+pub mod sql;
 
 pub use error::Error;
 
@@ -23,6 +25,11 @@ use num_bigint::{BigInt, BigUint, Sign};
 /// A difference may be negative; [`Decimal::validate_amount`] checks a
 /// monetary amount.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(
+    feature = "diesel",
+    derive(diesel::expression::AsExpression, diesel::deserialize::FromSqlRow),
+    diesel(sql_type = sql::Amount)
+)]
 pub struct Decimal(pub(crate) BigDecimal);
 
 impl Decimal {

@@ -32,6 +32,9 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # dsql's other backend: code written once keeps compiling for both.
+      - name: Clippy (dsql on Postgres)
+        run: cargo clippy --locked -p dsql --all-targets --no-default-features --features pg -- -D warnings
       - name: Test
         run: cargo test --locked --workspace --no-fail-fast
       - uses: actions/setup-node@v4

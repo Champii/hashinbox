@@ -1,0 +1,37 @@
+[package]
+name = "dsql"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "One place that names the SQL backend: pool, transactions, portable column types, keyset paging."
+
+[features]
+default = ["sqlite"]
+# SQLite through diesel-async's blocking wrapper: the one backend that runs today.
+sqlite = ["diesel/sqlite", "diesel-async/sqlite", "decimal?/sqlite"]
+# Postgres: compiles, so the generic code stays generic; not run yet.
+pg = ["diesel/postgres_backend", "diesel-async/postgres", "decimal?/pg"]
+# Exact amounts: `decimal::Decimal` as TEXT on SQLite, NUMERIC on Postgres.
+decimal = ["dep:decimal", "decimal/diesel"]
+
+[dependencies]
+anyhow.workspace = true
+diesel = { version = "=2.3.14", default-features = false }
+diesel-async = { version = "0.9", default-features = false, features = ["deadpool"] }
+decimal = { path = "../decimal", optional = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+# The blocking pool SQLite connections open on.
+tokio = { version = "=1.49.0", default-features = false, features = ["rt"] }
+
+[dev-dependencies]
+# This package on itself: its example has every optional part. No
+# default features, so a `--features pg` build stays one backend.
+dsql = { path = ".", default-features = false, features = ["decimal"] }
+decimal = { path = "../decimal" }
+tokio = { version = "=1.49.0", features = ["macros", "rt-multi-thread"] }
+libsqlite3-sys.workspace = true
+anyhow.workspace = true
+
+[lints]
+workspace = true
