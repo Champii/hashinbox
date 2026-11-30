@@ -22,8 +22,9 @@ pub(crate) mod actions;
 use std::{num::NonZeroUsize, sync::Arc, time::Instant};
 
 use ::trigger::{Decision, actions::Registry};
+use anyhow::ensure;
 use diesel::SqliteConnection;
-use tasks::{Ack, Job, OnLock, Policy, Topic, Worker};
+use tasks::{Ack, Job, OnLock, Policy, Status, Topic, Worker};
 use tracing::Instrument as _;
 
 use super::{TIMEOUT, broadcast::SendIntent, index::Target};
@@ -85,6 +86,7 @@ impl Worker for Round {
     /// write.
     async fn run(&self, cx: tasks::Context<'_, Target, ()>) -> Ack {
         let network = cx.input().network();
+        let job = cx.job().clone();
         let span = crate::usecase::network_span(&network);
         let round = async {
             let started = Instant::now();
@@ -160,7 +162,7 @@ impl Worker for Round {
             } else {
                 let saved = self
                     .db
-                    .write(move |connection| save(connection, now, &decided));
+                    .write(move |connection| save(connection, &job, now, &decided));
                 saved.await?
             };
             for ((trigger_id, input), job_id) in payments.into_iter().zip(&jobs) {
@@ -206,9 +208,12 @@ impl Worker for Round {
 /// Every trigger's last round, and each acting one's jobs and run, at
 /// `now`; the jobs' ids, in decision then effect order. The one write to
 /// the queue outside its store, allowed because the jobs are not unique:
-/// each is admitted.
+/// each is admitted. The `round` itself ends in the same write, fenced by
+/// its attempt: a crash before its ack never runs it again to decide
+/// twice, and a run that lost its claim writes nothing.
 fn save(
     connection: &mut SqliteConnection,
+    round: &Job,
     now: u64,
     decided: &[Decision<Job>],
 ) -> anyhow::Result<Vec<i64>> {
@@ -232,5 +237,19 @@ fn save(
         };
         trigger_run::db::insert(connection, &run)?;
     }
+    let status = if queued.is_empty() {
+        Status::Idle
+    } else {
+        Status::Done
+    };
+    let row = Row::try_from(&Job {
+        status,
+        ..round.clone()
+    })?;
+    let (id, attempt) = (int(round.id.0)?, i32::try_from(round.attempts)?);
+    ensure!(
+        task::db::update(connection, id, attempt, &row, now)?,
+        "the round has ended"
+    );
     Ok(queued)
 }

@@ -78,9 +78,7 @@ scenarios! {
     paused: ethereum => chain_ethereum::testing::Ethereum [single];
     skipped: ethereum => chain_ethereum::testing::Ethereum [single];
     split: ethereum => chain_ethereum::testing::Ethereum [single];
-    exhausted: ethereum => chain_ethereum::testing::Ethereum [
-        #[ignore = "finding: a sent payment's job fails attempts-exhausted after 3 refused writes, though it landed final"] single
-    ];
+    exhausted: ethereum => chain_ethereum::testing::Ethereum [single];
     deeper: ethereum => chain_ethereum::testing::Ethereum [
         #[ignore = "finding: a reorg deeper than the confirmations leaves a done send pending for ever; its spend held twice"] single
     ];

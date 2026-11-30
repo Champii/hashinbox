@@ -77,12 +77,17 @@ use tasks::{Ack, Context, Job, Policy, Topic, Worker, millis};
 use tracing::Instrument as _;
 
 use super::TIMEOUT;
+
+/// The longest run, below the executor's [`TIMEOUT`]: see [`Broadcast::cut`].
+const RUN: Duration = Duration::from_secs(TIMEOUT.as_secs() - 5);
 use crate::{
     db::Db,
     models::{
         Task as Row, block, int, network_index, task, transaction,
         transaction::{Transaction, TransactionId},
-        transaction_index, wallet,
+        transaction_index,
+        transaction_index::Why,
+        wallet,
         wallet::WalletId,
     },
     usecase::{NO_ENABLED_ENDPOINT, Served as _, indexes::transaction as transaction_indexes},
@@ -243,9 +248,12 @@ enum Watched {
     /// `versions` can never land ([`TransactionIndex::expired`]); `left`:
     /// another version is still pending (the current one, or an older one
     /// while the current was dropped so: the job alone deletes an index).
+    /// `settled`: one of them is missing only by a node's answer
+    /// ([`Why::Settled`]), never renewed: it may have landed.
     Expired {
         versions: Vec<TransactionId>,
         left: bool,
+        settled: bool,
     },
     /// The current version's index was given up (a jump), or is gone with
     /// no version left that is watched.
@@ -484,6 +492,9 @@ impl Broadcast {
         }
         let (expired, live): (Vec<&TransactionIndex>, Vec<&TransactionIndex>) =
             versions.into_iter().partition(|index| expired(index));
+        let settled = expired
+            .iter()
+            .any(|index| index.progress.reason.as_deref() == Some(Why::Settled.as_str()));
         let expired = expired
             .iter()
             .map(|index| TransactionId::new(network, &index.transaction.id))
@@ -498,6 +509,7 @@ impl Broadcast {
                 return Ok(Watched::Expired {
                     versions: expired,
                     left,
+                    settled,
                 });
             }
         };
@@ -797,20 +809,58 @@ impl Worker for Broadcast {
 
     /// One run, in its network's span (inside the executor's job span) and
     /// its payment's (`wallet`: its sender): see the module.
-    async fn run(&self, task: Context<'_, SendIntent, Progress>) -> Ack {
-        let span = crate::usecase::network_span(&task.input().sender().network);
+    /// A run of a payment already recorded never runs out of attempts: its
+    /// transient failure waits for the next check instead (`Again`, attempts
+    /// cleared), so a signed payment always reaches its end. Before it is
+    /// recorded nothing is held, and the policy's retries apply. The run is
+    /// cut at [`RUN`], before the executor's timeout, so a slow run of a
+    /// recorded payment waits for the next check too.
+    async fn run(&self, mut task: Context<'_, SendIntent, Progress>) -> Ack {
+        let network = task.input().sender().network;
+        let span = crate::usecase::network_span(&network);
         let payment =
             span.in_scope(|| tracing::info_span!("payment", wallet = %task.input().address));
-        self.payment(task)
-            .instrument(payment)
-            .instrument(span)
-            .await
+        let run = self.payment(&mut task).instrument(payment).instrument(span);
+        let ack = match tokio::time::timeout(RUN, run).await {
+            Ok(ack) => ack,
+            Err(_elapsed) => self.cut(&mut task).await,
+        };
+        match ack {
+            Ack::Retry(why) if task.job().state.is_some() => {
+                Ack::Again(next_check(self.tracking(&network).check), Some(why))
+            }
+            ack => ack,
+        }
     }
 }
 
 impl Broadcast {
+    /// A run cut at [`RUN`]. Its record may have committed while the run was
+    /// dropped before keeping it on `task`: the stored state is kept again,
+    /// so the executor never writes the job back without it.
+    async fn cut(&self, task: &mut Context<'_, SendIntent, Progress>) -> Ack {
+        let timeout = Ack::Retry("timeout".into());
+        let Ok(id) = int(task.job().id.0) else {
+            return timeout;
+        };
+        let stored = self
+            .db
+            .read(move |connection| Ok(task::db::find_by_id(connection, id)?))
+            .await;
+        let progress = stored
+            .ok()
+            .flatten()
+            .and_then(|(_, row, _, _)| row.state)
+            .and_then(|state| serde_json::from_str::<Progress>(&state).ok());
+        if let Some(progress) = progress {
+            // Kept on `task` even when the store refuses the write.
+            let _kept = task.save(progress).await;
+        }
+        timeout
+    }
+
     /// [`Worker::run`]'s work.
-    async fn payment(&self, mut task: Context<'_, SendIntent, Progress>) -> Ack {
+    async fn payment(&self, task: &mut Context<'_, SendIntent, Progress>) -> Ack {
         let network = task.input().sender().network;
         let tracking = self.tracking(&network);
         let retry = |error: anyhow::Error| Ack::Retry(format!("{error:#}"));
@@ -825,7 +875,7 @@ impl Broadcast {
         let mut progress = match task.state().cloned() {
             Some(progress) => progress,
             None => match self
-                .build(&mut task)
+                .build(task)
                 .instrument(tracing::info_span!("send.sign"))
                 .await
             {
@@ -874,12 +924,12 @@ impl Broadcast {
                 Ok(Sent::Unsure(why)) => Some(why),
                 Ok(Sent::Refused(why)) => {
                     return self
-                        .end(&mut task, progress, Outcome::Refused, Ack::Fail(why))
+                        .end(task, progress, Outcome::Refused, Ack::Fail(why))
                         .await;
                 }
                 Ok(Sent::Forgotten) => {
                     let ack = Ack::Fail("forgotten".into());
-                    return self.end(&mut task, progress, Outcome::Forgotten, ack).await;
+                    return self.end(task, progress, Outcome::Forgotten, ack).await;
                 }
                 Err(error) => return retry(error),
             };
@@ -904,17 +954,24 @@ impl Broadcast {
             Ok(Watched::Expired {
                 versions,
                 left: true,
+                ..
             }) => {
-                let dropped = self.discard(&mut task, &progress, versions).await;
+                let dropped = self.discard(task, &progress, versions).await;
                 return again(dropped.err().map(|error| format!("{error:#}")));
             }
+            // A node's "not found" after an outage may be a node without the
+            // history: a new version could pay twice. Ended for a human.
+            Ok(Watched::Expired { settled: true, .. }) => (
+                Outcome::Expired,
+                Ack::Fail("expired: not found only by a node's answer, not renewed".into()),
+            ),
             // None left, no bump: the end drops every version.
             Ok(Watched::Expired { .. }) if progress.bumps >= tracking.max_bumps => {
                 (Outcome::Expired, Ack::Fail("expired".into()))
             }
             // The new version is sent by the next run, at once.
             Ok(Watched::Expired { versions, .. }) => {
-                match self.renew(&mut task, &progress, versions).await {
+                match self.renew(task, &progress, versions).await {
                     Ok(()) => return Ack::Again(tasks::now(), None),
                     Err(Stop::Retry(why)) => return again(Some(why)),
                     Err(Stop::Fail(why)) => (Outcome::Expired, Ack::Fail(why)),
@@ -930,7 +987,7 @@ impl Broadcast {
             // 4. Bump: a replacement at a higher fee in its place, or a
             //    cancel; none (stuck): the same bytes again.
             Ok(Watched::BumpDue) => {
-                let bumped = self.bump(&mut task, &network, &progress, tracking).await;
+                let bumped = self.bump(task, &network, &progress, tracking).await;
                 let outcome = match &bumped {
                     Ok(Bumped::Sent(_)) => "sent",
                     Ok(Bumped::Refused(_)) => "refused",
@@ -957,7 +1014,7 @@ impl Broadcast {
             }
             Err(error) => return again(Some(format!("{error:#}"))),
         };
-        self.end(&mut task, progress, outcome, ack).await
+        self.end(task, progress, outcome, ack).await
     }
 }
 

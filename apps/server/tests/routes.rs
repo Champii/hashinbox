@@ -1282,7 +1282,11 @@ async fn run_once<W: tasks::Worker + 'static>(
     let job = claim(queue, W::KIND, 1, tasks::now()).await.remove(0);
     let mut task = Task::new(Arc::new(worker), job, Arc::new(queue.clone()));
     task.run().await;
-    task.update().await.expect("settled");
+    // Stale: the run ended its own row (a trigger round, in its write).
+    match task.update().await {
+        Ok(()) | Err(tasks::StoreError::Stale) => {}
+        Err(error) => panic!("not settled: {error}"),
+    }
     queue.get(id).await.expect("a read").expect("the job")
 }
 

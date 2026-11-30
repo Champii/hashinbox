@@ -27,6 +27,9 @@ pub(crate) enum Why {
     /// A bump replaced it at a higher fee, or a cancel; its own index
     /// watches on while its job runs.
     Replaced,
+    /// Not found by a node asked once its gap closed (a settle), not by
+    /// blocks read: a node without the history answers the same.
+    Settled,
 }
 
 impl Why {
@@ -36,6 +39,7 @@ impl Why {
             Self::Refused => "refused",
             Self::Jump => "jump",
             Self::Replaced => "replaced",
+            Self::Settled => "settled",
         }
     }
 }
@@ -303,7 +307,8 @@ pub(crate) mod db {
     /// Settles index `id` as `confirmed` tells: indexed through its
     /// position, continuing from the one after, and, when mined, found at
     /// its `found` (its outcome is its transaction row's:
-    /// `transaction::db::set_mined`).
+    /// `transaction::db::set_mined`). Not found: its reason is
+    /// [`Why::Settled`], so its absence is never taken as read.
     ///
     /// # Errors
     ///
@@ -318,6 +323,7 @@ pub(crate) mod db {
             .set((
                 transaction_index::indexed_at.eq(int(confirmed.position)?),
                 transaction_index::found_at.eq(found),
+                transaction_index::reason.eq(found.is_none().then_some(Why::Settled.as_str())),
             ))
             .execute(connection)?;
         Ok(())

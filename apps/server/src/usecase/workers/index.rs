@@ -225,10 +225,14 @@ impl Index {
                     return Ack::Retry(format!("{error:#}"));
                 }
             }
+            let tip = after.tip;
             self.saved().insert(network.clone(), after);
             match next {
-                Ok(Next::Indexed(_) | Next::Reorged(_)) => {}
-                Ok(Next::Idle) => {
+                // A step that reached the tip is at it too: on a chain that
+                // always has a new block, it is the only way there.
+                Ok(Next::Indexed(header)) if tip.is_none_or(|tip| header.position < tip) => {}
+                Ok(Next::Reorged(_)) => {}
+                Ok(Next::Idle | Next::Indexed(_)) => {
                     let queued = Round::enqueue(&self.queue, &target).await;
                     let reason = queued.err().map(|error| error.to_string());
                     return Ack::Again(later, reason.or(closed));
