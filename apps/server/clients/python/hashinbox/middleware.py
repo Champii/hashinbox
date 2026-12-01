@@ -11,7 +11,8 @@ from collections.abc import Awaitable, Callable
 
 import httpx
 
-from .client import ApiError, Middleware, Reason, Retry, Sent
+from .client import Middleware, Retry, Sent
+from .error import ApiError, Reason
 from .operations import SESSION_CREATE
 from .session import Session
 

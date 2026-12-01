@@ -324,8 +324,7 @@ class CreateKeyRequest:
 @dataclass(frozen=True, kw_only=True)
 class CreateSessionRequest:
     """`POST /v1/session` body: `email` and `password` or `passphrase` (and
-    the `X-Totp` header) log in; with `Authorization: Bearer his/…`, the key's session,
-    for `sub`.
+    the `X-Totp` header) log in.
     """
 
     # A login: the user's email.
@@ -335,13 +334,10 @@ class CreateSessionRequest:
     passphrase: str | None = None
     # A login: the user's password; or `passphrase`, not both.
     password: str | None = None
-    # Fewer scopes than the issuer's, packed
-    # (`{"com.hashinbox": ["wallets[x]:read"]}`); the issuer's when
+    # Fewer scopes than the user's, packed
+    # (`{"com.hashinbox": ["wallets[x]:read"]}`); the user's when
     # absent.
     scopes: dict[str, ScopeGroup] | None = None
-    # A key's session: who it is for (a customer); logged, grants
-    # nothing.
-    sub: str | None = None
     # Seconds it lasts, 1 or more; 43200 when absent.
     ttl: int | None = None
 
@@ -355,7 +351,6 @@ class CreateSessionRequest:
                 lambda value: mapping(scope_group_from_json, value),
                 data.get("scopes"),
             ),
-            sub=data.get("sub"),
             ttl=data.get("ttl"),
         )
 
@@ -369,8 +364,6 @@ class CreateSessionRequest:
             data["password"] = self.password
         if self.scopes is not None:
             data["scopes"] = encode(self.scopes)
-        if self.sub is not None:
-            data["sub"] = self.sub
         if self.ttl is not None:
             data["ttl"] = self.ttl
         return data
@@ -484,9 +477,9 @@ class CreatedKey:
 
     # The key.
     key: UserKey
-    # `his/…`: its secret, never shown again. A bearer token as it is, and
-    # the HS256 key, as it is, of the sessions the key signs (`kid` and
-    # `iss`: the key's id).
+    # `his/…`: its secret, never shown again. Never a bearer token: the
+    # HS256 key, as it is, of the sessions the key signs (`kid` and `iss`:
+    # the key's id).
     secret: str
 
     @classmethod
@@ -1205,26 +1198,6 @@ class LogTargets:
 
 
 @dataclass(frozen=True, kw_only=True)
-class Market:
-    """One `market` row."""
-
-    # Whether it is asked for quotes.
-    feed: bool
-    # Its implementation: `binance`, `kraken`, `coinbase`, `bitstamp` or
-    # `coingecko`.
-    name: str
-    # Unix ms it was last changed.
-    updated_at: int
-
-    @classmethod
-    def from_json(cls, data: Any) -> Market:
-        return cls(feed=data["feed"], name=data["name"], updated_at=data["updated_at"])
-
-    def to_json(self) -> dict[str, Any]:
-        return {"feed": self.feed, "name": self.name, "updated_at": self.updated_at}
-
-
-@dataclass(frozen=True, kw_only=True)
 class MarketCandle1h:
     """One `market_candle_1h` row: open, high, low and close are exact decimal
     USD.
@@ -1308,7 +1281,7 @@ class MarketList:
 
 @dataclass(frozen=True, kw_only=True)
 class MarketListing:
-    """A market and when it last answered."""
+    """A market and when its last quote answered."""
 
     # Whether it is asked for quotes.
     feed: bool
@@ -1797,42 +1770,6 @@ class NewNetwork:
 
 
 @dataclass(frozen=True, kw_only=True)
-class Recovery:
-    """`GET /v1/recovery`: whether a passphrase is set, never its words."""
-
-    # When it was created (Unix ms); absent when none is set.
-    created_at: int | None = None
-    # Whether a passphrase is set.
-    set: bool
-
-    @classmethod
-    def from_json(cls, data: Any) -> Recovery:
-        return cls(created_at=data.get("created_at"), set=data["set"])
-
-    def to_json(self) -> dict[str, Any]:
-        data: dict[str, Any] = {"set": self.set}
-        if self.created_at is not None:
-            data["created_at"] = self.created_at
-        return data
-
-
-@dataclass(frozen=True, kw_only=True)
-class RecoveryCreated:
-    """`POST /v1/recovery`: the words, shown this once."""
-
-    # 12 BIP39 English words, space-separated. Only their hash is kept:
-    # they are never shown again.
-    passphrase: str
-
-    @classmethod
-    def from_json(cls, data: Any) -> RecoveryCreated:
-        return cls(passphrase=data["passphrase"])
-
-    def to_json(self) -> dict[str, Any]:
-        return {"passphrase": self.passphrase}
-
-
-@dataclass(frozen=True, kw_only=True)
 class Report:
     """The health of every indexed network."""
 
@@ -2135,13 +2072,27 @@ class SecretSetting:
     key: str
     # Whether it has been set.
     set: bool
+    # When it was last set (Unix ms); absent when not set.
+    updated_at: int | None = None
 
     @classmethod
     def from_json(cls, data: Any) -> SecretSetting:
-        return cls(description=data["description"], key=data["key"], set=data["set"])
+        return cls(
+            description=data["description"],
+            key=data["key"],
+            set=data["set"],
+            updated_at=data.get("updated_at"),
+        )
 
     def to_json(self) -> dict[str, Any]:
-        return {"description": self.description, "key": self.key, "set": self.set}
+        data: dict[str, Any] = {
+            "description": self.description,
+            "key": self.key,
+            "set": self.set,
+        }
+        if self.updated_at is not None:
+            data["updated_at"] = self.updated_at
+        return data
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -2231,7 +2182,7 @@ class SessionRead:
     # How its login proved who it is (`pwd` or `passphrase`, then `otp`);
     # empty for a key's.
     amr: list[Amr]
-    # Unix seconds; a key's bearer secret: now.
+    # Unix seconds.
     expires_at: int
     # Unix seconds.
     issued_at: int
@@ -3143,7 +3094,7 @@ class Version:
 class Wallet:
     """One wallet, as the API shows it: an address, whether its key is kept,
     its tags, and its indexes (each with its balances, progress and legs;
-    read by [`db::find`] and [`db::find_page`], empty from the other
+    read by [`db::get`] and [`db::find_page`], empty from the other
     reads). The key (`curve`, `secret`) is never serialized, and the API
     reads leave it out. No `Debug`: it may hold the key.
     """
@@ -3328,7 +3279,8 @@ class WalletList:
 class WriteSettingRequest:
     """`PUT /v1/settings/{key}` body."""
 
-    # Its new value: JSON of the setting's type.
+    # Its new value: JSON of the setting's type; `null`, where the type
+    # takes it, back to its default.
     value: Any
 
     @classmethod

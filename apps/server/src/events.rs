@@ -106,12 +106,6 @@ pub(crate) const AUTH_KEY_REVOKED: &str = "auth.key.revoked";
 pub(crate) const AUTH_2FA_ON: &str = "auth.2fa.on";
 /// A user's two-factor turned off.
 pub(crate) const AUTH_2FA_OFF: &str = "auth.2fa.off";
-/// The recovery passphrase created where none was set (never its words).
-pub(crate) const AUTH_RECOVERY_CREATED: &str = "auth.recovery.created";
-/// The recovery passphrase replaced by new words (never either).
-pub(crate) const AUTH_RECOVERY_REPLACED: &str = "auth.recovery.replaced";
-/// The recovery passphrase removed: passphrase logins are off.
-pub(crate) const AUTH_RECOVERY_REMOVED: &str = "auth.recovery.removed";
 /// A request refused for want of a scope.
 pub(crate) const AUTH_DENIED: &str = "auth.denied";
 /// A request failed on this side or a dependency (5xx): its kind, reason

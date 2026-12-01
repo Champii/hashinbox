@@ -16,7 +16,6 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use error::{Error, ensure};
 
-use crate::models::Caller;
 use crate::models::Session;
 
 use crate::api::IndexParams;
@@ -122,11 +121,11 @@ impl TagPath {
     tag = "triggers"
 )]
 async fn add(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<TagPath>,
 ) -> Result<StatusCode, Error> {
-    scope::require!(caller, "com.hashinbox.wallets[{id}].tags", id = path.id);
+    scope::require!(session, "com.hashinbox.wallets[{id}].tags", id = path.id);
     path.validate()?;
     let id = WalletId::parse(&path.id)?;
     dsql::with_conn(&state.db, async |c| {
@@ -155,11 +154,11 @@ async fn add(
     tag = "triggers"
 )]
 async fn remove(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<TagPath>,
 ) -> Result<StatusCode, Error> {
-    scope::require!(caller, "com.hashinbox.wallets[{id}].tags", id = path.id);
+    scope::require!(session, "com.hashinbox.wallets[{id}].tags", id = path.id);
     path.validate()?;
     let id = WalletId::parse(&path.id)?;
     dsql::with_conn(&state.db, async |c| {

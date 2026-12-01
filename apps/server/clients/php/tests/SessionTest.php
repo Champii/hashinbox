@@ -37,7 +37,8 @@ final class SessionTest extends TestCase
         $iat = Json::int($case['iat']);
         $subject = $case['sub'] === null ? null : Json::string($case['sub']);
         $scopes = Scopes::parse(Json::string($case['scopes']));
-        $session = self::secret()->issue($scopes, $subject, Json::int($case['exp']) - $iat, $iat);
+        $ttl = Json::int($case['exp']) - $iat;
+        $session = self::secret()->issue($scopes, $subject, $ttl, $iat, Json::string($case['jti']));
         self::assertSame(Json::string($case['token']), $session->token);
         self::assertSame(self::secret()->id, $session->issuer);
         self::assertSame($subject, $session->subject);
@@ -79,6 +80,28 @@ final class SessionTest extends TestCase
             }
         }
         self::assertStringNotContainsString($value, print_r(self::secret(), true));
+    }
+
+    public function testASessionGetsARandomJtiOrTheOneGiven(): void
+    {
+        $jti = static function (Session $session): string {
+            $payload = explode('.', $session->token)[1];
+            $claims = Json::object(Json::decode(base64_decode(strtr($payload, '-_', '+/'))));
+            return Json::string($claims['jti']);
+        };
+        $one = $jti(self::secret()->issue());
+        $other = $jti(self::secret()->issue());
+        self::assertMatchesRegularExpression('/^[1-9A-HJ-NP-Za-km-z]{16}$/D', $one);
+        self::assertMatchesRegularExpression('/^[1-9A-HJ-NP-Za-km-z]{16}$/D', $other);
+        self::assertNotSame($one, $other);
+        self::assertSame('Ac8Fz2Pq9WxLm4Rt', $jti(self::secret()->issue(jti: 'Ac8Fz2Pq9WxLm4Rt')));
+        foreach (['Ac8Fz2Pq9WxLm4R', 'Ac8Fz2Pq9WxLm4R0'] as $bad) {
+            try {
+                self::secret()->issue(jti: $bad);
+                self::fail("{$bad}: signed");
+            } catch (InvalidArgumentException) {
+            }
+        }
     }
 
     public function testATtlUnderASecondIsRefused(): void

@@ -34,7 +34,7 @@ import {
   networksList,
   networksListOperation,
   ownUserGet,
-  recoveryCreateOperation,
+  settingUpdateOperation,
   Session,
   sessionDelete,
   triggersListOperation,
@@ -225,7 +225,7 @@ export function Layout() {
     login: true,
     setup: true,
   };
-  const recovers = useCan(recoveryCreateOperation);
+  const recovers = useCan(settingUpdateOperation);
   const networks = may.networks;
   const listsWallets = may.wallets;
 

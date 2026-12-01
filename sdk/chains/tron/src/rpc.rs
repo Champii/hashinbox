@@ -284,33 +284,26 @@ impl Client {
 }
 
 /// Submits exact signed bytes to every node it reaches ([`Client::send`]).
+#[async_trait::async_trait]
 impl base::Broadcaster for Client {
-    fn broadcast<'a>(
-        &'a self,
-        transaction: &'a base::Transaction,
-    ) -> base::Future<'a, Result<(), TransactionError>> {
-        Box::pin(self.send(&transaction.bytes))
+    async fn broadcast(&self, transaction: &base::Transaction) -> Result<(), TransactionError> {
+        self.send(&transaction.bytes).await
     }
 }
 
 /// The node it reaches, as is.
+#[async_trait::async_trait]
 impl ::rpc::Client for Client {
-    fn request<'a>(
-        &'a self,
-        request: Request,
-    ) -> ::rpc::BoxFuture<'a, Result<RawJson, ::rpc::Error>> {
-        ::rpc::Client::request(&self.0.node, request)
+    async fn request(&self, request: Request) -> Result<RawJson, ::rpc::Error> {
+        ::rpc::Client::request(&self.0.node, request).await
     }
 
-    fn batch<'a>(
-        &'a self,
-        batch: Batch,
-    ) -> ::rpc::BoxFuture<'a, Result<Vec<Answer>, ::rpc::Error>> {
-        ::rpc::Client::batch(&self.0.node, batch)
+    async fn batch(&self, batch: Batch) -> Result<Vec<Answer>, ::rpc::Error> {
+        ::rpc::Client::batch(&self.0.node, batch).await
     }
 
-    fn broadcast<'a>(&'a self, request: Request) -> ::rpc::BoxFuture<'a, Result<(), ::rpc::Error>> {
-        ::rpc::Client::broadcast(&self.0.node, request)
+    async fn broadcast(&self, request: Request) -> Result<(), ::rpc::Error> {
+        ::rpc::Client::broadcast(&self.0.node, request).await
     }
 }
 

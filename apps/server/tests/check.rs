@@ -15,6 +15,7 @@
 //! whichever version lands ends it. The job's end deletes every pending
 //! version and every index; its state keeps the outcome.
 
+use error::ResultExt as _;
 use std::sync::Arc;
 
 use base::{
@@ -252,6 +253,7 @@ impl Fixture {
         let mut conn = self.db.conn().await.unwrap();
         crate::models::transaction::db::get(&mut conn, &id)
             .await
+            .optional()
             .unwrap()
             .is_some()
     }

@@ -20,7 +20,8 @@ pub(crate) fn answer(outcome: Result<RawJson, Error>) -> Result<Answer, Error> {
     }
 }
 
-/// Boxed `Send` future returned by [`Client`]; keeps the trait object-safe.
+/// The boxed `Send` future a [`Client`] method returns (`#[async_trait]`),
+/// named for closures that hand one back.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Minimal execution boundary used by adapters, decorators, and
@@ -30,13 +31,14 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// `Client`: `Retry::new(node)`. What may be executed
 /// more than once is a property of the work, not of the layer — the caller
 /// states it with [`Repetition`], and no layer may override it.
+#[async_trait::async_trait]
 pub trait Client: Send + Sync {
     /// Executes one request under this implementation's policy.
-    fn request<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<RawJson, Error>>;
+    async fn request(&self, request: Request) -> Result<RawJson, Error>;
 
     /// Executes one batch under this implementation's policy: one outcome
     /// per call, in call order, since one call can fail alone.
-    fn batch<'a>(&'a self, batch: Batch) -> BoxFuture<'a, Result<Vec<Answer>, Error>>;
+    async fn batch(&self, batch: Batch) -> Result<Vec<Answer>, Error>;
 
     /// Sends `request` (a signed transaction) once to every node this client
     /// reaches: success or failure only, since the transaction's id is known
@@ -45,8 +47,8 @@ pub trait Client: Send + Sync {
     /// decorator forwards this method rather than inheriting the default,
     /// which would silently narrow a broadcast to one node of a client that
     /// fans out.
-    fn broadcast<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<(), Error>> {
-        Box::pin(async move { self.request(request).await.map(drop) })
+    async fn broadcast(&self, request: Request) -> Result<(), Error> {
+        self.request(request).await.map(drop)
     }
 
     /// The one node behind this client; `None` over several. A decorator
@@ -57,17 +59,18 @@ pub trait Client: Send + Sync {
 }
 
 /// A shared client is a client, so one decorated handle serves every holder.
+#[async_trait::async_trait]
 impl<C: Client + ?Sized> Client for Arc<C> {
-    fn request<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<RawJson, Error>> {
-        (**self).request(request)
+    async fn request(&self, request: Request) -> Result<RawJson, Error> {
+        (**self).request(request).await
     }
 
-    fn batch<'a>(&'a self, batch: Batch) -> BoxFuture<'a, Result<Vec<Answer>, Error>> {
-        (**self).batch(batch)
+    async fn batch(&self, batch: Batch) -> Result<Vec<Answer>, Error> {
+        (**self).batch(batch).await
     }
 
-    fn broadcast<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<(), Error>> {
-        (**self).broadcast(request)
+    async fn broadcast(&self, request: Request) -> Result<(), Error> {
+        (**self).broadcast(request).await
     }
 
     fn endpoint(&self) -> Option<&Endpoint> {

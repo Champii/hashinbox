@@ -4,7 +4,7 @@
 //! in `trigger_run`), so its row is only noise in the queue. Other jobs stay
 //! (a broadcast is the record of a send), as do failed ones: their reason is
 //! what tells why something did not happen. Then, per network, it deletes
-//! the blocks below its line that nothing needs (`block::db::prune`), one
+//! the blocks below its line that nothing needs (`block::db::delete_unused_below`), one
 //! write per network: on a chain that reads balances, its indexer's last
 //! final block; else its stored tip less its `max_depth`. With the jobs, it
 //! deletes the kept `debug` and `trace` log entries older than
@@ -78,7 +78,7 @@ impl Prune {
             let Some(line) = self.line(&network) else {
                 continue;
             };
-            block::db::prune(conn, &network.key(), int(line)?).await?;
+            block::db::delete_unused_below(conn, &network.key(), int(line)?).await?;
         }
         Ok(())
     }
@@ -131,7 +131,7 @@ impl Worker for Prune {
             let mut conn = self.db.conn().await?;
             dsql::begin(&mut conn, async |tx| {
                 task::db::delete_done_before(tx, &RECURRING, before).await?;
-                log::db::prune(tx, routine_before, history_before).await?;
+                log::db::delete_before(tx, routine_before, history_before).await?;
                 log::db::delete_beyond_per_job(tx, LOGS_PER_JOB).await?;
                 log::db::delete_jobless_beyond_per_network(tx, LOGS_PER_NETWORK).await?;
                 Ok::<_, error::Error>(())

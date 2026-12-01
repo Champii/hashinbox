@@ -75,7 +75,7 @@ impl From<Option<Vec<u8>>> for Secret {
 
 /// One wallet, as the API shows it: an address, whether its key is kept,
 /// its tags, and its indexes (each with its balances, progress and legs;
-/// read by [`db::find`] and [`db::find_page`], empty from the other
+/// read by [`db::get`] and [`db::find_page`], empty from the other
 /// reads). The key (`curve`, `secret`) is never serialized, and the API
 /// reads leave it out. No `Debug`: it may hold the key.
 #[derive(Serialize, utoipa::ToSchema)]
@@ -268,7 +268,7 @@ pub(crate) mod db {
         }
     }
 
-    /// A row of [`find`] / [`find_page`]: a wallet with its indexes.
+    /// A row of [`get`] / [`find_page`]: a wallet with its indexes.
     #[derive(QueryableByName)]
     struct AtTip {
         #[diesel(sql_type = Text)]
@@ -315,20 +315,17 @@ pub(crate) mod db {
         }
     }
 
-    /// Wallet `id`, if kept, with its indexes measured against their network's
+    /// Wallet `id` with its indexes measured against their network's
     /// `network` row, in one query. Never its key.
     ///
     /// # Errors
     ///
-    /// When the read fails or a stored value does not decode.
-    pub(crate) async fn find(
-        conn: &mut Conn,
-        id: impl AsRef<str>,
-    ) -> error::Result<Option<Wallet>> {
+    /// Not found unless kept; when the read fails or a stored value does not decode.
+    pub(crate) async fn get(conn: &mut Conn, id: impl AsRef<str>) -> error::Result<Wallet> {
         let id = id.as_ref();
         // Wallet `?1` with its indexes (as `wallet_index_with_balance` reads
         // them) as one JSON object by asset. No key is read.
-        let row: Option<AtTip> = diesel::sql_query(
+        let row: AtTip = diesel::sql_query(
             r#"
             SELECT
                 w.id,
@@ -371,22 +368,21 @@ pub(crate) mod db {
         )
         .bind::<Text, _>(id)
         .get_result(conn)
-        .await
-        .optional()?;
-        row.map(Wallet::try_from).transpose()
+        .await?;
+        row.try_into()
     }
 
     /// At most `page.limit` wallets with an id after `page.after` when given,
-    /// by id, each as [`find`], in one query.
+    /// by id, each as [`get`], in one query.
     ///
     /// # Errors
     ///
-    /// As [`find`].
+    /// As [`get`].
     pub(crate) async fn find_page(
         conn: &mut Conn,
         page: Page<String>,
     ) -> error::Result<Vec<Wallet>> {
-        // As in [`find`], for at most `?2` wallets with an id after `?1`, by id.
+        // As in [`get`], for at most `?2` wallets with an id after `?1`, by id.
         let rows: Vec<AtTip> = diesel::sql_query(
             r#"
             SELECT
@@ -503,13 +499,12 @@ pub(crate) mod db {
         Ok(created)
     }
 
-    /// The signer of wallet `id`; `None` when no such wallet is kept or it is
-    /// watch-only.
+    /// The signer of wallet `id`; `None` when it is watch-only.
     ///
     /// # Errors
     ///
-    /// When the database fails or the stored curve is unknown.
-    pub(crate) async fn find_signer(
+    /// Not found unless kept; when the database fails or the stored curve is unknown.
+    pub(crate) async fn get_signer(
         conn: &mut Conn,
         id: &WalletId,
     ) -> error::Result<Option<base::Signer>> {
@@ -517,13 +512,8 @@ pub(crate) mod db {
             .find(id.as_ref())
             .select(Row::as_select())
             .first(conn)
-            .await
-            .optional()?;
-        Ok(row
-            .map(Wallet::from)
-            .map(Wallet::into_signer)
-            .transpose()?
-            .flatten())
+            .await?;
+        Wallet::from(row).into_signer()
     }
 
     /// Whether wallet `id` is kept with its key.
@@ -589,7 +579,7 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When `tag` is not [`is_tag`], or the read or write fails.
-    pub(crate) async fn set_tag(
+    pub(crate) async fn update_tag(
         conn: &mut Conn,
         id: impl AsRef<str>,
         tag: &str,

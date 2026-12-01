@@ -10,7 +10,7 @@ use error::Error;
 use serde_json::Value;
 
 use super::{
-    BoxFuture, Market,
+    Market,
     http::{decimal_of, get},
     quoted,
 };
@@ -35,28 +35,24 @@ fn product(ticker: &str) -> String {
     format!("{ticker}-USD")
 }
 
+#[async_trait::async_trait]
 impl Market for Coinbase {
     fn name(&self) -> &'static str {
         "coinbase"
     }
 
-    fn quotes<'a>(
-        &'a self,
-        assets: &'a [NetworkAsset],
-    ) -> BoxFuture<'a, Result<Vec<Quote>, Error>> {
-        Box::pin(async move {
-            let query: Vec<(&str, String)> = assets
-                .iter()
-                .map(|asset| ("product_ids", product(&asset.ticker)))
-                .collect();
-            if query.is_empty() {
-                return Ok(Vec::new());
-            }
-            Ok(quoted(
-                self.name(),
-                parse(&get(&self.client, URL, &query).await?, assets)?,
-            ))
-        })
+    async fn quotes(&self, assets: &[NetworkAsset]) -> Result<Vec<Quote>, Error> {
+        let query: Vec<(&str, String)> = assets
+            .iter()
+            .map(|asset| ("product_ids", product(&asset.ticker)))
+            .collect();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(quoted(
+            self.name(),
+            parse(&get(&self.client, URL, &query).await?, assets)?,
+        ))
     }
 }
 

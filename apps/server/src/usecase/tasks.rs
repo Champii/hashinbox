@@ -2,8 +2,8 @@
 //! is the [`Task`] model's), and [`Queue`], it telling each kind's queue
 //! when to look again.
 
-use error::{Wrap as _, ensure};
-use tasks::{Admission, Claim, Id, Job, Notifying, OnLock, Store, StoreError, StoreFuture};
+use error::{ResultExt as _, Wrap as _, ensure};
+use tasks::{Admission, Claim, Id, Job, Notifying, OnLock, Store, StoreError};
 
 use crate::{
     db::Db,
@@ -36,88 +36,85 @@ fn row(job: &Job) -> Result<Task, StoreError> {
     Task::try_from(job).map_err(|error| StoreError::Invalid(format!("{error:#}")))
 }
 
+#[async_trait::async_trait]
 impl Store for Sqlite {
-    fn enqueue(&self, job: Job, unique: bool) -> StoreFuture<'_, Admission> {
-        Box::pin(async move {
-            let (row, now) = (row(&job)?, stored(tasks::now())?);
-            let mut conn = self.db.conn().await?;
-            let admitted = dsql::begin(&mut conn, async |tx| {
-                let held = match unique {
-                    true => task::db::find_unfinished(tx, &row.kind, &row.topic).await?,
-                    false => None,
-                };
-                if let Some(held) = held {
-                    return Ok(Admission::Duplicate(Id(
-                        u64::try_from(held).wrap(error::Kind::Internal)?
-                    )));
-                }
-                let id = task::db::insert(tx, &row, now).await?;
-                Ok::<_, error::Error>(Admission::Queued(Id(
-                    u64::try_from(id).wrap(error::Kind::Internal)?
-                )))
-            });
-            Ok(admitted.await?)
-        })
-    }
-
-    fn claim(&self, claim: Claim<'_>) -> StoreFuture<'_, Vec<Job>> {
-        let kind = claim.kind.to_owned();
-        Box::pin(async move {
-            let (now, until) = (stored(claim.now)?, stored(claim.until)?);
-            let limit = claim.limit;
-            let skip = claim.on_lock == OnLock::Skip;
-            let mut conn = self.db.conn().await?;
-            // A read first: most looks find nothing due, and a write would
-            // queue behind every other writer of the file.
-            let due = task::db::any_due(&mut conn, &kind, now).await;
-            if !due.map_err(error::Error::from)? {
-                return Ok(Vec::new());
+    async fn enqueue(&self, job: Job, unique: bool) -> Result<Admission, StoreError> {
+        let (row, now) = (row(&job)?, stored(tasks::now())?);
+        let mut conn = self.db.conn().await?;
+        let admitted = dsql::begin(&mut conn, async |tx| {
+            let held = match unique {
+                true => task::db::get_unfinished(tx, &row.kind, &row.topic)
+                    .await
+                    .optional()?,
+                false => None,
+            };
+            if let Some(held) = held {
+                return Ok(Admission::Duplicate(Id(
+                    u64::try_from(held).wrap(error::Kind::Internal)?
+                )));
             }
-            // In one write, so no job is claimed twice.
-            let rows = dsql::begin(&mut conn, async |tx| {
-                task::db::expire(tx, &kind, now).await?;
-                let mut ids = Vec::new();
-                for (id, blocker) in task::db::due(tx, &kind, now).await? {
-                    match blocker {
-                        Some(holder) if skip => {
-                            task::db::skip(tx, id, holder, now).await?;
-                        }
-                        Some(_) => {}
-                        None if ids.len() < limit => ids.push(id),
-                        None => {}
+            let id = task::db::insert(tx, &row, now).await?;
+            Ok::<_, error::Error>(Admission::Queued(Id(
+                u64::try_from(id).wrap(error::Kind::Internal)?
+            )))
+        });
+        Ok(admitted.await?)
+    }
+
+    async fn claim(&self, claim: Claim<'_>) -> Result<Vec<Job>, StoreError> {
+        let kind = claim.kind.to_owned();
+        let (now, until) = (stored(claim.now)?, stored(claim.until)?);
+        let limit = claim.limit;
+        let skip = claim.on_lock == OnLock::Skip;
+        let mut conn = self.db.conn().await?;
+        // A read first: most looks find nothing due, and a write would
+        // queue behind every other writer of the file.
+        let due = task::db::any_due(&mut conn, &kind, now).await;
+        if !due.map_err(error::Error::from)? {
+            return Ok(Vec::new());
+        }
+        // In one write, so no job is claimed twice.
+        let rows = dsql::begin(&mut conn, async |tx| {
+            task::db::expire(tx, &kind, now).await?;
+            let mut ids = Vec::new();
+            for (id, blocker) in task::db::due(tx, &kind, now).await? {
+                match blocker {
+                    Some(holder) if skip => {
+                        task::db::skip(tx, id, holder, now).await?;
                     }
+                    Some(_) => {}
+                    None if ids.len() < limit => ids.push(id),
+                    None => {}
                 }
-                Ok::<_, error::Error>(task::db::lease(tx, &ids, now, until).await?)
-            });
-            rows.await?
-                .into_iter()
-                .map(|(id, row)| Ok(row.into_job(id)?))
-                .collect()
-        })
+            }
+            Ok::<_, error::Error>(task::db::lease(tx, &ids, now, until).await?)
+        });
+        rows.await?
+            .into_iter()
+            .map(|(id, row)| Ok(row.into_job(id)?))
+            .collect()
     }
 
-    fn update(&self, job: Job, attempt: u32) -> StoreFuture<'_, ()> {
-        Box::pin(async move {
-            let (row, now) = (row(&job)?, stored(tasks::now())?);
-            let id = stored(job.id.0)?;
-            let attempt = i32::try_from(attempt).map_err(|_| StoreError::Stale)?;
-            let mut conn = self.db.conn().await?;
-            let written = dsql::begin(&mut conn, async |tx| {
-                Ok::<_, error::Error>(task::db::update(tx, id, attempt, &row, now).await?)
-            });
-            ensure!(written.await?, StoreError::Stale);
-            Ok(())
-        })
+    async fn update(&self, job: Job, attempt: u32) -> Result<(), StoreError> {
+        let (row, now) = (row(&job)?, stored(tasks::now())?);
+        let id = stored(job.id.0)?;
+        let attempt = i32::try_from(attempt).map_err(|_| StoreError::Stale)?;
+        let mut conn = self.db.conn().await?;
+        let written = dsql::begin(&mut conn, async |tx| {
+            Ok::<_, error::Error>(task::db::update(tx, id, attempt, &row, now).await?)
+        });
+        ensure!(written.await?, StoreError::Stale);
+        Ok(())
     }
 
-    fn get(&self, id: Id) -> StoreFuture<'_, Option<Job>> {
-        Box::pin(async move {
-            let id = stored(id.0)?;
-            let row = dsql::with_conn(&self.db, async |c| task::db::find_by_id(c, id).await);
-            row.await?
-                .map(|(id, row, _, _)| Ok(row.into_job(id)?))
-                .transpose()
-        })
+    async fn get(&self, id: Id) -> Result<Option<Job>, StoreError> {
+        let id = stored(id.0)?;
+        let row = dsql::with_conn(&self.db, async |c| {
+            task::db::get_by_id(c, id).await.optional()
+        });
+        row.await?
+            .map(|(id, row, _, _)| Ok(row.into_job(id)?))
+            .transpose()
     }
 }
 

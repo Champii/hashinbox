@@ -12,7 +12,7 @@ pub use transaction::{
 };
 pub use wallet::{Birthday, WalletIndex, WalletIndexStore, WalletIndexTarget, WalletIndexer};
 
-use crate::{BlockHeader, Future};
+use crate::BlockHeader;
 
 /// Items a kind settles per step at most ([`crate::Indexes::close`]); a
 /// jump or a give-up takes them all.
@@ -70,13 +70,14 @@ pub trait Indexed {
 
 /// Something that becomes an index of kind `I`: a target, which the chain
 /// fills in, or a finished index, its own target.
+#[async_trait::async_trait]
 pub trait IntoIndex<I>: Send + Sync {
     /// The index.
     ///
     /// # Errors
     ///
     /// When the chain cannot answer, or refuses the target.
-    fn index(&self) -> Future<'_, error::Result<I>>;
+    async fn index(&self) -> error::Result<I>;
 }
 
 /// What one kind's `skip` did ([`crate::Indexes::skip`]).

@@ -9,8 +9,8 @@ use crypto::{Curve, SecretBytes};
 use error::{Error, Result};
 
 use crate::{
-    Address, Addressed, Asset, Broadcaster, Builder, Decimal, FeeEstimator, Future, Network,
-    Networked, TransactionError,
+    Address, Addressed, Asset, Broadcaster, Builder, Decimal, FeeEstimator, Network, Networked,
+    TransactionError,
 };
 
 /// One address with its key, its chain's builders and its broadcaster, all
@@ -34,6 +34,7 @@ pub trait Wallet: Addressed + Networked + Send + Sync {
 
 /// Makes the wallets of one network; a chain's `Factory` implements it,
 /// and [`Factories::set`] registers it at the composition root.
+#[async_trait::async_trait]
 pub trait Factory: Send + Sync {
     /// A new key in the chain's import format, on its own curve:
     /// [`Factory::from_pk`] builds the wallet from it.
@@ -41,7 +42,7 @@ pub trait Factory: Send + Sync {
     /// # Errors
     ///
     /// The chain's key generation failure.
-    fn generate(&self) -> Future<'_, Result<SecretBytes>>;
+    async fn generate(&self) -> Result<SecretBytes>;
 
     /// The wallet of `secret`: 32 bytes of key material, which every
     /// supported chain writes as 64 hexadecimal characters and
@@ -55,7 +56,7 @@ pub trait Factory: Send + Sync {
         clippy::wrong_self_convention,
         reason = "constructs a wallet from a private key; the factory is the receiver"
     )]
-    fn from_pk(&self, secret: SecretBytes) -> Future<'_, Result<Arc<dyn Wallet>>>;
+    async fn from_pk(&self, secret: SecretBytes) -> Result<Arc<dyn Wallet>>;
 
     /// The wallet of `text`, a raw private key in the chain's own import
     /// format (Ethereum hex, Solana Base58 secret or keypair, Bitcoin WIF),
@@ -69,7 +70,7 @@ pub trait Factory: Send + Sync {
         clippy::wrong_self_convention,
         reason = "constructs a wallet from a private key's text; the factory is the receiver"
     )]
-    fn from_pk_text(&self, text: &str) -> Future<'_, Result<Arc<dyn Wallet>>>;
+    async fn from_pk_text(&self, text: &str) -> Result<Arc<dyn Wallet>>;
 
     /// The canonical [`Address`] of `text` in this factory's network, without
     /// I/O or a key; accepts every textual form the chain defines.
@@ -101,17 +102,18 @@ pub trait Factory: Send + Sync {
 
 /// A boxed factory is a factory, so a composition root can hold the
 /// factories of several chains as `Box<dyn Factory>`.
+#[async_trait::async_trait]
 impl<F: Factory + ?Sized> Factory for Box<F> {
-    fn generate(&self) -> Future<'_, Result<SecretBytes>> {
-        (**self).generate()
+    async fn generate(&self) -> Result<SecretBytes> {
+        (**self).generate().await
     }
 
-    fn from_pk(&self, secret: SecretBytes) -> Future<'_, Result<Arc<dyn Wallet>>> {
-        (**self).from_pk(secret)
+    async fn from_pk(&self, secret: SecretBytes) -> Result<Arc<dyn Wallet>> {
+        (**self).from_pk(secret).await
     }
 
-    fn from_pk_text(&self, text: &str) -> Future<'_, Result<Arc<dyn Wallet>>> {
-        (**self).from_pk_text(text)
+    async fn from_pk_text(&self, text: &str) -> Result<Arc<dyn Wallet>> {
+        (**self).from_pk_text(text).await
     }
 
     fn parse_address(&self, text: &str) -> Result<Address> {
@@ -185,13 +187,8 @@ impl Factories {
     /// An `unsupported` error for a network without a factory;
     /// An `invalid_secret` error when the bytes are not a key of
     /// this chain's curve.
-    pub fn from_pk<'a>(
-        &'a self,
-        network: &Network,
-        secret: SecretBytes,
-    ) -> Future<'a, Result<Arc<dyn Wallet>>> {
-        let entry = self.get(network).cloned();
-        Box::pin(async move { entry?.factory.from_pk(secret).await })
+    pub async fn from_pk(&self, network: &Network, secret: SecretBytes) -> Result<Arc<dyn Wallet>> {
+        self.get(network)?.factory.from_pk(secret).await
     }
 
     /// A new key of `network` and its wallet, kept by nothing: store the key
@@ -201,17 +198,11 @@ impl Factories {
     ///
     /// An `unsupported` error for a network without a factory;
     /// The chain's key generation failure.
-    pub fn generate<'a>(
-        &'a self,
-        network: &Network,
-    ) -> Future<'a, Result<(Arc<dyn Wallet>, SecretBytes)>> {
-        let entry = self.get(network).cloned();
-        Box::pin(async move {
-            let factory = entry?.factory;
-            let secret = factory.generate().await?;
-            let wallet = factory.from_pk(SecretBytes::new(secret.as_bytes())).await?;
-            Ok((wallet, secret))
-        })
+    pub async fn generate(&self, network: &Network) -> Result<(Arc<dyn Wallet>, SecretBytes)> {
+        let factory = &self.get(network)?.factory;
+        let secret = factory.generate().await?;
+        let wallet = factory.from_pk(SecretBytes::new(secret.as_bytes())).await?;
+        Ok((wallet, secret))
     }
 
     /// Parses user-supplied address text in `network` into its canonical

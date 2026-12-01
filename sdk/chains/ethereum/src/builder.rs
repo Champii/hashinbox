@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use alloy_consensus::TxEip1559;
 use base::{
-    Addressed as _, Asset, Decimal, Fee, FeeRule as _, Future, Output, Signer, TransactionError,
+    Addressed as _, Asset, Decimal, Fee, FeeRule as _, Output, Signer, TransactionError,
     TransactionErrorKind, Transfer,
 };
 use error::{bail, ensure};
@@ -60,6 +60,7 @@ pub(crate) struct State {
     cancel: bool,
 }
 
+#[async_trait::async_trait]
 impl base::Builder for Builder {
     fn with_default_source(&mut self, source: Signer) {
         self.default = Some(source);
@@ -98,56 +99,54 @@ impl base::Builder for Builder {
 
     /// Above the fee limits (each fee per gas, the worst-case total):
     /// `FeeCap`.
-    fn sign(&mut self) -> Future<'_, Result<base::Transaction, TransactionError>> {
-        Box::pin(async move {
-            let Some((output, from)) = &self.payment else {
-                bail!(TransactionError::failed("no transfer to sign"));
-            };
-            let Some(signer) = from.as_ref().or(self.default.as_ref()) else {
-                bail!(TransactionError::failed("the transfer has no source"));
-            };
-            let network = self.rpc.network();
-            let key = KeyPair::from_signer(signer, network)?;
-            let sender = key.native_address();
-            let old = self.state.as_ref();
-            ensure!(
-                old.is_none_or(|old| old.source == key.address().value),
-                TransactionError::failed("the payment continued is not the source's")
-            );
-            let mut native = request(output, self.contract).map_err(TransactionError::failed)?;
-            let rates = &self.fees.rates;
-            let (nonce, gas_limit, now) = match old {
-                Some(old) => (old.nonce, old.gas_limit, rates.rate().await?),
-                None => {
-                    let nonce = self.nonce(&key).await?;
-                    let now = rates.rate().await?;
-                    (nonce, self.gas(sender, &native).await?, now)
-                }
-            };
-            let rate = self.fee.rate(now, old.map(|old| old.rate));
-            let rate = old.map_or(rate, |old| rate.higher(old.rate.times(1.1)));
-            self.fees.limits.total(gas_limit, rate).map_err(|error| {
-                TransactionError::new(TransactionErrorKind::FeeCap, format!("{error:#}"))
-            })?;
-            native.chain_id = network.chain_id;
-            native.nonce = nonce;
-            native.gas_limit = gas_limit;
-            native.max_fee_per_gas = max_fee(rate);
-            native.max_priority_fee_per_gas = rate.tip;
-            let mut transaction = Transaction::pending(native, sender, output);
-            transaction.sign(&key).map_err(TransactionError::failed)?;
-            let state = State {
-                to: output.address.address().value.clone(),
-                amount: output.amount.to_string(),
-                source: key.address().value.clone(),
-                nonce,
-                gas_limit,
-                rate,
-                cancel: old.is_some_and(|old| old.cancel),
-            };
-            self.state = Some(state);
-            Ok(transaction.into())
-        })
+    async fn sign(&mut self) -> Result<base::Transaction, TransactionError> {
+        let Some((output, from)) = &self.payment else {
+            bail!(TransactionError::failed("no transfer to sign"));
+        };
+        let Some(signer) = from.as_ref().or(self.default.as_ref()) else {
+            bail!(TransactionError::failed("the transfer has no source"));
+        };
+        let network = self.rpc.network();
+        let key = KeyPair::from_signer(signer, network)?;
+        let sender = key.native_address();
+        let old = self.state.as_ref();
+        ensure!(
+            old.is_none_or(|old| old.source == key.address().value),
+            TransactionError::failed("the payment continued is not the source's")
+        );
+        let mut native = request(output, self.contract).map_err(TransactionError::failed)?;
+        let rates = &self.fees.rates;
+        let (nonce, gas_limit, now) = match old {
+            Some(old) => (old.nonce, old.gas_limit, rates.rate().await?),
+            None => {
+                let nonce = self.nonce(&key).await?;
+                let now = rates.rate().await?;
+                (nonce, self.gas(sender, &native).await?, now)
+            }
+        };
+        let rate = self.fee.rate(now, old.map(|old| old.rate));
+        let rate = old.map_or(rate, |old| rate.higher(old.rate.times(1.1)));
+        self.fees.limits.total(gas_limit, rate).map_err(|error| {
+            TransactionError::new(TransactionErrorKind::FeeCap, format!("{error:#}"))
+        })?;
+        native.chain_id = network.chain_id;
+        native.nonce = nonce;
+        native.gas_limit = gas_limit;
+        native.max_fee_per_gas = max_fee(rate);
+        native.max_priority_fee_per_gas = rate.tip;
+        let mut transaction = Transaction::pending(native, sender, output);
+        transaction.sign(&key).map_err(TransactionError::failed)?;
+        let state = State {
+            to: output.address.address().value.clone(),
+            amount: output.amount.to_string(),
+            source: key.address().value.clone(),
+            nonce,
+            gas_limit,
+            rate,
+            cancel: old.is_some_and(|old| old.cancel),
+        };
+        self.state = Some(state);
+        Ok(transaction.into())
     }
 
     fn save(&self) -> Result<serde_json::Value, TransactionError> {

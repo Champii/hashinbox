@@ -2,8 +2,8 @@
 //! slots below the tip.
 
 use base::{
-    Addressed as _, Asset, Balances, Block, Blocks, Chained, Confirmed, Confirmer, Dated, Future,
-    Holding, Line, Network, Networked, Tips, TransactionId,
+    Addressed as _, Asset, Balances, Block, Blocks, Chained, Confirmed, Confirmer, Dated, Holding,
+    Line, Network, Networked, Tips, TransactionId,
 };
 use error::ensure;
 
@@ -55,9 +55,10 @@ impl Networked for Chain {
     }
 }
 
+#[async_trait::async_trait]
 impl Chained for Chain {
-    fn tips(&self) -> Future<'_, error::Result<Tips>> {
-        Box::pin(self.rpc.tips())
+    async fn tips(&self) -> error::Result<Tips> {
+        self.rpc.tips().await
     }
 
     fn confirmations(&self) -> u64 {
@@ -65,12 +66,12 @@ impl Chained for Chain {
     }
 
     /// `None` for a skipped slot.
-    fn block(&self, position: u64) -> Future<'_, error::Result<Option<Block>>> {
-        Box::pin(async move { Ok(self.blocks(position, position).await?.first().cloned()) })
+    async fn block(&self, position: u64) -> error::Result<Option<Block>> {
+        Ok(self.blocks(position, position).await?.first().cloned())
     }
 
-    fn blocks(&self, start: u64, end: u64) -> Future<'_, error::Result<Blocks>> {
-        Box::pin(self.rpc.blocks(start, end, &self.tokens))
+    async fn blocks(&self, start: u64, end: u64) -> error::Result<Blocks> {
+        self.rpc.blocks(start, end, &self.tokens).await
     }
 
     /// The tip less `read_depth`, not the block after the confirmed one
@@ -82,64 +83,59 @@ impl Chained for Chain {
 }
 
 /// Finds blocks by time through header-only reads.
+#[async_trait::async_trait]
 impl Dated for Chain {
-    fn time(&self, position: u64) -> Future<'_, error::Result<Option<u64>>> {
-        Box::pin(self.rpc.time(position))
+    async fn time(&self, position: u64) -> error::Result<Option<u64>> {
+        self.rpc.time(position).await
     }
 }
 
 /// SOL by `getBalance`, a token by the sum of the owner's accounts of its
 /// mint; both finalized, at the slot the node answers at.
+#[async_trait::async_trait]
 impl Balances for Chain {
     /// `None` while the node's finalized slot is below `at`.
-    fn balance<'a>(
-        &'a self,
-        address: &'a base::Address,
-        asset: &'a Asset,
+    async fn balance(
+        &self,
+        address: &base::Address,
+        asset: &Asset,
         at: u64,
-    ) -> Future<'a, error::Result<Option<Holding>>> {
-        Box::pin(async move {
-            let owner = Address::parse(&address.value, self.rpc.network())?;
-            ensure!(
-                owner.address() == address && asset.network == self.network,
-                InvalidArgument,
-                reason = "wrong_network",
-                "not an address or asset of this Solana network"
-            );
-            let mint = self.tokens.contract(asset)?;
-            self.rpc.balance(owner.as_native(), mint.as_ref(), at).await
-        })
+    ) -> error::Result<Option<Holding>> {
+        let owner = Address::parse(&address.value, self.rpc.network())?;
+        ensure!(
+            owner.address() == address && asset.network == self.network,
+            InvalidArgument,
+            reason = "wrong_network",
+            "not an address or asset of this Solana network"
+        );
+        let mint = self.tokens.contract(asset)?;
+        self.rpc.balance(owner.as_native(), mint.as_ref(), at).await
     }
 }
 
 /// Mined by its signature's status (history searched), judged at the
 /// confirmed slot; reverted by its `err`.
+#[async_trait::async_trait]
 impl Confirmer for Chain {
     /// `None` while the confirmed slot is below `at`; found only once
     /// finalized, at or below it.
-    fn confirm<'a>(
-        &'a self,
-        id: &'a TransactionId,
-        at: u64,
-    ) -> Future<'a, error::Result<Option<Confirmed>>> {
-        Box::pin(async move {
-            ensure!(
-                id.network == self.network,
-                InvalidArgument,
-                reason = "wrong_network",
-                "not a transaction of this Solana network"
-            );
-            let position = self.rpc.tips().await?.confirmed(self.confirmations);
-            if position < at {
-                return Ok(None);
-            }
-            let mined = self.rpc.finalized_in(&id.id).await?;
-            let mined = mined.filter(|(slot, _)| *slot <= position);
-            Ok(Some(Confirmed {
-                position,
-                found: mined.map(|(slot, _)| slot),
-                reverted: mined.is_some_and(|(_, failed)| failed),
-            }))
-        })
+    async fn confirm(&self, id: &TransactionId, at: u64) -> error::Result<Option<Confirmed>> {
+        ensure!(
+            id.network == self.network,
+            InvalidArgument,
+            reason = "wrong_network",
+            "not a transaction of this Solana network"
+        );
+        let position = self.rpc.tips().await?.confirmed(self.confirmations);
+        if position < at {
+            return Ok(None);
+        }
+        let mined = self.rpc.finalized_in(&id.id).await?;
+        let mined = mined.filter(|(slot, _)| *slot <= position);
+        Ok(Some(Confirmed {
+            position,
+            found: mined.map(|(slot, _)| slot),
+            reverted: mined.is_some_and(|(_, failed)| failed),
+        }))
     }
 }

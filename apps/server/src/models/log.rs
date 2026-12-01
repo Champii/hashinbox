@@ -296,7 +296,7 @@ pub(crate) mod db {
 
     /// Deletes the `debug` and `trace` entries from before `routine_before`
     /// (Unix ms), and every entry from before `before`; how many.
-    pub(crate) async fn prune(
+    pub(crate) async fn delete_before(
         conn: &mut Conn,
         routine_before: i64,
         before: i64,

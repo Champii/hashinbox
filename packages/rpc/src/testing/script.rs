@@ -5,9 +5,7 @@ use std::{
 
 use serde_json::Value;
 
-use crate::{
-    Answer, Batch, BoxFuture, Client, Error, Failure, RawJson, Repetition, Request, client::answer,
-};
+use crate::{Answer, Batch, Client, Error, Failure, RawJson, Repetition, Request, client::answer};
 
 /// One expected call and the reply it gets.
 pub struct Reply {
@@ -156,25 +154,24 @@ impl Script {
     }
 }
 
+#[async_trait::async_trait]
 impl Client for Script {
-    fn request<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<RawJson, Error>> {
+    async fn request(&self, request: Request) -> Result<RawJson, Error> {
         let repetition = request.repetition();
         let call = request.into_call();
         self.pinned(&call.method, repetition);
-        let result = self.take(&call.method, call.params);
-        Box::pin(async move { result })
+        self.take(&call.method, call.params)
     }
 
-    fn batch<'a>(&'a self, batch: Batch) -> BoxFuture<'a, Result<Vec<Answer>, Error>> {
+    async fn batch(&self, batch: Batch) -> Result<Vec<Answer>, Error> {
         let repetition = batch.repetition();
-        let results = batch
+        batch
             .into_calls()
             .into_iter()
             .map(|call| {
                 self.pinned(&call.method, repetition);
                 answer(self.take(&call.method, call.params))
             })
-            .collect::<Result<Vec<_>, _>>();
-        Box::pin(async move { results })
+            .collect::<Result<Vec<_>, _>>()
     }
 }

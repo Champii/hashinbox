@@ -1,6 +1,6 @@
 //! One module per resource, each answering its own `routes()`, merged here
 //! into one router. Authentication is the router's one middleware
-//! (`api::middleware`); a handler takes `Session` or `Caller`, or neither.
+//! (`api::middleware`); a handler takes `Session`, or not.
 
 mod assets;
 mod health;
@@ -15,7 +15,6 @@ mod network_endpoints;
 mod network_transactions;
 mod networks;
 mod openapi;
-mod recovery;
 mod session;
 mod settings;
 mod stats;
@@ -60,7 +59,6 @@ pub(super) fn all() -> OpenApiRouter<Arc<AppState>> {
         .merge(user::routes())
         .merge(users::routes())
         .merge(keys::routes())
-        .merge(recovery::routes())
         .merge(settings::routes())
         .merge(health::routes())
         .merge(openapi::routes())

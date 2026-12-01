@@ -5,9 +5,7 @@
 
 use std::{fmt, time::Duration};
 
-use ::rpc::{
-    Answer, Batch, BoxFuture, Client, Endpoint, Error, Failure, HttpParams, RawJson, Request, Url,
-};
+use ::rpc::{Answer, Batch, Client, Endpoint, Error, Failure, HttpParams, RawJson, Request, Url};
 use error::{bail, ensure};
 use serde_json::Value;
 
@@ -149,13 +147,14 @@ impl Rest {
     }
 }
 
+#[async_trait::async_trait]
 impl Client for Rest {
-    fn request<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<RawJson, Error>> {
-        Box::pin(self.execute(request))
+    async fn request(&self, request: Request) -> Result<RawJson, Error> {
+        self.execute(request).await
     }
 
-    fn batch<'a>(&'a self, batch: Batch) -> BoxFuture<'a, Result<Vec<Answer>, Error>> {
-        Box::pin(self.execute_batch(batch))
+    async fn batch(&self, batch: Batch) -> Result<Vec<Answer>, Error> {
+        self.execute_batch(batch).await
     }
 
     fn endpoint(&self) -> Option<&Endpoint> {

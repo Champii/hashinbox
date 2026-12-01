@@ -5,9 +5,7 @@ use std::{
 
 use error::{Context as _, Result, bail, ensure};
 
-use crate::{
-    Address, Addressed, Asset, Decimal, Future, Network, Networked, transaction::Transactions,
-};
+use crate::{Address, Addressed, Asset, Decimal, Network, Networked, transaction::Transactions};
 
 /// Canonical block identity in the chain's native byte order.
 ///
@@ -288,13 +286,14 @@ impl error::Classify for NotServed {
 }
 
 /// A chain that can be read block by block.
+#[async_trait::async_trait]
 pub trait Chained: Networked + Send + Sync {
     /// The newest block ([`Tips`]).
     ///
     /// # Errors
     ///
     /// When the node cannot answer.
-    fn tips(&self) -> Future<'_, Result<Tips>>;
+    async fn tips(&self) -> Result<Tips>;
 
     /// Positions a block needs below the tip to count as confirmed (the
     /// network's config): [`Tips::confirmed`].
@@ -306,7 +305,7 @@ pub trait Chained: Networked + Send + Sync {
     /// # Errors
     ///
     /// When the node cannot answer or the block cannot be read.
-    fn block(&self, position: u64) -> Future<'_, Result<Option<Block>>>;
+    async fn block(&self, position: u64) -> Result<Option<Block>>;
 
     /// Where reading starts and gaps close. Default: no line,
     /// `Depth(u64::MAX)`: every block may be read.
@@ -324,27 +323,25 @@ pub trait Chained: Networked + Send + Sync {
     ///
     /// When a block cannot be read, or one does not link to the one before
     /// it (the chain changed mid-fetch; retry).
-    fn blocks(&self, start: u64, end: u64) -> Future<'_, Result<Blocks>> {
-        Box::pin(async move {
-            let network = self.network();
-            let mut run = Blocks::new(network.clone());
-            for position in start..=end {
-                let block = self
-                    .block(position)
-                    .await
-                    .with_context(|| format!("block {position}"))?;
-                if let Some(block) = block
-                    && !run.push(block)
-                {
-                    bail!(
-                        Aborted,
-                        reason = "unlinked",
-                        "{network:?}: block {position} does not link; retry"
-                    );
-                }
+    async fn blocks(&self, start: u64, end: u64) -> Result<Blocks> {
+        let network = self.network();
+        let mut run = Blocks::new(network.clone());
+        for position in start..=end {
+            let block = self
+                .block(position)
+                .await
+                .with_context(|| format!("block {position}"))?;
+            if let Some(block) = block
+                && !run.push(block)
+            {
+                bail!(
+                    Aborted,
+                    reason = "unlinked",
+                    "{network:?}: block {position} does not link; retry"
+                );
             }
-            Ok(run)
-        })
+        }
+        Ok(run)
     }
 }
 
@@ -365,6 +362,7 @@ pub struct Stamp {
 /// [`Service`](crate::Service) may lack it. The search reads only
 /// [`Dated::time`], which defaults to a whole block read through
 /// [`Chained::block`]; a chain with a lighter header read overrides it.
+#[async_trait::async_trait]
 pub trait Dated: Chained {
     /// The time (Unix seconds) of the block at `position`; `None` where no
     /// block was produced (a skipped Solana slot).
@@ -372,17 +370,15 @@ pub trait Dated: Chained {
     /// # Errors
     ///
     /// When the node cannot answer, or the block carries no time.
-    fn time(&self, position: u64) -> Future<'_, Result<Option<u64>>> {
-        Box::pin(async move {
-            let Some(block) = self.block(position).await? else {
-                return Ok(None);
-            };
-            let time = block
-                .header
-                .timestamp
-                .with_context(|| format!("block {position} carries no time"))?;
-            Ok(Some(time))
-        })
+    async fn time(&self, position: u64) -> Result<Option<u64>> {
+        let Some(block) = self.block(position).await? else {
+            return Ok(None);
+        };
+        let time = block
+            .header
+            .timestamp
+            .with_context(|| format!("block {position} carries no time"))?;
+        Ok(Some(time))
     }
 
     /// The newest produced block.
@@ -390,17 +386,15 @@ pub trait Dated: Chained {
     /// # Errors
     ///
     /// When the node cannot answer, or holds no block at its own tip.
-    fn tip(&self) -> Future<'_, Result<Stamp>> {
-        Box::pin(async move {
-            let position = self.tips().await?.position;
-            let timestamp = self
-                .time(position)
-                .await?
-                .with_context(|| format!("no block at the tip {position}"))?;
-            Ok(Stamp {
-                position,
-                timestamp,
-            })
+    async fn tip(&self) -> Result<Stamp> {
+        let position = self.tips().await?.position;
+        let timestamp = self
+            .time(position)
+            .await?
+            .with_context(|| format!("no block at the tip {position}"))?;
+        Ok(Stamp {
+            position,
+            timestamp,
         })
     }
 
@@ -410,8 +404,8 @@ pub trait Dated: Chained {
     /// # Errors
     ///
     /// As [`Dated::search`].
-    fn position_at(&self, time: u64) -> Future<'_, Result<Option<Stamp>>> {
-        Box::pin(async move { self.search(time, &|_| {}).await })
+    async fn position_at(&self, time: u64) -> Result<Option<Stamp>> {
+        self.search(time, &|_| {}).await
     }
 
     /// The last block at or before `time` (Unix seconds); `None` when `time`
@@ -428,45 +422,43 @@ pub trait Dated: Chained {
     ///
     /// When the node cannot answer, a block carries no time, or more than
     /// a thousand positions in a row hold no block.
-    fn search<'a>(
-        &'a self,
+    async fn search(
+        &self,
         time: u64,
-        progress: &'a (dyn Fn(Probe) + Send + Sync),
-    ) -> Future<'a, Result<Option<Stamp>>> {
-        Box::pin(async move {
-            let tip = self.tip().await?;
-            if tip.timestamp <= time {
-                return Ok(Some(tip));
+        progress: &(dyn Fn(Probe) + Send + Sync),
+    ) -> Result<Option<Stamp>> {
+        let tip = self.tip().await?;
+        if tip.timestamp <= time {
+            return Ok(Some(tip));
+        }
+        let (start, time_there) = first_timed(self, tip.position).await?;
+        let first = match time_there {
+            Some(timestamp) => Some(Stamp {
+                position: start,
+                timestamp,
+            }),
+            None => produced(self, start, tip.position).await?,
+        };
+        let Some(first) = first else {
+            return Ok(None);
+        };
+        if first.timestamp > time {
+            return Ok(None);
+        }
+        // `low` is at or before `time`, `high` after it; no position from
+        // `end` on holds a block at or before it.
+        let (mut low, mut high, mut end) = (first, tip, tip.position);
+        progress(Probe { low, high });
+        while end - low.position > 1 {
+            let middle = low.position + (end - low.position) / 2;
+            match produced(self, middle, end - 1).await? {
+                None => end = middle,
+                Some(stamp) if stamp.timestamp <= time => low = stamp,
+                Some(stamp) => (high, end) = (stamp, stamp.position),
             }
-            let (start, time_there) = first_timed(self, tip.position).await?;
-            let first = match time_there {
-                Some(timestamp) => Some(Stamp {
-                    position: start,
-                    timestamp,
-                }),
-                None => produced(self, start, tip.position).await?,
-            };
-            let Some(first) = first else {
-                return Ok(None);
-            };
-            if first.timestamp > time {
-                return Ok(None);
-            }
-            // `low` is at or before `time`, `high` after it; no position from
-            // `end` on holds a block at or before it.
-            let (mut low, mut high, mut end) = (first, tip, tip.position);
             progress(Probe { low, high });
-            while end - low.position > 1 {
-                let middle = low.position + (end - low.position) / 2;
-                match produced(self, middle, end - 1).await? {
-                    None => end = middle,
-                    Some(stamp) if stamp.timestamp <= time => low = stamp,
-                    Some(stamp) => (high, end) = (stamp, stamp.position),
-                }
-                progress(Probe { low, high });
-            }
-            Ok(Some(low))
-        })
+        }
+        Ok(Some(low))
     }
 }
 
@@ -558,6 +550,7 @@ async fn produced<C: Dated + ?Sized>(chain: &C, start: u64, end: u64) -> Result<
 ///   a block at a position another kept block holds. Links need no check:
 ///   a run is linked ([`Blocks`]), and the indexer reads forward from the
 ///   last kept block.
+#[async_trait::async_trait]
 pub trait Store: Send + Sync {
     /// Keeps `blocks` (one network, linked, as the chain parsed them, every
     /// address unfiltered), in one atomic write that:
@@ -592,7 +585,7 @@ pub trait Store: Send + Sync {
     ///
     /// When a block conflicts (nothing is written), or the store cannot
     /// write.
-    fn insert<'a>(&'a self, blocks: &'a Blocks) -> Future<'a, Result<Kept>>;
+    async fn insert(&self, blocks: &Blocks) -> Result<Kept>;
 
     /// The last kept block of `network`; `None` before the first, or when
     /// every block is taken back.
@@ -600,7 +593,7 @@ pub trait Store: Send + Sync {
     /// # Errors
     ///
     /// When the store cannot read.
-    fn find_last<'a>(&'a self, network: &'a Network) -> Future<'a, Result<Option<Header>>>;
+    async fn find_last(&self, network: &Network) -> Result<Option<Header>>;
 
     /// Deletes every block of `network` at or above `from` (a reorg), in one
     /// atomic write that:
@@ -621,7 +614,7 @@ pub trait Store: Send + Sync {
     /// # Errors
     ///
     /// When the store cannot write.
-    fn delete<'a>(&'a self, network: &'a Network, from: u64) -> Future<'a, Result<()>>;
+    async fn delete(&self, network: &Network, from: u64) -> Result<()>;
 }
 
 /// What one [`Store::insert`] kept for the indexes.
@@ -666,26 +659,25 @@ impl<S: Store> Notifying<S> {
     }
 }
 
+#[async_trait::async_trait]
 impl<S: Store> Store for Notifying<S> {
-    fn insert<'a>(&'a self, blocks: &'a Blocks) -> Future<'a, Result<Kept>> {
-        Box::pin(async move {
-            let kept = self.inner.insert(blocks).await?;
-            let listeners = self
-                .listeners
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-            listeners.iter().for_each(|listener| listener(blocks));
-            Ok(kept)
-        })
+    async fn insert(&self, blocks: &Blocks) -> Result<Kept> {
+        let kept = self.inner.insert(blocks).await?;
+        let listeners = self
+            .listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        listeners.iter().for_each(|listener| listener(blocks));
+        Ok(kept)
     }
 
-    fn find_last<'a>(&'a self, network: &'a Network) -> Future<'a, Result<Option<Header>>> {
-        self.inner.find_last(network)
+    async fn find_last(&self, network: &Network) -> Result<Option<Header>> {
+        self.inner.find_last(network).await
     }
 
-    fn delete<'a>(&'a self, network: &'a Network, from: u64) -> Future<'a, Result<()>> {
-        self.inner.delete(network, from)
+    async fn delete(&self, network: &Network, from: u64) -> Result<()> {
+        self.inner.delete(network, from).await
     }
 }
 

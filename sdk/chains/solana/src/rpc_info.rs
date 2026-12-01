@@ -30,43 +30,38 @@ impl Info {
 }
 
 /// The node it reaches, as is.
+#[async_trait::async_trait]
 impl ::rpc::Client for Info {
-    fn request<'a>(
-        &'a self,
-        request: Request,
-    ) -> ::rpc::BoxFuture<'a, Result<RawJson, ::rpc::Error>> {
-        self.transport.request(request)
+    async fn request(&self, request: Request) -> Result<RawJson, ::rpc::Error> {
+        self.transport.request(request).await
     }
 
-    fn batch<'a>(
-        &'a self,
-        batch: Batch,
-    ) -> ::rpc::BoxFuture<'a, Result<Vec<Answer>, ::rpc::Error>> {
-        self.transport.batch(batch)
+    async fn batch(&self, batch: Batch) -> Result<Vec<Answer>, ::rpc::Error> {
+        self.transport.batch(batch).await
     }
 
-    fn broadcast<'a>(&'a self, request: Request) -> ::rpc::BoxFuture<'a, Result<(), ::rpc::Error>> {
-        self.transport.broadcast(request)
+    async fn broadcast(&self, request: Request) -> Result<(), ::rpc::Error> {
+        self.transport.broadcast(request).await
     }
 }
 
 /// The tip is `getSlot` at `confirmed`; the chain is `getGenesisHash`.
+#[async_trait::async_trait]
 impl InfoClient for Info {
     fn new(transport: Arc<dyn ::rpc::Client>) -> Self {
         Self { transport }
     }
 
-    fn tip(&self) -> base::Future<'_, error::Result<u64>> {
-        Box::pin(self.call("getSlot", json!([{ "commitment": CONFIRMED }])))
+    async fn tip(&self) -> error::Result<u64> {
+        self.call("getSlot", json!([{ "commitment": CONFIRMED }]))
+            .await
     }
 
-    fn info(&self) -> base::Future<'_, error::Result<NodeInfo>> {
-        Box::pin(async move {
-            let genesis: String = self.call("getGenesisHash", json!([])).await?;
-            Ok(NodeInfo {
-                chain_id: genesis,
-                tip: self.tip().await?,
-            })
+    async fn info(&self) -> error::Result<NodeInfo> {
+        let genesis: String = self.call("getGenesisHash", json!([])).await?;
+        Ok(NodeInfo {
+            chain_id: genesis,
+            tip: self.tip().await?,
         })
     }
 }

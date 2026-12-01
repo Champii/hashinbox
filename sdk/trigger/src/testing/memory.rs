@@ -1,7 +1,7 @@
 //! [`Wallets`]: one network's wallet indexes held in memory, read as a
 //! [`Store`].
 
-use base::{Address, Asset, Future};
+use base::{Address, Asset};
 
 use crate::{
     selection::{Index, Selector},
@@ -90,22 +90,20 @@ fn picks(selector: &Selector, entry: &Entry) -> bool {
     }
 }
 
+#[async_trait::async_trait]
 impl Store for Wallets {
-    fn select<'a>(&'a mut self, selector: &'a Selector) -> Future<'a, error::Result<Vec<Index>>> {
+    async fn select(&mut self, selector: &Selector) -> error::Result<Vec<Index>> {
         let found = self.answer(|entry| picks(selector, entry));
-        Box::pin(std::future::ready(Ok(found)))
+        Ok(found)
     }
 
-    fn find<'a>(
-        &'a mut self,
-        wanted: &'a [(Address, Asset)],
-    ) -> Future<'a, error::Result<Vec<Index>>> {
+    async fn find(&mut self, wanted: &[(Address, Asset)]) -> error::Result<Vec<Index>> {
         let found = self.answer(|entry| {
             let one = &entry.index;
             wanted
                 .iter()
                 .any(|(address, asset)| one.address == *address && one.asset == *asset)
         });
-        Box::pin(std::future::ready(Ok(found)))
+        Ok(found)
     }
 }

@@ -15,9 +15,9 @@ use serde::Deserialize;
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use error::Error;
+use error::{Error, ResultExt as _, ensure};
 
-use crate::models::Caller;
+use crate::models::Session;
 
 use super::wallets::WalletPath;
 use crate::api::create_status;
@@ -25,7 +25,7 @@ use crate::{
     api::AppState,
     models::{
         wallet::WalletId,
-        wallet_index::{IndexState, WalletIndex},
+        wallet_index::{self, IndexState, WalletIndex},
     },
     usecase::wallets,
 };
@@ -84,18 +84,16 @@ struct CreateRequest {
     tag = "wallets"
 )]
 async fn create(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<WalletPath>,
     request: Result<Json<CreateRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<WalletIndex>), Error> {
-    scope::require!(caller, "com.hashinbox.wallets[{id}].indexes", id = path.id);
+    scope::require!(session, "com.hashinbox.wallets[{id}].indexes", id = path.id);
     let Json(request) = request?;
     let id = WalletId::parse(&path.id)?;
     let container = &state.container;
-    let index = dsql::with_conn(&state.db, async |c| {
-        wallets::create_index(container, c, &id, &request.asset, request.start).await
-    });
+    let index = wallets::create_index(container, &state.db, &id, &request.asset, request.start);
     let (created, index) = index.await?;
     Ok((create_status(created), Json(index)))
 }
@@ -164,19 +162,34 @@ impl UpdateRequest {
     tag = "wallets"
 )]
 async fn update(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<IndexPath>,
     request: Result<Json<UpdateRequest>, JsonRejection>,
 ) -> Result<Json<WalletIndex>, Error> {
-    scope::require!(caller, "com.hashinbox.wallets[{id}].indexes", id = path.id);
+    scope::require!(session, "com.hashinbox.wallets[{id}].indexes", id = path.id);
     let Json(request) = request?;
     let index_state = request.index_state()?;
-    let id = path.wallet()?;
-    let index = dsql::with_conn(&state.db, async |c| {
-        wallets::set_index_state(&state.container, c, &id, path.asset, index_state).await
+    let (address, index) = wallets::index_id(&state.container, &path.wallet()?, &path.asset)?;
+    // On a chain that reads balances a resumed index left behind the final
+    // block settles there (the indexer's).
+    let found = dsql::with_conn(&state.db, async |c| {
+        dsql::begin(c, async |tx| {
+            if index_state == base::IndexState::Indexing {
+                wallet_index::db::resume(tx, &index).await?;
+            } else {
+                let asset = Some(path.asset.as_str());
+                wallet_index::db::update_state(tx, &address, asset, index_state, None).await?;
+            }
+            wallet_index::db::get_at_tip(tx, &index).await.optional()
+        })
+        .await
     });
-    Ok(Json(index.await?))
+    Ok(Json(
+        found
+            .await?
+            .ok_or_else(|| Error::not_found("no such index"))?,
+    ))
 }
 
 #[scope::utoipa(
@@ -198,16 +211,17 @@ async fn update(
     tag = "wallets"
 )]
 async fn remove(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<IndexPath>,
 ) -> Result<StatusCode, Error> {
-    scope::require!(caller, "com.hashinbox.wallets[{id}].indexes", id = path.id);
-    let id = path.wallet()?;
-    dsql::with_conn(&state.db, async |c| {
-        wallets::delete_index(&state.container, c, &id, &path.asset).await
-    })
-    .await?;
+    scope::require!(session, "com.hashinbox.wallets[{id}].indexes", id = path.id);
+    // The index and its progress.
+    let (_, index) = wallets::index_id(&state.container, &path.wallet()?, &path.asset)?;
+    let removed = dsql::with_conn(&state.db, async |c| {
+        wallet_index::db::delete(c, &index).await
+    });
+    ensure!(removed.await? != 0, NotFound, "no such index");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -237,11 +251,11 @@ async fn remove(
     tag = "wallets"
 )]
 async fn reconcile(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<IndexPath>,
 ) -> Result<(StatusCode, Json<WalletIndex>), Error> {
-    scope::require!(caller, "com.hashinbox.wallets[{id}].indexes", id = path.id);
+    scope::require!(session, "com.hashinbox.wallets[{id}].indexes", id = path.id);
     let id = path.wallet()?;
     let index = dsql::with_conn(&state.db, async |c| {
         wallets::reconcile(&state.container, c, &id, &path.asset).await

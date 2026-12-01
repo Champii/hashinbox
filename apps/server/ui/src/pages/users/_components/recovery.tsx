@@ -4,15 +4,11 @@ import Button from '@mui/material/Button';
 import Link from '@mui/material/Link';
 import Typography from '@mui/material/Typography';
 import { useEffect, useRef, useState } from 'react';
-import {
-  recoveryCreate,
-  recoveryDelete,
-  recoveryGet,
-  type Recovery as State,
-} from '@hashinbox/client';
+import { settingUpdate, settingsList, type Listed } from '@hashinbox/client';
 import { api } from '@/api/client';
 import { Confirm } from '@/_components/confirm';
 import { go, href } from '@/route';
+import { generateMnemonic } from './mnemonic';
 import { NewPassphrase } from './passphrase';
 import { Row, Section } from './section';
 import { fail, notify } from '@/store/app';
@@ -21,10 +17,37 @@ import { fail, notify } from '@/store/app';
 const ANCHOR = 'recovery';
 /** Where this browser remembers the banner was dismissed. */
 const DISMISSED_KEY = 'hashinbox.recovery.dismissed';
+/** The secret setting that keeps the passphrase's hash. */
+const KEY = 'recovery_passphrase';
+
+/** Whether the passphrase is set, and since when (Unix ms). */
+interface State {
+  set: boolean;
+  updated_at: number | null;
+}
+
+/** `listed` (the setting as the server answers it) as a state. */
+function stateOf(listed: Listed | undefined): State {
+  if (!listed || !('set' in listed)) return { set: false, updated_at: null };
+  return { set: listed.set, updated_at: listed.updated_at ?? null };
+}
+
+/** The passphrase's state, from `GET /v1/settings`. */
+async function read(): Promise<State> {
+  const { settings } = await settingsList(api);
+  return stateOf(settings.find((listed) => listed.key === KEY));
+}
+
+/** Writes `value` (12 words, or `null` to remove it): the state it leaves. */
+async function write(value: string | null): Promise<State> {
+  return stateOf(await settingUpdate(api, { key: KEY, body: { value } }));
+}
 
 /**
- * The organization's recovery passphrase (`/v1/recovery`): whether it is set,
- * and create, replace or remove it. Shown to a holder of `recovery`.
+ * The organization's recovery passphrase (the secret setting
+ * `recovery_passphrase`): whether it is set, and create, replace or remove
+ * it. The words are made here, sent once and shown once. Shown to a holder
+ * of `settings` and `recovery`.
  */
 export function Recovery() {
   const [state, setState] = useState<State | null>(null);
@@ -35,7 +58,7 @@ export function Recovery() {
   const anchor = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    recoveryGet(api).then(setState).catch(fail);
+    read().then(setState).catch(fail);
   }, []);
 
   // Linked from the dashboard's banner: scrolled to once shown.
@@ -44,22 +67,22 @@ export function Recovery() {
       anchor.current?.scrollIntoView({ behavior: 'smooth' });
   }, [state]);
 
-  // Set locally: a read with a session the old words made would answer 401.
+  // Made here; the server keeps only their hash.
   const create = () => {
     setBusy(true);
-    recoveryCreate(api)
-      .then((created) => {
-        setWords(created.passphrase.split(/\s+/).filter(Boolean));
-        setState({ set: true, created_at: Date.now() });
+    generateMnemonic()
+      .then(async (passphrase) => {
+        setState(await write(passphrase));
+        setWords(passphrase.split(' '));
       })
       .catch(fail)
       .finally(() => setBusy(false));
   };
 
   const remove = () => {
-    recoveryDelete(api)
-      .then(() => {
-        setState({ set: false, created_at: null });
+    write(null)
+      .then((state) => {
+        setState(state);
         notify('Recovery passphrase removed: passphrase sign-in is off.');
       })
       .catch(fail);
@@ -89,8 +112,8 @@ export function Recovery() {
         <Row label="State">
           {state === null
             ? '…'
-            : set && state.created_at != null
-              ? `Set since ${new Date(state.created_at).toLocaleDateString()}`
+            : set && state.updated_at != null
+              ? `Set since ${new Date(state.updated_at).toLocaleDateString()}`
               : 'Not set'}
         </Row>
         <Typography color="text.secondary" sx={{ fontSize: 13, mt: 1 }}>
@@ -109,7 +132,7 @@ export function Recovery() {
           create();
         }}
       >
-        The old words stop working, and anyone signed in with them is signed out.
+        The old words stop working.
       </Confirm>
       <Confirm
         open={removing}
@@ -142,7 +165,7 @@ function dismissed(): boolean {
 
 /**
  * The dashboard's dismissible nudge while no recovery passphrase is set
- * (`GET /v1/recovery`); for a holder of `recovery`.
+ * (`GET /v1/settings`); for a holder of `settings` and `recovery`.
  */
 export function RecoveryBanner() {
   const [shown, setShown] = useState(false);
@@ -150,7 +173,7 @@ export function RecoveryBanner() {
   useEffect(() => {
     if (dismissed()) return;
     let live = true;
-    recoveryGet(api)
+    read()
       .then((state) => {
         if (live) setShown(!state.set);
       })

@@ -58,7 +58,7 @@ pub use network::{Network, Networked};
 pub use signer::Signer;
 pub use token::Tokens;
 pub use transaction::{
-    Broadcaster, Builder, Error as TransactionError, ErrorKind as TransactionErrorKind, Future,
+    Broadcaster, Builder, Error as TransactionError, ErrorKind as TransactionErrorKind,
     Id as TransactionId, Leg, Reason, Replace, State as TransactionState, Transacted, Transaction,
     Transactions, Transfer,
 };
@@ -66,11 +66,3 @@ pub use wallet::{
     Factories as WalletFactories, Factory as WalletFactory,
     FactoryBroadcaster as WalletFactoryBroadcaster, Wallet,
 };
-
-use std::pin::Pin;
-
-/// Boxed `Send` future used by object-safe async capability traits.
-///
-/// The SDK owns no async runtime and keeps its traits usable as `dyn`, so
-/// trait methods return this instead of using `async fn`.
-pub type BoxFuture<'a, T> = Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;

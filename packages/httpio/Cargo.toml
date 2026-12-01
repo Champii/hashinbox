@@ -1,0 +1,22 @@
+[package]
+name = "httpio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Universal axum pieces: bearer and JWT middleware, embedded files, short-lived event streams."
+
+[dependencies]
+axum = "0.8"
+error = { path = "../error" }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+jsonwebtoken.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["time"] }
+url = "=2.5.8"
+
+[dev-dependencies]
+serde = { workspace = true, features = ["derive"] }
+tower = { version = "=0.5.2", features = ["util"] }
+
+[lints]
+workspace = true

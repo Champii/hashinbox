@@ -3,7 +3,7 @@
 //! disable.
 
 use dsql::Paged as _;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 
 use axum::{
     Json,
@@ -17,14 +17,20 @@ use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use error::{Error, bail, ensure};
+use error::{Error, ResultExt as _, bail, ensure};
 
 use crate::{
     api::{AppState, IndexParams},
-    models::{Caller, User, user},
+    auth, events,
+    models::{
+        Session, User,
+        session::{Amr, SessionId},
+        user,
+    },
     usecase::{
-        sessions::{self, Packed, bearer_required},
-        users::{self, NewUser, UserChange},
+        now,
+        sessions::{self, BEARER_REQUIRED, Packed},
+        users::{self, NewUser},
     },
 };
 
@@ -63,11 +69,11 @@ struct ListResponse {
     tag = "auth"
 )]
 async fn list(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     index: Result<Query<IndexParams>, QueryRejection>,
 ) -> Result<Json<ListResponse>, Error> {
-    scope::require!(caller, "com.hashinbox.users:read");
+    scope::require!(session, "com.hashinbox.users:read");
     let Query(index) = index?;
     let page = index.page("user list")?;
     let limit = page.limit;
@@ -147,17 +153,17 @@ struct CreateResponse {
     tag = "auth"
 )]
 async fn create(
-    caller: Option<Caller>,
+    session: Option<Session>,
     State(state): State<Arc<AppState>>,
     request: Result<Json<CreateRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<CreateResponse>), Error> {
-    let Some(caller) = caller else {
+    let Some(session) = session else {
         if dsql::with_conn(&state.db, async |c| {
             users::root_exists(c, &state.root_exists).await
         })
         .await?
         {
-            bail!(bearer_required());
+            bail!(Unauthenticated, "{BEARER_REQUIRED}");
         }
         let Json(request) = request?;
         let new = request.user();
@@ -169,25 +175,42 @@ async fn create(
             "the root user needs a password"
         );
         // Hashed before the connection is taken.
-        let root = users::root_of(new).await?;
-        let (user, issued) = dsql::with_conn(&state.db, async |c| {
-            users::create_root(c, &state.root_exists, root).await
+        let user = users::root_of(new).await?;
+        // The check that no user exists and the insert are one write, so of
+        // two racing only one is root; `root_exists` is set once it commits.
+        dsql::with_conn(&state.db, async |c| {
+            dsql::begin(c, async |tx| users::insert(tx, &user, true).await).await
         })
-        .await?;
+        .await??;
+        state.root_exists.store(true, Ordering::Relaxed);
+        tracing::info!(target: events::AUTH_USER_CREATED, user = user.id, email = user.email, by = "bootstrap");
+        // Logged in at once.
+        let (scopes, at) = (user.scopes.clone(), now().div_euclid(1000));
+        let ttl = sessions::DEFAULT_TTL;
+        let id = SessionId::new()?;
+        let (token, session) = sessions::issue(&user, id, scopes, ttl, vec![Amr::Pwd], at);
         let created = CreateResponse {
             user,
-            token: Some(issued.token),
-            expires_at: Some(issued.session.expires_at),
+            token: Some(token),
+            expires_at: Some(session.expires_at),
         };
         return Ok((StatusCode::CREATED, Json(created)));
     };
-    scope::require!(caller, "com.hashinbox.users");
+    scope::require!(session, "com.hashinbox.users");
     let Json(request) = request?;
-    let (user, within) = (&caller.user, &caller.session.scopes);
     let new = request.user();
     new.validate()?;
-    let new = users::user_within(new, within).await?;
-    let user = dsql::with_conn(&state.db, async |c| users::create(c, user, new).await).await?;
+    // Its scopes covered by the creator's session's; none when absent.
+    let scopes = match &new.scopes {
+        Some(packed) => auth::narrowed(packed, &session.claims.scopes)?,
+        None => scope::Scopes::new(),
+    };
+    let user = users::user_of(new, scopes).await?;
+    dsql::with_conn(&state.db, async |c| {
+        dsql::begin(c, async |tx| users::insert(tx, &user, false).await).await
+    })
+    .await??;
+    tracing::info!(target: events::AUTH_USER_CREATED, user = user.id, email = user.email, by = session.user.id);
     let created = CreateResponse {
         user,
         token: None,
@@ -223,7 +246,7 @@ impl UpdateRequest {
     /// Checks it, reading nothing: `scopes` this server knows.
     pub(crate) fn validate(&self) -> Result<(), Error> {
         if let Some(scopes) = &self.scopes {
-            sessions::unpacked(scopes)?;
+            auth::unpacked(scopes)?;
         }
         Ok(())
     }
@@ -250,23 +273,36 @@ impl UpdateRequest {
     tag = "auth"
 )]
 async fn update(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<UserPath>,
     request: Result<Json<UpdateRequest>, JsonRejection>,
 ) -> Result<Json<User>, Error> {
-    scope::require!(caller, "com.hashinbox.users");
+    scope::require!(session, "com.hashinbox.users");
     let Json(request) = request?;
     request.validate()?;
-    let change = UserChange {
-        scopes: request.scopes,
-        disabled: request.disabled,
-    };
-    let within = &caller.session.scopes;
-    Ok(Json(
-        dsql::with_conn(&state.db, async |c| {
-            users::update(c, &path.id, within, change).await
+    let id = path.id.as_str();
+    // Its new scopes covered by the caller's session's.
+    let scopes = request
+        .scopes
+        .as_ref()
+        .map(|packed| auth::narrowed(packed, &session.claims.scopes))
+        .transpose()?;
+    let disabled_at = request.disabled.map(|disabled| disabled.then(now));
+    let changed = dsql::with_conn(&state.db, async |c| {
+        dsql::begin(c, async |tx| {
+            if let Some(scopes) = &scopes {
+                user::db::update_scopes(tx, id, scopes).await?;
+            }
+            if let Some(at) = disabled_at {
+                user::db::update_disabled_at(tx, id, at).await?;
+            }
+            user::db::get(tx, id).await.optional()
         })
-        .await?,
+        .await
+    })
+    .await?;
+    Ok(Json(
+        changed.ok_or_else(|| Error::not_found("no such user"))?,
     ))
 }

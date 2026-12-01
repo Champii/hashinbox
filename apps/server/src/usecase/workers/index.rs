@@ -215,7 +215,7 @@ impl Index {
                 models::NetworkIndex::step(&before, &after, confirmations, tasks::now())
             {
                 let saved = dsql::with_conn(&self.db, async |c| {
-                    models::network_index::db::save(c, &network, &step).await
+                    models::network_index::db::upsert(c, &network, &step).await
                 });
                 if let Err(error) = saved.await {
                     return Ack::from(error);

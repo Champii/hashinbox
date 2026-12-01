@@ -4,9 +4,10 @@
 
 use std::{sync::Arc, time::Duration};
 
-use crate::{Cache, Future};
+use crate::Cache;
 
 /// A chain's client over one node: its tip and what it serves.
+#[async_trait::async_trait]
 pub trait InfoClient: rpc::Client {
     /// The chain's reader of `node`; asks it nothing.
     fn new(node: Arc<dyn rpc::Client>) -> Self
@@ -14,7 +15,7 @@ pub trait InfoClient: rpc::Client {
         Self: Sized;
 
     /// The node's newest block (or slot).
-    fn tip(&self) -> Future<'_, error::Result<u64>>;
+    async fn tip(&self) -> error::Result<u64>;
 
     /// Its chain and tip, as the node reports them; judging them is the
     /// caller's.
@@ -22,7 +23,7 @@ pub trait InfoClient: rpc::Client {
     /// # Errors
     ///
     /// A node failure.
-    fn info(&self) -> Future<'_, error::Result<NodeInfo>>;
+    async fn info(&self) -> error::Result<NodeInfo>;
 }
 
 /// What a node says about itself: which chain it serves and its tip.

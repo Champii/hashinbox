@@ -9,7 +9,7 @@ use std::{
 };
 
 use super::lock;
-use crate::{Block, Chained, Dated, Future, Line, Network, Networked, NotServed, Tips};
+use crate::{Block, Chained, Dated, Line, Network, Networked, NotServed, Tips};
 
 /// A chain serving a list of blocks: its tip is the last one's position (0
 /// with none), positions without a block are skipped, and a block's time
@@ -80,10 +80,11 @@ impl Networked for Served {
     }
 }
 
+#[async_trait::async_trait]
 impl Chained for Served {
-    fn tips(&self) -> Future<'_, error::Result<Tips>> {
+    async fn tips(&self) -> error::Result<Tips> {
         let position = self.blocks.last().map_or(0, |block| block.header.position);
-        Box::pin(async move { Ok(Tips { position }) })
+        Ok(Tips { position })
     }
 
     fn confirmations(&self) -> u64 {
@@ -94,9 +95,9 @@ impl Chained for Served {
         self.line
     }
 
-    fn block(&self, position: u64) -> Future<'_, error::Result<Option<Block>>> {
+    async fn block(&self, position: u64) -> error::Result<Option<Block>> {
         if position < self.first.load(Ordering::SeqCst) {
-            return Box::pin(async move { Err(NotServed { position }.into()) });
+            return Err(NotServed { position }.into());
         }
         lock(&self.reads).insert(position);
         let block = self
@@ -104,7 +105,7 @@ impl Chained for Served {
             .binary_search_by_key(&position, |block| block.header.position)
             .ok()
             .map(|at| self.blocks[at].clone());
-        Box::pin(async move { Ok(block) })
+        Ok(block)
     }
 }
 

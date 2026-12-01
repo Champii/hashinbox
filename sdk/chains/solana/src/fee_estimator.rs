@@ -141,41 +141,40 @@ impl base::Networked for Estimator {
     }
 }
 
+#[async_trait::async_trait]
 impl base::FeeEstimator for Estimator {
     /// Σ per spend one signature's fee and its priority fee at the rate
     /// now, plus, for a token, the rent of the recipient's token account
     /// (kept for good) unless it holds the token (it has its account then);
     /// no recipient: a new address, which has none. Each spend checked to
     /// be of this network: a canonical sender, SOL or an allowlisted token.
-    fn estimate<'a>(&'a self, spends: &'a Spends) -> base::Future<'a, error::Result<Decimal>> {
-        Box::pin(async move {
-            let held = self.holdings.holds(spends).await?;
-            let per_signature = self.per_signature(None).await?;
-            let rate = self.rates.rate().await?;
-            let mut total: u64 = 0;
-            for (spend, held) in spends.iter().zip(held) {
-                let parsed = Address::parse(&spend.from.value, self.rpc.network())?;
-                ensure!(
-                    *parsed.address() == spend.from,
-                    InvalidArgument,
-                    reason = "invalid_address",
-                    "not a canonical address of this Solana network"
-                );
-                let token = self.tokens.contract(&spend.asset)?.is_some();
-                let priority = self.priority(rate, limit(token))?;
-                let mut fee = fee(per_signature, 1, priority)?;
-                if token && !held {
-                    let rent = self.rent.get(|| self.rpc.rent(TOKEN_ACCOUNT_BYTES)).await?;
-                    fee = fee
-                        .checked_add(rent)
-                        .context("Solana fee estimate overflows")?;
-                }
-                total = total
-                    .checked_add(fee)
+    async fn estimate(&self, spends: &Spends) -> error::Result<Decimal> {
+        let held = self.holdings.holds(spends).await?;
+        let per_signature = self.per_signature(None).await?;
+        let rate = self.rates.rate().await?;
+        let mut total: u64 = 0;
+        for (spend, held) in spends.iter().zip(held) {
+            let parsed = Address::parse(&spend.from.value, self.rpc.network())?;
+            ensure!(
+                *parsed.address() == spend.from,
+                InvalidArgument,
+                reason = "invalid_address",
+                "not a canonical address of this Solana network"
+            );
+            let token = self.tokens.contract(&spend.asset)?.is_some();
+            let priority = self.priority(rate, limit(token))?;
+            let mut fee = fee(per_signature, 1, priority)?;
+            if token && !held {
+                let rent = self.rent.get(|| self.rpc.rent(TOKEN_ACCOUNT_BYTES)).await?;
+                fee = fee
+                    .checked_add(rent)
                     .context("Solana fee estimate overflows")?;
             }
-            Ok(Decimal::from(total))
-        })
+            total = total
+                .checked_add(fee)
+                .context("Solana fee estimate overflows")?;
+        }
+        Ok(Decimal::from(total))
     }
 }
 

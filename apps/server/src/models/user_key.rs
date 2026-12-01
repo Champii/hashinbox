@@ -1,8 +1,7 @@
 //! `user_key`: a key a user issued (design 096), its public client id
 //! (`hip/…`), its secret (`his/…`, kept readable: the HS256 key that
-//! checks the sessions it signs) and the secret's SHA-256 (finds the key
-//! from a bearer request). Read by id or secret hash on every request a
-//! key makes. Both the id and the secret are base 58 (`crypto::base58`):
+//! checks the sessions it signs) and the secret's SHA-256. Read by id on
+//! every request a key's session makes. Both the id and the secret are base 58 (`crypto::base58`):
 //! no `0`, `O`, `I` or `l`, and no character a URL or a double-click splits.
 
 use crypto::{base58, crc32, random, sha256};
@@ -11,9 +10,10 @@ use scope::Scopes;
 use serde::Serialize;
 
 use super::{
-    Session,
+    User,
     json::{PackedScopes, serialize_packed},
-    schema::user_key,
+    schema::{user_key, users},
+    session::Claimed,
 };
 use crate::auth;
 
@@ -34,8 +34,8 @@ pub(crate) fn new_id() -> error::Result<String> {
 }
 
 /// A key's secret: `his/` then, in one base-58 number, 32 random bytes and
-/// their CRC32 (4 bytes, big-endian), our typo check refusing a mistyped
-/// secret before any lookup. Its `Debug` shows nothing of it.
+/// their CRC32 (4 bytes, big-endian), the clients' typo check refusing a
+/// mistyped secret. Its `Debug` shows nothing of it.
 pub(crate) struct KeySecret(String);
 
 impl KeySecret {
@@ -50,24 +50,13 @@ impl KeySecret {
         Ok(Self(format!("{SECRET_PREFIX}{}", base58::encode(&bytes))))
     }
 
-    /// The secret `text` is; `None` when it is not one, or its checksum
-    /// does not match.
-    pub(crate) fn parse(text: &str) -> Option<Self> {
-        let bytes = base58::decode(text.strip_prefix(SECRET_PREFIX)?)?;
-        if bytes.len() != RANDOM_BYTES + 4 {
-            return None;
-        }
-        let (random, crc) = bytes.split_at(RANDOM_BYTES);
-        (crc32(random).to_be_bytes() == crc).then(|| Self(text.to_owned()))
-    }
-
     /// Its text, `his/…`: shown once, when the key is created; kept, and
     /// the HS256 key of the key's sessions as it is.
     pub(crate) fn reveal(&self) -> &str {
         &self.0
     }
 
-    /// The SHA-256 of its text: how a bearer request finds its key.
+    /// The SHA-256 of its text.
     pub(crate) fn hash(&self) -> [u8; 32] {
         sha256(self.0.as_bytes())
     }
@@ -150,7 +139,7 @@ impl UserKey {
     /// call at `now` (Unix ms): not revoked or expired, not invalidated
     /// since the session was issued, and its scopes covering the session's,
     /// each expanded (`auth::DEPENDS`).
-    pub(crate) fn accepts(&self, session: &Session, now: i64) -> bool {
+    pub(crate) fn accepts(&self, session: &Claimed, now: i64) -> bool {
         self.revoked_at.is_none()
             && self.expires_at.is_none_or(|expires| expires > now)
             && !session.is_invalidated_by(self.invalidated_at)
@@ -175,27 +164,23 @@ pub(crate) mod db {
     use super::*;
     use dsql::{Conn, Page, prelude::RunQueryDsl};
 
-    /// Key `id`, if kept.
-    pub(crate) async fn find(conn: &mut Conn, id: &str) -> QueryResult<Option<UserKey>> {
+    /// Key `id`; not found unless kept.
+    pub(crate) async fn get(conn: &mut Conn, id: &str) -> QueryResult<UserKey> {
         user_key::table
             .find(id)
             .select(UserKey::as_select())
             .first(conn)
             .await
-            .optional()
     }
 
-    /// The key whose secret's SHA-256 is `hash` (a bearer request), if kept.
-    pub(crate) async fn find_by_secret_hash(
-        conn: &mut Conn,
-        hash: &[u8],
-    ) -> QueryResult<Option<UserKey>> {
+    /// Key `id` and its user; not found unless both are kept.
+    pub(crate) async fn get_with_user(conn: &mut Conn, id: &str) -> QueryResult<(UserKey, User)> {
         user_key::table
-            .filter(user_key::secret_hash.eq(hash))
-            .select(UserKey::as_select())
+            .find(id)
+            .inner_join(users::table)
+            .select((UserKey::as_select(), User::as_select()))
             .first(conn)
             .await
-            .optional()
     }
 
     /// Keeps the new `key`.
@@ -218,7 +203,7 @@ pub(crate) mod db {
 
     /// At most `page.limit` of user `user_id`'s keys with an id after
     /// `page.after`, by id.
-    pub(crate) async fn find_page_of_user(
+    pub(crate) async fn find_page(
         conn: &mut Conn,
         user_id: &str,
         page: Page<String>,
@@ -270,18 +255,13 @@ mod tests {
     use super::{KeySecret, new_id};
 
     #[test]
-    fn a_secret_round_trips_and_refuses_a_typo() {
+    fn a_secret_is_his_base58_and_its_crc32() {
         let secret = KeySecret::generate().unwrap();
-        let text = secret.reveal().to_owned();
+        let text = secret.reveal();
         assert!(text.starts_with("his/") && text.len() <= 4 + 50, "{text}");
-        let parsed = KeySecret::parse(&text).unwrap();
-        assert_eq!(parsed.reveal(), text);
-        assert_eq!(parsed.hash(), secret.hash());
-        let mut typo = text.into_bytes();
-        typo[10] = if typo[10] == b'a' { b'b' } else { b'a' };
-        assert!(KeySecret::parse(&String::from_utf8(typo).unwrap()).is_none());
-        assert!(KeySecret::parse("his/short").is_none());
-        assert!(KeySecret::parse("his/0OIl").is_none(), "not base 58");
+        let bytes = crypto::base58::decode(&text[4..]).unwrap();
+        let (random, crc) = bytes.split_at(32);
+        assert_eq!(crypto::crc32(random).to_be_bytes(), crc);
         assert_eq!(format!("{secret:?}"), "KeySecret(…)");
     }
 

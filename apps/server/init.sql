@@ -810,12 +810,12 @@ CREATE TABLE "user" (
 
 -- A key a user issued: its public client id, its secret (`his/…`, kept
 -- readable: it checks the HS256 sessions the key signs) and the secret's
--- hash (bearer lookup).
+-- hash.
 CREATE TABLE user_key (
     id             TEXT    PRIMARY KEY,         -- `hip/…`: the key's public client id.
     user_id        TEXT    NOT NULL REFERENCES "user" (id) ON DELETE CASCADE,
     name           TEXT    NOT NULL,            -- "shop backend".
-    secret_hash    BLOB    NOT NULL UNIQUE,     -- SHA-256 of `his/…`: bearer lookup.
+    secret_hash    BLOB    NOT NULL UNIQUE,     -- SHA-256 of `his/…`.
     secret         TEXT    NOT NULL,            -- `his/…`: the HS256 key of the key's sessions.
     scopes         TEXT    NOT NULL CHECK (json_valid(scopes)), -- JSON, packed; covered by the user's.
     created_at     INTEGER NOT NULL,

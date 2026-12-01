@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use crate::models::Caller;
+use crate::models::Session;
 
 use crate::{
     api::AppState,
@@ -119,13 +119,13 @@ struct SendResponse {
     tag = "transactions"
 )]
 async fn send(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<WalletPath>,
     request: Result<Json<SendRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<SendResponse>), Error> {
     scope::require!(
-        caller,
+        session,
         "com.hashinbox.wallets[{id}].transactions",
         id = path.id
     );

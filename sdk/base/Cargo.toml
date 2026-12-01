@@ -12,6 +12,7 @@ default = []
 testing = ["rpc/testing"]
 
 [dependencies]
+async-trait.workspace = true
 crypto = { path = "../../packages/crypto" }
 decimal = { path = "../../packages/decimal" }
 error = { path = "../../packages/error" }

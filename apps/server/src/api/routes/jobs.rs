@@ -12,7 +12,7 @@ use serde_json::Value;
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use error::Error;
+use error::{Error, ResultExt as _};
 
 use crate::models::Session;
 
@@ -208,9 +208,13 @@ async fn list(
     let page = index.page("jobs")?;
     let limit = page.limit;
     let network = query.network();
-    let status = query.state.map(|state| task::status(state.into()));
+    let filter = task::Filter {
+        network: network.as_ref(),
+        kind: query.kind.as_deref(),
+        status: query.state.map(|state| task::status(state.into())),
+    };
     let rows = dsql::with_conn(&state.db, async |c| {
-        task::db::find_page(c, network.as_ref(), query.kind.as_deref(), status, page).await
+        task::db::find_page(c, &filter, page).await
     })
     .await?;
     let jobs = rows
@@ -263,8 +267,10 @@ async fn read(
 ) -> Result<Json<Job>, Error> {
     scope::require!(session, "com.hashinbox.jobs:read");
     let id = path.id()?;
-    let row = dsql::with_conn(&state.db, async |c| task::db::find_by_id(c, id).await)
-        .await?
-        .ok_or_else(|| Error::not_found("job does not exist"))?;
+    let row = dsql::with_conn(&state.db, async |c| {
+        task::db::get_by_id(c, id).await.optional()
+    })
+    .await?
+    .ok_or_else(|| Error::not_found("job does not exist"))?;
     Ok(Json(task_job::Job::try_from(row)?.into()))
 }

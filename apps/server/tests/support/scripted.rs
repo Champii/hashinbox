@@ -5,9 +5,8 @@
 use std::{cell::RefCell, sync::Arc, time::Duration};
 
 use base::{
-    Asset, AssetInfo, Assets, Chain, Future, Indexer, Line, Network, NetworkConfig, Networked,
-    Service, Tracking, TransactionError, TransactionIndexer, WalletFactoryBroadcaster,
-    WalletIndexer,
+    Asset, AssetInfo, Assets, Chain, Indexer, Line, Network, NetworkConfig, Networked, Service,
+    Tracking, TransactionError, TransactionIndexer, WalletFactoryBroadcaster, WalletIndexer,
     testing::{Broadcasts, Keys, Served, Unasked, fixtures},
 };
 use error::Context as _;
@@ -67,17 +66,13 @@ struct Relayed {
     broadcasts: Arc<Broadcasts>,
 }
 
+#[async_trait::async_trait]
 impl base::Broadcaster for Relayed {
-    fn broadcast<'a>(
-        &'a self,
-        transaction: &'a base::Transaction,
-    ) -> Future<'a, Result<(), TransactionError>> {
-        Box::pin(async move {
-            let raw = hex::encode(&transaction.bytes);
-            let request = rpc::Request::once("sendrawtransaction", serde_json::json!([raw]));
-            let _answer = rpc::Client::broadcast(&*self.client, request).await;
-            base::Broadcaster::broadcast(&*self.broadcasts, transaction).await
-        })
+    async fn broadcast(&self, transaction: &base::Transaction) -> Result<(), TransactionError> {
+        let raw = hex::encode(&transaction.bytes);
+        let request = rpc::Request::once("sendrawtransaction", serde_json::json!([raw]));
+        let _answer = rpc::Client::broadcast(&*self.client, request).await;
+        base::Broadcaster::broadcast(&*self.broadcasts, transaction).await
     }
 }
 
@@ -90,17 +85,18 @@ impl Networked for Hung {
     }
 }
 
+#[async_trait::async_trait]
 impl base::Chained for Hung {
-    fn tips(&self) -> Future<'_, ::error::Result<base::Tips>> {
-        Box::pin(std::future::pending())
+    async fn tips(&self) -> ::error::Result<base::Tips> {
+        std::future::pending().await
     }
 
     fn confirmations(&self) -> u64 {
         0
     }
 
-    fn block(&self, _: u64) -> Future<'_, ::error::Result<Option<base::Block>>> {
-        Box::pin(std::future::pending())
+    async fn block(&self, _: u64) -> ::error::Result<Option<base::Block>> {
+        std::future::pending().await
     }
 }
 
@@ -114,8 +110,9 @@ impl Networked for Unpriced {
     }
 }
 
+#[async_trait::async_trait]
 impl base::FeeRateProvider for Unpriced {
-    fn rate(&self) -> Future<'_, Result<base::FeeRate, TransactionError>> {
+    async fn rate(&self) -> Result<base::FeeRate, TransactionError> {
         unimplemented!("these tests price no sends")
     }
 }
@@ -209,20 +206,18 @@ impl base::ServiceFactory for Scripted {
 /// the estimator).
 struct Priced(Keys);
 
+#[async_trait::async_trait]
 impl base::WalletFactory for Priced {
-    fn generate(&self) -> Future<'_, ::error::Result<crypto::SecretBytes>> {
-        self.0.generate()
+    async fn generate(&self) -> ::error::Result<crypto::SecretBytes> {
+        self.0.generate().await
     }
 
-    fn from_pk(
-        &self,
-        secret: crypto::SecretBytes,
-    ) -> Future<'_, ::error::Result<Arc<dyn base::Wallet>>> {
-        self.0.from_pk(secret)
+    async fn from_pk(&self, secret: crypto::SecretBytes) -> ::error::Result<Arc<dyn base::Wallet>> {
+        self.0.from_pk(secret).await
     }
 
-    fn from_pk_text(&self, text: &str) -> Future<'_, ::error::Result<Arc<dyn base::Wallet>>> {
-        self.0.from_pk_text(text)
+    async fn from_pk_text(&self, text: &str) -> ::error::Result<Arc<dyn base::Wallet>> {
+        self.0.from_pk_text(text).await
     }
 
     fn parse_address(&self, text: &str) -> ::error::Result<base::Address> {

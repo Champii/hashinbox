@@ -18,7 +18,7 @@ use jsonrpsee::{
 };
 use serde_json::{Value, value::RawValue};
 
-use crate::{Answer, Batch, BoxFuture, Client, Endpoint, Error, Failure, RawJson, Request, Url};
+use crate::{Answer, Batch, Client, Endpoint, Error, Failure, RawJson, Request, Url};
 
 /// What [`Http`] reads from a node's URL: by default 15 s, 10 MiB
 /// requests, 64 MiB responses and no headers.
@@ -171,13 +171,14 @@ impl Http {
     }
 }
 
+#[async_trait::async_trait]
 impl Client for Http {
-    fn request<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<RawJson, Error>> {
-        Box::pin(self.execute(request))
+    async fn request(&self, request: Request) -> Result<RawJson, Error> {
+        self.execute(request).await
     }
 
-    fn batch<'a>(&'a self, batch: Batch) -> BoxFuture<'a, Result<Vec<Answer>, Error>> {
-        Box::pin(self.execute_batch(batch))
+    async fn batch(&self, batch: Batch) -> Result<Vec<Answer>, Error> {
+        self.execute_batch(batch).await
     }
 
     fn endpoint(&self) -> Option<&Endpoint> {

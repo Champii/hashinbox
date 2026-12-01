@@ -155,8 +155,7 @@ export interface CreateKeyRequest {
 
 /**
  * `POST /v1/session` body: `email` and `password` or `passphrase` (and
- * the `X-Totp` header) log in; with `Authorization: Bearer his/…`, the key's session,
- * for `sub`.
+ * the `X-Totp` header) log in.
  */
 export interface CreateSessionRequest {
   /** A login: the user's email. */
@@ -169,16 +168,11 @@ export interface CreateSessionRequest {
   /** A login: the user's password; or `passphrase`, not both. */
   password?: string;
   /**
-   * Fewer scopes than the issuer's, packed
-   * (`{"com.hashinbox": ["wallets[x]:read"]}`); the issuer's when
+   * Fewer scopes than the user's, packed
+   * (`{"com.hashinbox": ["wallets[x]:read"]}`); the user's when
    * absent.
    */
   scopes?: Record<string, ScopeGroup>;
-  /**
-   * A key's session: who it is for (a customer); logged, grants
-   * nothing.
-   */
-  sub?: string;
   /** Seconds it lasts, 1 or more; 43200 when absent. */
   ttl?: number;
 }
@@ -247,9 +241,9 @@ export interface CreatedKey {
   /** The key. */
   key: UserKey;
   /**
-   * `his/…`: its secret, never shown again. A bearer token as it is, and
-   * the HS256 key, as it is, of the sessions the key signs (`kid` and
-   * `iss`: the key's id).
+   * `his/…`: its secret, never shown again. Never a bearer token: the
+   * HS256 key, as it is, of the sessions the key signs (`kid` and `iss`:
+   * the key's id).
    */
   secret: string;
 }
@@ -625,19 +619,6 @@ export interface LogTargets {
   targets: string[];
 }
 
-/** One `market` row. */
-export interface Market {
-  /** Whether it is asked for quotes. */
-  feed: boolean;
-  /**
-   * Its implementation: `binance`, `kraken`, `coinbase`, `bitstamp` or
-   * `coingecko`.
-   */
-  name: string;
-  /** Unix ms it was last changed. */
-  updated_at: number;
-}
-
 /**
  * One `market_candle_1h` row: open, high, low and close are exact decimal
  * USD.
@@ -675,7 +656,7 @@ export interface MarketList {
   prices: Record<string, string>;
 }
 
-/** A market and when it last answered. */
+/** A market and when its last quote answered. */
 export interface MarketListing {
   /** Whether it is asked for quotes. */
   feed: boolean;
@@ -926,23 +907,6 @@ export interface NewNetwork {
   testnet: boolean;
 }
 
-/** `GET /v1/recovery`: whether a passphrase is set, never its words. */
-export interface Recovery {
-  /** When it was created (Unix ms); absent when none is set. */
-  created_at?: number | null;
-  /** Whether a passphrase is set. */
-  set: boolean;
-}
-
-/** `POST /v1/recovery`: the words, shown this once. */
-export interface RecoveryCreated {
-  /**
-   * 12 BIP39 English words, space-separated. Only their hash is kept:
-   * they are never shown again.
-   */
-  passphrase: string;
-}
-
 /** The health of every indexed network. */
 export interface Report {
   /** Every indexed network. */
@@ -1094,6 +1058,8 @@ export interface SecretSetting {
   key: string;
   /** Whether it has been set. */
   set: boolean;
+  /** When it was last set (Unix ms); absent when not set. */
+  updated_at?: number | null;
 }
 
 /**
@@ -1139,7 +1105,7 @@ export interface SessionRead {
    * empty for a key's.
    */
   amr: Amr[];
-  /** Unix seconds; a key's bearer secret: now. */
+  /** Unix seconds. */
   expires_at: number;
   /** Unix seconds. */
   issued_at: number;
@@ -1590,7 +1556,7 @@ export interface Version {
 /**
  * One wallet, as the API shows it: an address, whether its key is kept,
  * its tags, and its indexes (each with its balances, progress and legs;
- * read by [`db::find`] and [`db::find_page`], empty from the other
+ * read by [`db::get`] and [`db::find_page`], empty from the other
  * reads). The key (`curve`, `secret`) is never serialized, and the API
  * reads leave it out. No `Debug`: it may hold the key.
  */
@@ -1700,6 +1666,9 @@ export interface WalletList {
 
 /** `PUT /v1/settings/{key}` body. */
 export interface WriteSettingRequest {
-  /** Its new value: JSON of the setting's type. */
+  /**
+   * Its new value: JSON of the setting's type; `null`, where the type
+   * takes it, back to its default.
+   */
   value: unknown;
 }

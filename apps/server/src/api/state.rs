@@ -25,7 +25,7 @@ pub(crate) struct AppState {
     /// Whether a user exists: false until the root is created (then
     /// `/v1/version` drops `missing_root`); once true, never read again.
     pub(crate) root_exists: std::sync::atomic::AtomicBool,
-    /// How long one stream answer lasts (`http_server::sse::SSE_WINDOW`;
-    /// shorter in tests).
-    pub(crate) stream_window: std::time::Duration,
+    /// How event streams are answered: their lifetime (shorter in tests),
+    /// keep-alive and reconnect.
+    pub(crate) stream: httpio::sse::SseStream,
 }

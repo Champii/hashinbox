@@ -100,7 +100,7 @@ type KeyRevokeResponse struct{}
 
 // KeyRevoke revokes a key.
 //
-// The key (its secret) and every session it signed answer 401 for good. `id` is the key's id without `hip/`.
+// Every session the key signed answers 401 for good. `id` is the key's id without `hip/`.
 func KeyRevoke(ctx context.Context, client Client, request KeyRevokeRequest) (KeyRevokeResponse, error) {
 	var response KeyRevokeResponse
 	err := client.Do(ctx, request, &response)
@@ -349,139 +349,6 @@ func OwnUserUpdate(ctx context.Context, client Client, request OwnUserUpdateRequ
 	return response, err
 }
 
-// recoveryCreate is POST /v1/recovery.
-var recoveryCreate = Operation{
-	ID:        "recovery_create",
-	Method:    "POST",
-	Path:      "/v1/recovery",
-	Templates: []string{"com.hashinbox.recovery"},
-}
-
-// RecoveryCreateRequest is RecoveryCreate's input: its path and query parameters, and its body.
-type RecoveryCreateRequest struct{}
-
-// Operation is recoveryCreate.
-func (r RecoveryCreateRequest) Operation() Operation {
-	return recoveryCreate
-}
-
-// Params are the path parameters by name.
-func (r RecoveryCreateRequest) Params() map[string]string {
-	return nil
-}
-
-// Query is the query string.
-func (r RecoveryCreateRequest) Query() url.Values {
-	return nil
-}
-
-// Body is the JSON body; nil when none.
-func (r RecoveryCreateRequest) Body() ([]byte, error) {
-	return nil, nil
-}
-
-// RecoveryCreateResponse is RecoveryCreate's output.
-type RecoveryCreateResponse struct {
-	RecoveryCreated
-}
-
-// RecoveryCreate creates or replace the recovery passphrase.
-//
-// 12 new BIP39 words, answered this once, in place of any passphrase set; only their argon2id hash is kept. Replacing ends every session the old words made (`session_expired`). They sign in as any user (`POST /v1/session` with `passphrase`), two-factor still asked: whoever holds them is every user without two-factor.
-func RecoveryCreate(ctx context.Context, client Client, request RecoveryCreateRequest) (RecoveryCreateResponse, error) {
-	var response RecoveryCreateResponse
-	err := client.Do(ctx, request, &response)
-	return response, err
-}
-
-// recoveryDelete is DELETE /v1/recovery.
-var recoveryDelete = Operation{
-	ID:        "recovery_delete",
-	Method:    "DELETE",
-	Path:      "/v1/recovery",
-	Templates: []string{"com.hashinbox.recovery"},
-}
-
-// RecoveryDeleteRequest is RecoveryDelete's input: its path and query parameters, and its body.
-type RecoveryDeleteRequest struct{}
-
-// Operation is recoveryDelete.
-func (r RecoveryDeleteRequest) Operation() Operation {
-	return recoveryDelete
-}
-
-// Params are the path parameters by name.
-func (r RecoveryDeleteRequest) Params() map[string]string {
-	return nil
-}
-
-// Query is the query string.
-func (r RecoveryDeleteRequest) Query() url.Values {
-	return nil
-}
-
-// Body is the JSON body; nil when none.
-func (r RecoveryDeleteRequest) Body() ([]byte, error) {
-	return nil, nil
-}
-
-// RecoveryDeleteResponse is RecoveryDelete's output.
-type RecoveryDeleteResponse struct{}
-
-// RecoveryDelete removes the recovery passphrase.
-//
-// Passphrase logins are off (refused as wrong credentials) and every session the words made ends (`session_expired`). 204 when none is set too.
-func RecoveryDelete(ctx context.Context, client Client, request RecoveryDeleteRequest) (RecoveryDeleteResponse, error) {
-	var response RecoveryDeleteResponse
-	err := client.Do(ctx, request, &response)
-	return response, err
-}
-
-// recoveryGet is GET /v1/recovery.
-var recoveryGet = Operation{
-	ID:        "recovery_get",
-	Method:    "GET",
-	Path:      "/v1/recovery",
-	Templates: []string{"com.hashinbox.recovery"},
-}
-
-// RecoveryGetRequest is RecoveryGet's input: its path and query parameters, and its body.
-type RecoveryGetRequest struct{}
-
-// Operation is recoveryGet.
-func (r RecoveryGetRequest) Operation() Operation {
-	return recoveryGet
-}
-
-// Params are the path parameters by name.
-func (r RecoveryGetRequest) Params() map[string]string {
-	return nil
-}
-
-// Query is the query string.
-func (r RecoveryGetRequest) Query() url.Values {
-	return nil
-}
-
-// Body is the JSON body; nil when none.
-func (r RecoveryGetRequest) Body() ([]byte, error) {
-	return nil, nil
-}
-
-// RecoveryGetResponse is RecoveryGet's output.
-type RecoveryGetResponse struct {
-	Recovery
-}
-
-// RecoveryGet reads whether the recovery passphrase is set.
-//
-// Whether a passphrase is set and when it was created; never its words or hash. Needs `recovery`, as the other recovery routes do.
-func RecoveryGet(ctx context.Context, client Client, request RecoveryGetRequest) (RecoveryGetResponse, error) {
-	var response RecoveryGetResponse
-	err := client.Do(ctx, request, &response)
-	return response, err
-}
-
 // sessionCreate is POST /v1/session.
 var sessionCreate = Operation{
 	ID:     "session_create",
@@ -519,9 +386,9 @@ type SessionCreateResponse struct {
 	IssuedSession
 }
 
-// SessionCreate logs in, or sign a key's session.
+// SessionCreate logs in.
 //
-// With `email` and `password` or `passphrase` (the recovery passphrase, any user's email; and the 6-digit code as header `X-Totp` once two-factor is on) and no `Authorization`: a session of the user, its scopes or fewer, its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used already) answers the same 401 `wrong_credentials`; the rest right without `X-Totp` answers 401 `totp_required`. With `Authorization: Bearer his/…`: a session of the key, signed here, for a caller that cannot sign (`sub`, `scopes` covered by the key's).
+// With `email` and `password` or `passphrase` (the recovery passphrase, any user's email; and the 6-digit code as header `X-Totp` once two-factor is on) and no `Authorization`: a session of the user, its scopes or fewer, its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used already) answers the same 401 `wrong_credentials`; the rest right without `X-Totp` answers 401 `totp_required`. Never a key's session: a key signs its own.
 func SessionCreate(ctx context.Context, client Client, request SessionCreateRequest) (SessionCreateResponse, error) {
 	var response SessionCreateResponse
 	err := client.Do(ctx, request, &response)
@@ -2460,7 +2327,7 @@ var settingUpdate = Operation{
 	ID:        "setting_update",
 	Method:    "PUT",
 	Path:      "/v1/settings/{key}",
-	Templates: []string{"com.hashinbox.settings"},
+	Templates: []string{"com.hashinbox.settings", "com.hashinbox.recovery"},
 }
 
 // SettingUpdateRequest is SettingUpdate's input: its path and query parameters, and its body.
@@ -2492,12 +2359,12 @@ func (r SettingUpdateRequest) Body() ([]byte, error) {
 
 // SettingUpdateResponse is SettingUpdate's output.
 type SettingUpdateResponse struct {
-	Setting
+	Listed
 }
 
 // SettingUpdate writes a setting.
 //
-// Stores the setting's value once it parses as the setting's type and passes its check. Whether it is public is the declaration's, never the request's. A secret setting is never written here: 403 `permission_denied`.
+// Stores the setting's value once it parses as the setting's type and passes its check, as its declaration keeps it (`recovery_passphrase`: 12 BIP39 words, kept as their argon2id hash). `null`, where the type takes it, drops it back to its default. Whether it is public is the declaration's, never the request's. A secret setting is answered as listed: never its value. `recovery_passphrase` also needs `recovery`.
 func SettingUpdate(ctx context.Context, client Client, request SettingUpdateRequest) (SettingUpdateResponse, error) {
 	var response SettingUpdateResponse
 	err := client.Do(ctx, request, &response)
@@ -2542,7 +2409,7 @@ type SettingsListResponse struct {
 
 // SettingsList lists the settings.
 //
-// Every setting the server declares: its key, value (its default when never written), default, whether it is public, description and type. A secret setting (`recovery_passphrase`) shows only its key, whether it is set and its description.
+// Every setting the server declares: its key, value (its default when never written), default, whether it is public, description and type. A secret setting (`recovery_passphrase`) shows only its key, whether it is set, when it was last set and its description.
 func SettingsList(ctx context.Context, client Client, request SettingsListRequest) (SettingsListResponse, error) {
 	var response SettingsListResponse
 	err := client.Do(ctx, request, &response)

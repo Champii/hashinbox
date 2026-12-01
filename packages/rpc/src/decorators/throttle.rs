@@ -7,7 +7,7 @@ use std::{
 
 use tokio::time::Instant;
 
-use crate::{Answer, Batch, BoxFuture, Client, Endpoint, Error, RawJson, Request, Url};
+use crate::{Answer, Batch, Client, Endpoint, Error, RawJson, Request, Url};
 
 /// What [`Throttle`] reads from a node's URL.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -129,26 +129,21 @@ impl<C> Throttle<C> {
     }
 }
 
+#[async_trait::async_trait]
 impl<C: Client> Client for Throttle<C> {
-    fn request<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<RawJson, Error>> {
-        Box::pin(async move {
-            let waited = self.wait(1).await;
-            WAITED.scope(waited, self.inner.request(request)).await
-        })
+    async fn request(&self, request: Request) -> Result<RawJson, Error> {
+        let waited = self.wait(1).await;
+        WAITED.scope(waited, self.inner.request(request)).await
     }
 
-    fn batch<'a>(&'a self, batch: Batch) -> BoxFuture<'a, Result<Vec<Answer>, Error>> {
-        Box::pin(async move {
-            let waited = self.wait(batch.len()).await;
-            WAITED.scope(waited, self.inner.batch(batch)).await
-        })
+    async fn batch(&self, batch: Batch) -> Result<Vec<Answer>, Error> {
+        let waited = self.wait(batch.len()).await;
+        WAITED.scope(waited, self.inner.batch(batch)).await
     }
 
-    fn broadcast<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<(), Error>> {
-        Box::pin(async move {
-            let waited = self.wait(1).await;
-            WAITED.scope(waited, self.inner.broadcast(request)).await
-        })
+    async fn broadcast(&self, request: Request) -> Result<(), Error> {
+        let waited = self.wait(1).await;
+        WAITED.scope(waited, self.inner.broadcast(request)).await
     }
 
     fn endpoint(&self) -> Option<&Endpoint> {

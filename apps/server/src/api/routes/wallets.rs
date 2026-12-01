@@ -19,9 +19,8 @@ use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use error::{Error, ensure};
+use error::{Error, ResultExt as _, ensure};
 
-use crate::models::Caller;
 use crate::models::Session;
 
 use crate::{
@@ -126,11 +125,11 @@ impl CreateRequest {
     tag = "wallets"
 )]
 async fn create(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     request: Result<Json<CreateRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Wallet>), Error> {
-    scope::require!(caller, "com.hashinbox.wallets");
+    scope::require!(session, "com.hashinbox.wallets");
     let Json(request) = request?;
     request.validate()?;
     let new = request.wallet();
@@ -220,11 +219,13 @@ async fn read(
     Path(path): Path<WalletPath>,
 ) -> Result<Json<Wallet>, Error> {
     scope::require!(session, "com.hashinbox.wallets[{id}]:read", id = path.id);
-    let id = WalletId::parse(&path.id)?;
+    // In its chain's canonical form; never its key.
+    let id = WalletId::of(&state.container.parse(&WalletId::parse(&path.id)?)?)?;
+    let found = dsql::with_conn(&state.db, async |c| {
+        wallet::db::get(c, &id).await.optional()
+    })
+    .await?;
     Ok(Json(
-        dsql::with_conn(&state.db, async |c| {
-            wallets::read(&state.container, c, &id).await
-        })
-        .await?,
+        found.ok_or_else(|| Error::not_found("wallet is unknown"))?,
     ))
 }

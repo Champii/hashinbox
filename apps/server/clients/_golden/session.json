@@ -5,23 +5,26 @@
     {
       "exp": 1700000900,
       "iat": 1700000000,
+      "jti": "7Hq2mX9pLr4TbN3k",
       "scopes": "com.hashinbox.wallets[ethereum.mainnet.0xabc]:read",
       "sub": null,
-      "token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiIsImtpZCI6ImhpcC9zTEREU3o0RENkQW4xVzF4ZjM2TjIifQ.eyJpc3MiOiJoaXAvc0xERFN6NERDZEFuMVcxeGYzNk4yIiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjE3MDAwMDA5MDAsInNjb3BlcyI6eyJjb20uaGFzaGluYm94Ijoid2FsbGV0c1tldGhlcmV1bS5tYWlubmV0LjB4YWJjXTpyZWFkIn19.e8zEPY4gFtjWSr6KQfaZfIY6YIuH8Hu5sthfB7JQ3Bk"
+      "token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiIsImtpZCI6ImhpcC9zTEREU3o0RENkQW4xVzF4ZjM2TjIifQ.eyJpc3MiOiJoaXAvc0xERFN6NERDZEFuMVcxeGYzNk4yIiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjE3MDAwMDA5MDAsImp0aSI6IjdIcTJtWDlwTHI0VGJOM2siLCJzY29wZXMiOnsiY29tLmhhc2hpbmJveCI6IndhbGxldHNbZXRoZXJldW0ubWFpbm5ldC4weGFiY106cmVhZCJ9fQ.4OhN-9aV1IM-seLzkS7iVqNXNlmp52UjD3CbdpV6HNc"
     },
     {
       "exp": 1700086400,
       "iat": 1700000000,
+      "jti": "Ac8Fz2Pq9WxLm4Rt",
       "scopes": "com.hashinbox.wallets[a,b%5D%20c%25d]:read com.hashinbox.triggers com.hashinbox.wallets[é].tags:read other.thing 123.a:read",
       "sub": "customer-1",
-      "token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiIsImtpZCI6ImhpcC9zTEREU3o0RENkQW4xVzF4ZjM2TjIifQ.eyJpc3MiOiJoaXAvc0xERFN6NERDZEFuMVcxeGYzNk4yIiwic3ViIjoiY3VzdG9tZXItMSIsImlhdCI6MTcwMDAwMDAwMCwiZXhwIjoxNzAwMDg2NDAwLCJzY29wZXMiOnsiMTIzLmEiOiIqOnJlYWQiLCJjb20uaGFzaGluYm94IjpbInRyaWdnZXJzIiwid2FsbGV0c1thLGIlNUQlMjBjJTI1ZF06cmVhZCIsIndhbGxldHNbw6ldLnRhZ3M6cmVhZCJdLCJvdGhlci50aGluZyI6IioifX0.Z_5IwQ-WUqVsPvM7zjY12CB0FV56-9FmPQ93LR4Nxzg"
+      "token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiIsImtpZCI6ImhpcC9zTEREU3o0RENkQW4xVzF4ZjM2TjIifQ.eyJpc3MiOiJoaXAvc0xERFN6NERDZEFuMVcxeGYzNk4yIiwic3ViIjoiY3VzdG9tZXItMSIsImlhdCI6MTcwMDAwMDAwMCwiZXhwIjoxNzAwMDg2NDAwLCJqdGkiOiJBYzhGejJQcTlXeExtNFJ0Iiwic2NvcGVzIjp7IjEyMy5hIjoiKjpyZWFkIiwiY29tLmhhc2hpbmJveCI6WyJ0cmlnZ2VycyIsIndhbGxldHNbYSxiJTVEJTIwYyUyNWRdOnJlYWQiLCJ3YWxsZXRzW8OpXS50YWdzOnJlYWQiXSwib3RoZXIudGhpbmciOiIqIn19.tWlx__iBjhX983bzgeV7JMg_2OdbxYeRuuO4ByVeOHU"
     },
     {
       "exp": 1700000060,
       "iat": 1700000000,
+      "jti": "Zp3Kd8Nw2Qr7Ty5B",
       "scopes": "",
       "sub": "\"quoted\" \\ ü",
-      "token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiIsImtpZCI6ImhpcC9zTEREU3o0RENkQW4xVzF4ZjM2TjIifQ.eyJpc3MiOiJoaXAvc0xERFN6NERDZEFuMVcxeGYzNk4yIiwic3ViIjoiXCJxdW90ZWRcIiBcXCDDvCIsImlhdCI6MTcwMDAwMDAwMCwiZXhwIjoxNzAwMDAwMDYwLCJzY29wZXMiOnt9fQ.nRLoFn4qMtsfRQhKE796YJpkgyZsuSJLvhTR3-RS5xI"
+      "token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiIsImtpZCI6ImhpcC9zTEREU3o0RENkQW4xVzF4ZjM2TjIifQ.eyJpc3MiOiJoaXAvc0xERFN6NERDZEFuMVcxeGYzNk4yIiwic3ViIjoiXCJxdW90ZWRcIiBcXCDDvCIsImlhdCI6MTcwMDAwMDAwMCwiZXhwIjoxNzAwMDAwMDYwLCJqdGkiOiJacDNLZDhOdzJRcjdUeTVCIiwic2NvcGVzIjp7fX0.6LOMkmtAZt1kqYqiTCAsm9uar3Ma3_InBWsO4UcNWf0"
     }
   ],
   "user": {
@@ -32,8 +35,9 @@
     "exp": 1700003600,
     "iat": 1700000000,
     "iss": "user/0193a",
+    "jti": "Us3rSess9nJt2Abc",
     "scopes": "123.a:read com.hashinbox",
     "sub": "0193a",
-    "token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiIsImtpZCI6InVzZXIvMDE5M2EifQ.eyJpc3MiOiJ1c2VyLzAxOTNhIiwic3ViIjoiMDE5M2EiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6MTcwMDAwMzYwMCwianRpIjoiMDE5M2IiLCJzY29wZXMiOnsiMTIzLmEiOiIqOnJlYWQiLCJjb20uaGFzaGluYm94IjoiKiJ9LCJhbXIiOlsicHdkIiwib3RwIl19.txucVIaBmpWUSbuyYHPhq50IWqpNqZRiaEiASN0FP54"
+    "token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiIsImtpZCI6InVzZXIvMDE5M2EifQ.eyJpc3MiOiJ1c2VyLzAxOTNhIiwic3ViIjoiMDE5M2EiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6MTcwMDAwMzYwMCwianRpIjoiVXMzclNlc3M5bkp0MkFiYyIsInNjb3BlcyI6eyIxMjMuYSI6Iio6cmVhZCIsImNvbS5oYXNoaW5ib3giOiIqIn0sImFtciI6WyJwd2QiLCJvdHAiXX0.qmAZNaN-RhdElhEaoGF1Yl5qEThQ-mPr84Uz_kl3V1M"
   }
 }

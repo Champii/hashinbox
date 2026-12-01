@@ -9,7 +9,7 @@ use ::trigger::{
     conditions::{self, Condition, Logic},
     selection::Selector,
 };
-use base::{Asset, Assets, Decimal, Future, Network};
+use base::{Asset, Assets, Decimal, Network};
 use diesel::{prelude::*, sqlite::Sqlite};
 use serde::{Deserialize, Serialize};
 use tasks::Job;
@@ -51,16 +51,17 @@ pub(crate) enum Check {
 /// A trigger in this language.
 pub(crate) type Definition = ::trigger::Trigger<Filter, Check>;
 
+#[async_trait::async_trait]
 impl amounts::Amount for AmountTerm {
-    fn atomic<'a>(
-        &'a self,
-        on: &'a mut Context<'_>,
-        asset: &'a Asset,
-    ) -> Future<'a, ::error::Result<Option<Decimal>>> {
+    async fn atomic(
+        &self,
+        on: &mut Context<'_>,
+        asset: &Asset,
+    ) -> ::error::Result<Option<Decimal>> {
         match self {
-            Self::Value(one) => one.atomic(on, asset),
-            Self::Balance(one) => one.atomic(on, asset),
-            Self::Fee(one) => one.atomic(on, asset),
+            Self::Value(one) => one.atomic(on, asset).await,
+            Self::Balance(one) => one.atomic(on, asset).await,
+            Self::Fee(one) => one.atomic(on, asset).await,
         }
     }
 
@@ -89,10 +90,11 @@ impl amounts::Amount for AmountTerm {
     }
 }
 
+#[async_trait::async_trait]
 impl Condition for Filter {
-    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, ::error::Result<bool>> {
+    async fn holds(&self, on: &mut Context<'_>) -> ::error::Result<bool> {
         match self {
-            Self::Compare(one) => one.holds(on),
+            Self::Compare(one) => one.holds(on).await,
         }
     }
 
@@ -109,11 +111,12 @@ impl Condition for Filter {
     }
 }
 
+#[async_trait::async_trait]
 impl Condition for Check {
-    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, ::error::Result<bool>> {
+    async fn holds(&self, on: &mut Context<'_>) -> ::error::Result<bool> {
         match self {
-            Self::Since(one) => one.holds(on),
-            Self::Compare(one) => one.holds(on),
+            Self::Since(one) => one.holds(on).await,
+            Self::Compare(one) => one.holds(on).await,
         }
     }
 
@@ -324,13 +327,14 @@ pub(crate) mod db {
             .collect()
     }
 
-    /// Keeps `round` as trigger `id`'s last.
-    pub(crate) async fn set_last_round(
+    /// Keeps `round` as trigger `id`'s last while it is still enabled; how
+    /// many it updated (0 or 1): 0 when it went or was disabled since.
+    pub(crate) async fn update_last_round(
         conn: &mut Conn,
         id: &str,
         round: &LastRound,
     ) -> QueryResult<usize> {
-        diesel::update(triggers::table.find(id))
+        diesel::update(triggers::table.find(id).filter(triggers::enabled.eq(true)))
             .set(triggers::last_round.eq(Some(super::Json(round.clone()))))
             .execute(conn)
             .await

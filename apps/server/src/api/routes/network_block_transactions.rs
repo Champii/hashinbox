@@ -12,13 +12,20 @@ use axum::{
 use serde::Serialize;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use diesel::OptionalExtension as _;
 use error::Error;
 
 use crate::models::Session;
 
 use super::network_blocks::BlockPath;
 use crate::api::IndexParams;
-use crate::{api::AppState, models::transaction::Transaction, usecase::networks};
+use crate::{
+    api::AppState,
+    models::{
+        block,
+        transaction::{self, Transaction},
+    },
+};
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
     OpenApiRouter::new().routes(routes!(list))
@@ -64,10 +71,23 @@ async fn list(
     let (network, position) = path.at()?;
     let page = index.page("transactions")?;
     let limit = page.limit;
+    // In block order.
     let transactions = dsql::with_conn(&state.db, async |c| {
-        networks::block_transactions_page(c, network, position, page).await
+        dsql::read(c, async |tx| {
+            let Some(block) = block::db::get_by_position(tx, &network, position)
+                .await
+                .optional()?
+            else {
+                return diesel::QueryResult::Ok(None);
+            };
+            let page = transaction::db::find_by_block_page(tx, &block.id, page).await?;
+            Ok(Some(page))
+        })
+        .await
     })
     .await?;
+    let transactions =
+        transactions.ok_or_else(|| Error::not_found("no live block is kept at this position"))?;
     Ok(Json(ListResponse {
         next_cursor: transactions.cursor(limit),
         transactions,

@@ -1,7 +1,7 @@
 //! How much: the [`Amount`] trait, its building blocks [`Value`],
 //! [`Balance`] and [`Fee`], and [`Arithmetic`] over any of them.
 
-use base::{Asset, Decimal, Future};
+use base::{Asset, Decimal};
 use error::{Error, bail};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 
@@ -11,13 +11,10 @@ use crate::{
 };
 
 /// An amount in atomic units of an asset; `None`: a term is unknown.
+#[async_trait::async_trait]
 pub trait Amount: Send + Sync {
     /// It in atomic units of `asset`, over the wallets `on` evaluates.
-    fn atomic<'a>(
-        &'a self,
-        on: &'a mut Context<'_>,
-        asset: &'a Asset,
-    ) -> Future<'a, error::Result<Option<Decimal>>>;
+    async fn atomic(&self, on: &mut Context<'_>, asset: &Asset) -> error::Result<Option<Decimal>>;
 
     /// The rules it must keep to be stored.
     ///
@@ -40,13 +37,10 @@ pub trait Amount: Send + Sync {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Value(#[serde(with = "text")] pub Decimal);
 
+#[async_trait::async_trait]
 impl Amount for Value {
-    fn atomic<'a>(
-        &'a self,
-        on: &'a mut Context<'_>,
-        asset: &'a Asset,
-    ) -> Future<'a, error::Result<Option<Decimal>>> {
-        Box::pin(std::future::ready(on.atomic(asset, &self.0).map(Some)))
+    async fn atomic(&self, on: &mut Context<'_>, asset: &Asset) -> error::Result<Option<Decimal>> {
+        on.atomic(asset, &self.0).map(Some)
     }
 
     fn validate(&self) -> Result<(), Error> {
@@ -73,20 +67,15 @@ pub struct Balance {
     pub balance: BalanceKind,
 }
 
+#[async_trait::async_trait]
 impl Amount for Balance {
-    fn atomic<'a>(
-        &'a self,
-        on: &'a mut Context<'_>,
-        _asset: &'a Asset,
-    ) -> Future<'a, error::Result<Option<Decimal>>> {
-        Box::pin(async move {
-            let Some(wallets) = on.wallets(&self.of).await? else {
-                return Ok(None);
-            };
-            Ok(Some(
-                wallets.values().map(|one| one.held(self.balance)).sum(),
-            ))
-        })
+    async fn atomic(&self, on: &mut Context<'_>, _asset: &Asset) -> error::Result<Option<Decimal>> {
+        let Some(wallets) = on.wallets(&self.of).await? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            wallets.values().map(|one| one.held(self.balance)).sum(),
+        ))
     }
 
     fn validate(&self) -> Result<(), Error> {
@@ -112,30 +101,25 @@ pub struct Fee {
     pub to: Option<Target>,
 }
 
+#[async_trait::async_trait]
 impl Amount for Fee {
-    fn atomic<'a>(
-        &'a self,
-        on: &'a mut Context<'_>,
-        _asset: &'a Asset,
-    ) -> Future<'a, error::Result<Option<Decimal>>> {
-        Box::pin(async move {
-            let Some(senders) = on.wallets(&self.of).await? else {
-                return Ok(None);
-            };
-            // One recipient address is priced as it is; several as a new one.
-            let to = match &self.to {
-                Some(to) => on.wallets(to).await?.map(|to| to.address().cloned()),
-                None => Some(None),
-            };
-            let Some(to) = to else {
-                return Ok(None);
-            };
-            let spends = senders.spends(to.as_ref());
-            if spends.is_empty() {
-                return Ok(Some(Decimal::zero()));
-            }
-            Ok(Some(on.fees().estimate(&spends).await?))
-        })
+    async fn atomic(&self, on: &mut Context<'_>, _asset: &Asset) -> error::Result<Option<Decimal>> {
+        let Some(senders) = on.wallets(&self.of).await? else {
+            return Ok(None);
+        };
+        // One recipient address is priced as it is; several as a new one.
+        let to = match &self.to {
+            Some(to) => on.wallets(to).await?.map(|to| to.address().cloned()),
+            None => Some(None),
+        };
+        let Some(to) = to else {
+            return Ok(None);
+        };
+        let spends = senders.spends(to.as_ref());
+        if spends.is_empty() {
+            return Ok(Some(Decimal::zero()));
+        }
+        Ok(Some(on.fees().estimate(&spends).await?))
     }
 
     fn validate(&self) -> Result<(), Error> {
@@ -171,28 +155,23 @@ pub enum Arithmetic<A> {
     Times(Box<Self>, Decimal),
 }
 
+#[async_trait::async_trait]
 impl<A: Amount> Amount for Arithmetic<A> {
-    fn atomic<'a>(
-        &'a self,
-        on: &'a mut Context<'_>,
-        asset: &'a Asset,
-    ) -> Future<'a, error::Result<Option<Decimal>>> {
-        Box::pin(async move {
-            let (a, b, combine): (_, _, fn(Decimal, Decimal) -> Decimal) = match self {
-                Self::Term(one) => return one.atomic(on, asset).await,
-                Self::Times(one, factor) => {
-                    let one = one.atomic(on, asset).await?;
-                    return Ok(one.map(|one| up(&(one * factor))));
-                }
-                Self::Add(a, b) => (a, b, |a, b| a + b),
-                Self::Sub(a, b) => (a, b, |a, b| a - b),
-                Self::Min(a, b) => (a, b, Decimal::min),
-                Self::Max(a, b) => (a, b, Decimal::max),
-            };
-            let a = a.atomic(on, asset).await?;
-            let b = b.atomic(on, asset).await?;
-            Ok(a.zip(b).map(|(a, b)| combine(a, b)))
-        })
+    async fn atomic(&self, on: &mut Context<'_>, asset: &Asset) -> error::Result<Option<Decimal>> {
+        let (a, b, combine): (_, _, fn(Decimal, Decimal) -> Decimal) = match self {
+            Self::Term(one) => return one.atomic(on, asset).await,
+            Self::Times(one, factor) => {
+                let one = one.atomic(on, asset).await?;
+                return Ok(one.map(|one| up(&(one * factor))));
+            }
+            Self::Add(a, b) => (a, b, |a, b| a + b),
+            Self::Sub(a, b) => (a, b, |a, b| a - b),
+            Self::Min(a, b) => (a, b, Decimal::min),
+            Self::Max(a, b) => (a, b, Decimal::max),
+        };
+        let a = a.atomic(on, asset).await?;
+        let b = b.atomic(on, asset).await?;
+        Ok(a.zip(b).map(|(a, b)| combine(a, b)))
     }
 
     fn validate(&self) -> Result<(), Error> {

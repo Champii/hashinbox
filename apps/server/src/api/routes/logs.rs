@@ -15,7 +15,8 @@ use axum::{
         sse::{Event, Sse},
     },
 };
-use futures_util::{Stream, StreamExt as _};
+use futures_util::Stream;
+use httpio::sse::{Codec, Cursor};
 use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -246,22 +247,6 @@ async fn list_messages(session: Session) -> Result<impl IntoResponse, Error> {
     ))
 }
 
-/// Where a stream resumes.
-#[derive(Clone, Debug, Deserialize, IntoParams)]
-#[into_params(parameter_in = Query)]
-struct ResumeQuery {
-    /// The last event `id` read: every entry after it first, then the new
-    /// ones; absent, the new ones alone.
-    cursor: Option<String>,
-}
-
-/// A `missed` event.
-#[derive(Debug, Serialize)]
-struct Missed {
-    /// How many entries were not sent.
-    missed: u64,
-}
-
 #[scope::utoipa(
     get,
     path = "/v1/logs/stream",
@@ -273,7 +258,9 @@ struct Missed {
         `{\"missed\": n}`, then the entries after. Comments keep the connection alive. \
         After the stream window (15 s) the answer ends with `event: close`: ask again with \
         the last `id` as `cursor` and every entry since is sent first, none twice.",
-    params(LogQuery, ResumeQuery),
+    params(LogQuery, ("cursor" = Option<String>, Query,
+        description = "The last event `id` read: every entry after it first, then the new\n\
+            ones; absent, the new ones alone.")),
     responses(
         (status = 200, description = "The entries, as they are kept",
             content_type = "text/event-stream", body = String),
@@ -287,34 +274,29 @@ async fn stream(
     session: Session,
     State(state): State<Arc<AppState>>,
     query: Result<Query<LogQuery>, QueryRejection>,
-    resume: Result<Query<ResumeQuery>, QueryRejection>,
+    Cursor(cursor): Cursor,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Error> {
     scope::require!(session, "com.hashinbox.logs:read");
-    let (Query(query), Query(resume)) = (query?, resume?);
+    let Query(query) = query?;
     let filter = query.filter()?;
-    let after = resume
-        .cursor
-        .as_deref()
-        .map(str::parse)
-        .transpose()
-        .map_err(|_| {
-            Error::invalid_argument("logs cursor is invalid").field("cursor", "invalid")
-        })?;
+    let after = cursor.as_deref().map(str::parse).transpose().map_err(|_| {
+        Error::invalid_argument("logs cursor is invalid").field("cursor", "invalid")
+    })?;
     let conn = state.db.conn().await?;
-    let events = logs::listen(conn, &state.logs, filter, after);
-    let events = events.map(|heard| event(&heard));
-    Ok(http_server::sse::windowed(events, state.stream_window))
+    let heard = logs::listen(conn, &state.logs, filter, after);
+    Ok(state.stream.respond(heard))
 }
 
-/// What a listener heard as its event: an entry (its id the event's), or
-/// `missed`.
-fn event(heard: &Heard) -> Event {
-    match heard {
-        Heard::Entry(log) => Event::default()
-            .id(log.id.to_string())
-            .data(serde_json::to_string(log).unwrap_or_default()),
-        Heard::Missed(missed) => Event::default()
-            .event("missed")
-            .data(serde_json::to_string(&Missed { missed: *missed }).unwrap_or_default()),
+/// An entry is a plain event, its id the cursor; a lag is `missed`.
+impl Codec for Heard {
+    fn name(&self) -> Option<&'static str> {
+        matches!(self, Heard::Missed { .. }).then_some("missed")
+    }
+
+    fn cursor(&self) -> Option<String> {
+        let Heard::Entry(log) = self else {
+            return None;
+        };
+        Some(log.id.to_string())
     }
 }

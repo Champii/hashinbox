@@ -28,6 +28,7 @@ impl base::Networked for Estimator {
     }
 }
 
+#[async_trait::async_trait]
 impl base::FeeEstimator for Estimator {
     /// The fee of `spends` at the rate now: every unspent coin of every
     /// sender in one transaction with one output of the widest standard
@@ -38,36 +39,30 @@ impl base::FeeEstimator for Estimator {
     /// # Errors
     ///
     /// An asset other than BTC, or a store or node failure.
-    fn estimate<'a>(
-        &'a self,
-        spends: &'a base::Spends,
-    ) -> base::Future<'a, error::Result<Decimal>> {
-        Box::pin(async move {
-            let native = Asset::native(self.network.clone());
-            error::ensure!(
-                spends.iter().all(|spend| spend.asset == native),
-                Unimplemented,
-                reason = "unsupported_asset",
-                "a Bitcoin estimate prices BTC only"
-            );
-            let addresses: Vec<base::Address> =
-                spends.iter().map(|spend| spend.from.clone()).collect();
-            let coins = self.inputs.find_unspent(&addresses).await?;
-            if coins.is_empty() {
-                return Ok(Decimal::from(0_u64));
-            }
-            let spent = coins
-                .iter()
-                .map(|coin| {
-                    crate::Address::parse(&coin.address.value, self.rpc.network())
-                        .map(|address| address.script_pubkey())
-                })
-                .collect::<error::Result<Vec<_>>>()?;
-            let output = Script::from_bytes(&WIDEST_OUTPUT);
-            let rate = FeeRate::from(self.rates.rate().await?).max(self.floor);
-            Ok(Decimal::from(
-                rate.fee(vsize(spent.iter().map(AsRef::as_ref), [output])),
-            ))
-        })
+    async fn estimate(&self, spends: &base::Spends) -> error::Result<Decimal> {
+        let native = Asset::native(self.network.clone());
+        error::ensure!(
+            spends.iter().all(|spend| spend.asset == native),
+            Unimplemented,
+            reason = "unsupported_asset",
+            "a Bitcoin estimate prices BTC only"
+        );
+        let addresses: Vec<base::Address> = spends.iter().map(|spend| spend.from.clone()).collect();
+        let coins = self.inputs.find_unspent(&addresses).await?;
+        if coins.is_empty() {
+            return Ok(Decimal::from(0_u64));
+        }
+        let spent = coins
+            .iter()
+            .map(|coin| {
+                crate::Address::parse(&coin.address.value, self.rpc.network())
+                    .map(|address| address.script_pubkey())
+            })
+            .collect::<error::Result<Vec<_>>>()?;
+        let output = Script::from_bytes(&WIDEST_OUTPUT);
+        let rate = FeeRate::from(self.rates.rate().await?).max(self.floor);
+        Ok(Decimal::from(
+            rate.fee(vsize(spent.iter().map(AsRef::as_ref), [output])),
+        ))
     }
 }

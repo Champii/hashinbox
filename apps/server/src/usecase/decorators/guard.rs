@@ -44,17 +44,18 @@ impl<C> Guard<C> {
     }
 }
 
+#[async_trait::async_trait]
 impl<C: Client> Client for Guard<C> {
-    fn request<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<RawJson, Error>> {
-        Box::pin(self.guard(self.inner.request(request)))
+    async fn request(&self, request: Request) -> Result<RawJson, Error> {
+        self.guard(self.inner.request(request)).await
     }
 
-    fn batch<'a>(&'a self, batch: Batch) -> BoxFuture<'a, Result<Vec<Answer>, Error>> {
-        Box::pin(self.guard(self.inner.batch(batch)))
+    async fn batch(&self, batch: Batch) -> Result<Vec<Answer>, Error> {
+        self.guard(self.inner.batch(batch)).await
     }
 
-    fn broadcast<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<(), Error>> {
-        Box::pin(self.guard(self.inner.broadcast(request)))
+    async fn broadcast(&self, request: Request) -> Result<(), Error> {
+        self.guard(self.inner.broadcast(request)).await
     }
 
     fn endpoint(&self) -> Option<&Endpoint> {

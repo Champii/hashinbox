@@ -9,8 +9,8 @@ use std::{
 };
 
 use base::{
-    Addressed as _, Asset, Decimal, Fee, FeeRule as _, Future, Output, Signer, Spends,
-    TransactionError, Transfer,
+    Addressed as _, Asset, Decimal, Fee, FeeRule as _, Output, Signer, Spends, TransactionError,
+    Transfer,
 };
 use error::{bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -59,6 +59,7 @@ pub(crate) struct State {
     rate: base::FeeRate,
 }
 
+#[async_trait::async_trait]
 impl base::Builder for Builder {
     fn with_default_source(&mut self, source: Signer) {
         self.default = Some(source);
@@ -104,69 +105,67 @@ impl base::Builder for Builder {
 
     /// Refuses TRX to the sender itself (Tron does). A `fee_limit` above
     /// `max_fee_limit`: `FeeCap`.
-    fn sign(&mut self) -> Future<'_, Result<base::Transaction, TransactionError>> {
-        Box::pin(async move {
-            let Some((output, from)) = &self.payment else {
-                bail!(TransactionError::failed("no transfer to sign"));
-            };
-            let Some(signer) = from.as_ref().or(self.default.as_ref()) else {
-                bail!(TransactionError::failed("the transfer has no source"));
-            };
-            ensure!(
-                self.contract.is_some() || signer.address != *output.address.address(),
-                TransactionError::failed("Tron cannot send TRX to its own sender")
-            );
-            let key = KeyPair::from_signer(signer, self.rpc.network())?;
-            let sender = key.native_address();
-            let old = self.state.as_ref();
-            ensure!(
-                old.is_none_or(|old| old.source == key.address().value),
-                TransactionError::failed("the payment continued is not the source's")
-            );
-            let prices = self.fees.prices().await?;
-            let now = base::FeeRate {
-                base: prices.energy.into(),
-                tip: 0,
-            };
-            let rate = self.fee.rate(now, old.map(|old| old.rate));
-            let rate = old.map_or(rate, |old| rate.higher(old.rate.times(1.1)));
-            let spend = (
-                key.address().clone(),
-                self.asset.clone(),
-                output.address.address().clone(),
-            );
-            let held = self.fees.holds(&Spends::from_iter([spend])).await?;
-            let to = *output.address.as_native();
-            let (call, fee_limit) = match self.contract {
-                None => {
-                    let amount = output.amount.to_atomic_u64(0);
-                    let amount = amount.map_err(|error| TransactionError::failed(error.message))?;
-                    (Call::Transfer { to, amount }, None)
-                }
-                Some(contract) => {
-                    let amount = output.amount.to_atomic_be_bytes::<32>(0);
-                    let amount = amount.map_err(|error| TransactionError::failed(error.message))?;
-                    let data = trc20::transfer(&to, amount);
-                    let limit = self.fees.fee_limit(rate)?;
-                    (Call::Trigger { contract, data }, Some(limit))
-                }
-            };
-            let fee = Estimator::fee(prices, fee_limit, held.first() == Some(&true));
-            let reference = self.rpc.reference().await?;
-            let timestamp = now_ms().max(reference.timestamp);
-            let raw = raw(sender.as_native(), &call, &reference, timestamp, fee_limit);
-            let mut transaction = Transaction::pending(raw, sender, output, fee);
-            transaction.sign(&key).map_err(TransactionError::failed)?;
-            self.state = Some(State {
-                to: output.address.address().value.clone(),
-                amount: output.amount.to_string(),
-                source: key.address().value.clone(),
-                rate,
-            });
-            let mut signed = base::Transaction::from(transaction);
-            signed.expires_height = Some(reference.expires_height());
-            Ok(signed)
-        })
+    async fn sign(&mut self) -> Result<base::Transaction, TransactionError> {
+        let Some((output, from)) = &self.payment else {
+            bail!(TransactionError::failed("no transfer to sign"));
+        };
+        let Some(signer) = from.as_ref().or(self.default.as_ref()) else {
+            bail!(TransactionError::failed("the transfer has no source"));
+        };
+        ensure!(
+            self.contract.is_some() || signer.address != *output.address.address(),
+            TransactionError::failed("Tron cannot send TRX to its own sender")
+        );
+        let key = KeyPair::from_signer(signer, self.rpc.network())?;
+        let sender = key.native_address();
+        let old = self.state.as_ref();
+        ensure!(
+            old.is_none_or(|old| old.source == key.address().value),
+            TransactionError::failed("the payment continued is not the source's")
+        );
+        let prices = self.fees.prices().await?;
+        let now = base::FeeRate {
+            base: prices.energy.into(),
+            tip: 0,
+        };
+        let rate = self.fee.rate(now, old.map(|old| old.rate));
+        let rate = old.map_or(rate, |old| rate.higher(old.rate.times(1.1)));
+        let spend = (
+            key.address().clone(),
+            self.asset.clone(),
+            output.address.address().clone(),
+        );
+        let held = self.fees.holds(&Spends::from_iter([spend])).await?;
+        let to = *output.address.as_native();
+        let (call, fee_limit) = match self.contract {
+            None => {
+                let amount = output.amount.to_atomic_u64(0);
+                let amount = amount.map_err(|error| TransactionError::failed(error.message))?;
+                (Call::Transfer { to, amount }, None)
+            }
+            Some(contract) => {
+                let amount = output.amount.to_atomic_be_bytes::<32>(0);
+                let amount = amount.map_err(|error| TransactionError::failed(error.message))?;
+                let data = trc20::transfer(&to, amount);
+                let limit = self.fees.fee_limit(rate)?;
+                (Call::Trigger { contract, data }, Some(limit))
+            }
+        };
+        let fee = Estimator::fee(prices, fee_limit, held.first() == Some(&true));
+        let reference = self.rpc.reference().await?;
+        let timestamp = now_ms().max(reference.timestamp);
+        let raw = raw(sender.as_native(), &call, &reference, timestamp, fee_limit);
+        let mut transaction = Transaction::pending(raw, sender, output, fee);
+        transaction.sign(&key).map_err(TransactionError::failed)?;
+        self.state = Some(State {
+            to: output.address.address().value.clone(),
+            amount: output.amount.to_string(),
+            source: key.address().value.clone(),
+            rate,
+        });
+        let mut signed = base::Transaction::from(transaction);
+        signed.expires_height = Some(reference.expires_height());
+        Ok(signed)
     }
 
     fn save(&self) -> Result<serde_json::Value, TransactionError> {

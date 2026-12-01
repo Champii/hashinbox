@@ -113,32 +113,27 @@ impl<C: Client> Retry<C> {
     }
 }
 
+#[async_trait::async_trait]
 impl<C: Client> Client for Retry<C> {
-    fn request<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<RawJson, Error>> {
+    async fn request(&self, request: Request) -> Result<RawJson, Error> {
         let (method, repetition) = (request.method().to_owned(), request.repetition());
-        Box::pin(async move {
-            let send = || self.inner.request(request.clone());
-            self.repeat(&method, repetition, send).await
-        })
+        let send = || self.inner.request(request.clone());
+        self.repeat(&method, repetition, send).await
     }
 
-    fn batch<'a>(&'a self, batch: Batch) -> BoxFuture<'a, Result<Vec<Answer>, Error>> {
+    async fn batch(&self, batch: Batch) -> Result<Vec<Answer>, Error> {
         let method = batch.method().unwrap_or("batch").to_owned();
         let repetition = batch.repetition();
-        Box::pin(async move {
-            let send = || self.inner.batch(batch.clone());
-            self.repeat(&method, repetition, send).await
-        })
+        let send = || self.inner.batch(batch.clone());
+        self.repeat(&method, repetition, send).await
     }
 
     /// Repeats whole broadcasts under the same policy; [`Repetition::Forbidden`]
     /// work is broadcast once.
-    fn broadcast<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<(), Error>> {
+    async fn broadcast(&self, request: Request) -> Result<(), Error> {
         let (method, repetition) = (request.method().to_owned(), request.repetition());
-        Box::pin(async move {
-            let send = || self.inner.broadcast(request.clone());
-            self.repeat(&method, repetition, send).await
-        })
+        let send = || self.inner.broadcast(request.clone());
+        self.repeat(&method, repetition, send).await
     }
 
     fn endpoint(&self) -> Option<&Endpoint> {

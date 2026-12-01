@@ -8,9 +8,7 @@ use std::{
 
 use tracing::Instrument as _;
 
-use crate::{
-    BlockHeader, BlockStore, Chained, Future, Kept, Network, Networked, NotServed, Skipped,
-};
+use crate::{BlockHeader, BlockStore, Chained, Kept, Network, Networked, NotServed, Skipped};
 
 /// Blocks fetched per step unless [`Indexer::with_batch`] says otherwise.
 pub const DEFAULT_BATCH: u64 = 100;
@@ -71,6 +69,7 @@ impl StatsWithMutex {
 /// One kind of index over a network's blocks: a part of its [`Indexer`].
 /// Keeping blocks moves its items ([`BlockStore::insert`]); the part says
 /// where they need reading and closes their gaps.
+#[async_trait::async_trait]
 pub trait Indexes: Send + Sync {
     /// The lowest next block of its indexing items, at or above `from` and
     /// at or below `through` (`None`: no bound): where the next run may
@@ -79,11 +78,7 @@ pub trait Indexes: Send + Sync {
     /// # Errors
     ///
     /// When its store cannot read.
-    fn next<'a>(
-        &'a self,
-        from: u64,
-        through: Option<u64>,
-    ) -> Future<'a, error::Result<Option<u64>>>;
+    async fn next(&self, from: u64, through: Option<u64>) -> error::Result<Option<u64>>;
 
     /// Closes the gaps of its items whose next block is below `line`, the
     /// chain's, `confirmed` its confirmed position ([`crate::Tips::confirmed`]).
@@ -91,7 +86,7 @@ pub trait Indexes: Send + Sync {
     /// # Errors
     ///
     /// When the chain or its store fails; the step goes on.
-    fn close<'a>(&'a self, line: u64, confirmed: u64) -> Future<'a, error::Result<()>>;
+    async fn close(&self, line: u64, confirmed: u64) -> error::Result<()>;
 
     /// Moves its items stuck below `below`, behind a block the node no
     /// longer serves: an unstarted one starts at `start`, a started one is
@@ -100,7 +95,7 @@ pub trait Indexes: Send + Sync {
     /// # Errors
     ///
     /// When its store fails.
-    fn skip<'a>(&'a self, below: u64, start: u64) -> Future<'a, error::Result<Skipped>>;
+    async fn skip(&self, below: u64, start: u64) -> error::Result<Skipped>;
 }
 
 /// Indexes one network: fetches blocks up to the produced tip and keeps them,

@@ -136,7 +136,7 @@ pub(crate) async fn read(conn: &mut Conn) -> Result<Stats, Error> {
 
         // Chain time ends at the newest kept block: a skewed clock or a
         // lagging indexer leaves no empty hours.
-        let newest = block::db::find_newest_stamp(tx).await?.unwrap_or(clock);
+        let newest = block::db::get_newest_stamp(tx).await?.unwrap_or(clock);
         let first = first_hour(newest);
         let mut chain = hours(first, |start| ChainHour {
             start,

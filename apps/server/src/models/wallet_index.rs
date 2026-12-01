@@ -265,7 +265,7 @@ pub(crate) mod db {
         }
     }
 
-    /// A [`WalletIndex`] as read: a row of [`find_at_tip`] or [`select`], or
+    /// A [`WalletIndex`] as read: a row of [`get_at_tip`] or [`find_selected`], or
     /// one object of a wallet read's `indexes` (SQLite builds the same fields
     /// as JSON).
     #[derive(QueryableByName, Deserialize)]
@@ -328,16 +328,16 @@ pub(crate) mod db {
         }
     }
 
-    /// Index `id` (`{wallet_id}.{asset}`), if kept, as the wallet reads
-    /// measure it (against its network's `network` row).
+    /// Index `id` (`{wallet_id}.{asset}`) as the wallet reads measure it
+    /// (against its network's `network` row).
     ///
     /// # Errors
     ///
-    /// When the read fails or a stored value does not decode.
-    pub(crate) async fn find_at_tip(
+    /// Not found unless kept; when the read fails or a stored value does not decode.
+    pub(crate) async fn get_at_tip(
         conn: &mut Conn,
         id: impl AsRef<str>,
-    ) -> error::Result<Option<WalletIndex>> {
+    ) -> error::Result<WalletIndex> {
         diesel::sql_query(
             "
             SELECT
@@ -347,10 +347,8 @@ pub(crate) mod db {
         )
         .bind::<Text, _>(id.as_ref())
         .get_result::<IndexRow>(conn)
-        .await
-        .optional()?
-        .map(WalletIndex::try_from)
-        .transpose()
+        .await?
+        .try_into()
     }
 
     /// `state` as stored, a transaction index's too.
@@ -540,7 +538,7 @@ pub(crate) mod db {
 
     /// The lowest next position of `network`'s indexes at or above `from`
     /// and at or below `through` (`None`: no upper bound), in one query.
-    pub(crate) async fn find_next(
+    pub(crate) async fn get_next(
         conn: &mut Conn,
         network: &Network,
         from: i64,
@@ -658,7 +656,7 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When a part of the address holds a dot, or the write fails.
-    pub(crate) async fn set_state(
+    pub(crate) async fn update_state(
         conn: &mut Conn,
         address: &Address,
         asset: Option<&str>,
@@ -808,7 +806,7 @@ pub(crate) mod db {
     ///
     /// When a read fails, a stored value does not decode or a confirmed
     /// balance is negative.
-    pub(crate) async fn select(
+    pub(crate) async fn find_selected(
         conn: &mut Conn,
         network: &Network,
         selector: &Selector,
@@ -822,11 +820,11 @@ pub(crate) mod db {
     }
 
     /// Of `wanted` (address, asset) on `network`, the fully indexed indexes,
-    /// as [`select`] reads them; the rest are left out.
+    /// as [`find_selected`] reads them; the rest are left out.
     ///
     /// # Errors
     ///
-    /// As [`select`], or when a part of a pair holds a dot.
+    /// As [`find_selected`], or when a part of a pair holds a dot.
     pub(crate) async fn find(
         conn: &mut Conn,
         network: &Network,
@@ -837,15 +835,15 @@ pub(crate) mod db {
             .iter()
             .map(|(address, asset)| Ok(String::from(WalletIndexId::of(address, asset)?)))
             .collect::<error::Result<_>>()?;
-        select(conn, network, &Selector::Ids(ids), confirmed).await
+        find_selected(conn, network, &Selector::Ids(ids), confirmed).await
     }
 
     /// The indexes `ids` of `network` (kept ones; fully indexed or not), as
-    /// [`select`] reads them, by id.
+    /// [`find_selected`] reads them, by id.
     ///
     /// # Errors
     ///
-    /// As [`select`].
+    /// As [`find_selected`].
     /// A kept wallet index a pending transaction moves funds of: a row of
     /// [`find_spending`]'s query.
     #[derive(Queryable, Selectable)]
@@ -874,11 +872,8 @@ pub(crate) mod db {
         }
     }
 
-    /// The first of `ids` not kept, in their order; `None` when each is.
-    pub(crate) async fn find_missing(
-        conn: &mut Conn,
-        ids: &[String],
-    ) -> QueryResult<Option<String>> {
+    /// The ids of `ids` not kept, in their order.
+    pub(crate) async fn find_missing(conn: &mut Conn, ids: &[String]) -> QueryResult<Vec<String>> {
         let kept: BTreeSet<String> = wallet_index::table
             .filter(wallet_index::id.eq_any(ids))
             .select(wallet_index::id)
@@ -886,7 +881,11 @@ pub(crate) mod db {
             .await?
             .into_iter()
             .collect();
-        Ok(ids.iter().find(|id| !kept.contains(*id)).cloned())
+        Ok(ids
+            .iter()
+            .filter(|id| !kept.contains(*id))
+            .cloned()
+            .collect())
     }
 
     /// The kept wallet indexes of `indexes` as a pending transaction spends

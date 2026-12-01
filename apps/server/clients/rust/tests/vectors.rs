@@ -99,7 +99,8 @@ fn key_sessions_are_signed_byte_for_byte() {
         let mut issue = Issue::new()
             .scopes(scopes(&case["scopes"]))
             .ttl(ttl)
-            .issued_at(iat);
+            .issued_at(iat)
+            .jti(text(&case["jti"]));
         if let Some(sub) = case["sub"].as_str() {
             issue = issue.subject(sub);
         }
@@ -153,6 +154,33 @@ fn a_secret_is_checked_and_a_session_lasts_a_second_at_least() {
     let fresh = secret.issue(Issue::new()).unwrap();
     assert_eq!(fresh.expires_at - fresh.issued_at, 600, "10 minutes");
     assert!(!fresh.expired());
+}
+
+#[test]
+fn a_session_gets_a_random_jti_or_the_one_given() {
+    use base64::Engine as _;
+    let all = vectors("session.json");
+    let secret = Secret::parse(text(&all["id"]), text(&all["secret"])).unwrap();
+    let jti = |issue: Issue| {
+        let token = secret.issue(issue).unwrap().token;
+        let payload = token.split('.').nth(1).unwrap();
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload);
+        let claims: serde_json::Value = serde_json::from_slice(&bytes.unwrap()).unwrap();
+        text(&claims["jti"]).to_owned()
+    };
+    let (one, other) = (jti(Issue::new()), jti(Issue::new()));
+    assert_ne!(one, other);
+    for id in [&one, &other] {
+        assert_eq!(id.len(), 16, "{id}");
+        assert!(bs58::decode(id).into_vec().is_ok(), "{id}");
+    }
+    assert_eq!(
+        jti(Issue::new().jti("Ac8Fz2Pq9WxLm4Rt")),
+        "Ac8Fz2Pq9WxLm4Rt"
+    );
+    for bad in ["Ac8Fz2Pq9WxLm4R", "Ac8Fz2Pq9WxLm4R0"] {
+        assert!(secret.issue(Issue::new().jti(bad)).is_err(), "{bad}");
+    }
 }
 
 #[test]

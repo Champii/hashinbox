@@ -30,50 +30,44 @@ impl Info {
 }
 
 /// The node it reaches, as is.
+#[async_trait::async_trait]
 impl ::rpc::Client for Info {
-    fn request<'a>(
-        &'a self,
-        request: Request,
-    ) -> ::rpc::BoxFuture<'a, Result<RawJson, ::rpc::Error>> {
-        self.transport.request(request)
+    async fn request(&self, request: Request) -> Result<RawJson, ::rpc::Error> {
+        self.transport.request(request).await
     }
 
-    fn batch<'a>(
-        &'a self,
-        batch: Batch,
-    ) -> ::rpc::BoxFuture<'a, Result<Vec<Answer>, ::rpc::Error>> {
-        self.transport.batch(batch)
+    async fn batch(&self, batch: Batch) -> Result<Vec<Answer>, ::rpc::Error> {
+        self.transport.batch(batch).await
     }
 
-    fn broadcast<'a>(&'a self, request: Request) -> ::rpc::BoxFuture<'a, Result<(), ::rpc::Error>> {
-        self.transport.broadcast(request)
+    async fn broadcast(&self, request: Request) -> Result<(), ::rpc::Error> {
+        self.transport.broadcast(request).await
     }
 }
 
 /// The tip is `getblockcount`; the chain is the network Bitcoin Core names,
 /// by its name here (`mainnet` for Core's `main`), or Core's name for one
 /// this crate does not know.
+#[async_trait::async_trait]
 impl base::InfoClient for Info {
     fn new(transport: Arc<dyn ::rpc::Client>) -> Self {
         Self { transport }
     }
 
-    fn tip(&self) -> base::Future<'_, error::Result<u64>> {
-        Box::pin(self.call("getblockcount", json!([])))
+    async fn tip(&self) -> error::Result<u64> {
+        self.call("getblockcount", json!([])).await
     }
 
-    fn info(&self) -> base::Future<'_, error::Result<NodeInfo>> {
-        Box::pin(async move {
-            let chain: Value = self.call("getblockchaininfo", json!([])).await?;
-            let name = chain["chain"].as_str().unwrap_or_default();
-            let tip = chain["blocks"]
-                .as_u64()
-                .context("Bitcoin getblockchaininfo has no blocks")?;
-            let chain_id = Network::from_core_chain(name).map_or(name, |network| network.slug());
-            Ok(NodeInfo {
-                chain_id: chain_id.to_owned(),
-                tip,
-            })
+    async fn info(&self) -> error::Result<NodeInfo> {
+        let chain: Value = self.call("getblockchaininfo", json!([])).await?;
+        let name = chain["chain"].as_str().unwrap_or_default();
+        let tip = chain["blocks"]
+            .as_u64()
+            .context("Bitcoin getblockchaininfo has no blocks")?;
+        let chain_id = Network::from_core_chain(name).map_or(name, |network| network.slug());
+        Ok(NodeInfo {
+            chain_id: chain_id.to_owned(),
+            tip,
         })
     }
 }

@@ -205,19 +205,16 @@ impl Serve {
             .with_filter(filter(self.log_level, &self.log)?))
     }
 
-    pub(crate) fn server(&self) -> Result<http_server::Config, AnyError> {
-        let security = if self.tls_terminated_upstream {
-            http_server::TransportSecurity::TlsTerminatedUpstream
-        } else {
-            http_server::TransportSecurity::PlaintextLoopback
-        };
-        let config = http_server::Config::new(
-            self.bind,
-            security,
-            None,
-            http_server::RequestLimits::default(),
+    /// Refuses a non-loopback `bind` without `--tls-terminated-upstream`.
+    ///
+    /// # Errors
+    ///
+    /// When it is one.
+    pub(crate) fn validate(&self) -> Result<(), AnyError> {
+        ensure!(
+            self.bind.ip().is_loopback() || self.tls_terminated_upstream,
+            "a non-loopback listener requires upstream TLS termination"
         );
-        config.validate()?;
-        Ok(config)
+        Ok(())
     }
 }

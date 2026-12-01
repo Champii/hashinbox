@@ -253,23 +253,19 @@ pub(crate) mod db {
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
-    /// `network`; `None`: not stored.
+    /// `network`.
     ///
     /// # Errors
     ///
-    /// The read, or a row that does not check.
-    pub(crate) async fn find(
-        conn: &mut Conn,
-        network: &base::Network,
-    ) -> error::Result<Option<Network>> {
+    /// Not found unless stored; the read, or a row that does not check.
+    pub(crate) async fn get(conn: &mut Conn, network: &base::Network) -> error::Result<Network> {
         let row = network_state::table
             .filter(network_state::chain.eq(network.chain.as_str()))
             .filter(network_state::network.eq(&network.name))
             .select(Row::as_select())
             .first(conn)
-            .await
-            .optional()?;
-        row.map(TryInto::try_into).transpose()
+            .await?;
+        row.try_into()
     }
 
     /// Keeps `network`'s row and its assets (its nodes, routes and index are

@@ -1,7 +1,6 @@
 //! `/v1/session`: the session is the JWT (design 096). A login with a
-//! password or the recovery passphrase (with its two-factor code) or a
-//! key's bearer secret issues one; the
-//! caller's is read back decoded; logging out everywhere refuses every
+//! password or the recovery passphrase (with its two-factor code) issues
+//! one (a key signs its own); the caller's is read back decoded; logging out everywhere refuses every
 //! session its issuer issued until now.
 
 use std::sync::Arc;
@@ -12,18 +11,26 @@ use axum::{
         Query, State,
         rejection::{JsonRejection, QueryRejection},
     },
-    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+    http::{HeaderMap, StatusCode},
 };
 use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use error::{Error, bail};
+use error::{Error, bail, ensure};
 
 use crate::{
     api::AppState,
-    models::{Caller, Client, User, UserKey, session::Amr, user_key::KeySecret},
-    usecase::sessions::{self, Credential, Issued, Login, Packed},
+    auth,
+    models::{
+        Client, Session, User, UserKey,
+        session::{Amr, Claimed},
+        user, user_key,
+    },
+    usecase::{
+        now,
+        sessions::{self, Credential, Login, Packed},
+    },
 };
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
@@ -31,8 +38,7 @@ pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
 }
 
 /// `POST /v1/session` body: `email` and `password` or `passphrase` (and
-/// the `X-Totp` header) log in; with `Authorization: Bearer his/…`, the key's session,
-/// for `sub`.
+/// the `X-Totp` header) log in.
 #[derive(Deserialize, utoipa::ToSchema)]
 #[schema(as = CreateSessionRequest)]
 #[serde(deny_unknown_fields)]
@@ -50,13 +56,8 @@ struct CreateRequest {
     #[serde(default)]
     #[schema(nullable = false)]
     passphrase: Option<String>,
-    /// A key's session: who it is for (a customer); logged, grants
-    /// nothing.
-    #[serde(default)]
-    #[schema(nullable = false)]
-    sub: Option<String>,
-    /// Fewer scopes than the issuer's, packed
-    /// (`{"com.hashinbox": ["wallets[x]:read"]}`); the issuer's when
+    /// Fewer scopes than the user's, packed
+    /// (`{"com.hashinbox": ["wallets[x]:read"]}`); the user's when
     /// absent.
     #[serde(default)]
     #[schema(nullable = false, value_type = Option<std::collections::BTreeMap<String, scope::Group>>)]
@@ -69,12 +70,16 @@ struct CreateRequest {
 }
 
 impl CreateRequest {
-    /// Checks what both a login and a key's session read: a `ttl` of 1
-    /// second or more, `scopes` this server knows.
+    /// Checks a `ttl` of 1 second or more, `scopes` this server knows.
     pub(crate) fn validate(&self) -> Result<(), Error> {
-        sessions::check_ttl(self.ttl)?;
+        ensure!(
+            self.ttl.is_none_or(|ttl| ttl >= 1),
+            InvalidArgument,
+            field = "ttl",
+            "must be 1 second or more"
+        );
         if let Some(scopes) = &self.scopes {
-            sessions::unpacked(scopes)?;
+            auth::unpacked(scopes)?;
         }
         Ok(())
     }
@@ -121,12 +126,12 @@ pub(super) struct CreateResponse {
 }
 
 impl CreateResponse {
-    /// The answer for `issued`, logged in as `user`.
-    pub(super) fn new(issued: Issued, user: Option<User>) -> Self {
+    /// The answer for `session` issued as `token`, logged in as `user`.
+    pub(super) fn new(token: String, session: Claimed, user: Option<User>) -> Self {
         Self {
-            token: issued.token,
-            expires_at: issued.session.expires_at,
-            scopes: issued.session.scopes.pack(),
+            token,
+            expires_at: session.expires_at,
+            scopes: session.scopes.pack(),
             user,
         }
     }
@@ -141,26 +146,17 @@ pub(super) fn totp_of(headers: &HeaderMap) -> Option<String> {
     (!code.is_empty()).then(|| code.to_owned())
 }
 
-/// The key's secret `headers` send as the bearer, if they do.
-fn bearer_secret(headers: &HeaderMap) -> Option<KeySecret> {
-    let header = headers.get(AUTHORIZATION)?.to_str().ok()?;
-    let (_, token) = header.split_once(' ')?;
-    KeySecret::parse(token.trim())
-}
-
 #[utoipa::path(
     post,
     path = "/v1/session",
     operation_id = "session_create",
-    summary = "Log in, or sign a key's session",
+    summary = "Log in",
     description = "With `email` and `password` or `passphrase` (the recovery passphrase, any \
         user's email; and the 6-digit code as header `X-Totp` once two-factor is on) and no \
         `Authorization`: a session of the user, its scopes or fewer, its `amr` `pwd` or \
         `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used \
         already) answers the same 401 `wrong_credentials`; the rest right without `X-Totp` \
-        answers 401 `totp_required`. With `Authorization: Bearer his/…`: a session of \
-        the key, signed here, for a caller that cannot sign (`sub`, `scopes` covered by the \
-        key's).",
+        answers 401 `totp_required`. Never a key's session: a key signs its own.",
     request_body = CreateRequest,
     responses(
         (status = 201, description = "Issued", body = CreateResponse),
@@ -168,41 +164,23 @@ fn bearer_secret(headers: &HeaderMap) -> Option<KeySecret> {
             password and passphrase", body = Error),
         (status = 401, description = "Wrong email, password, passphrase or code \
             (`wrong_credentials`), or `totp_required`", body = Error),
-        (status = 403, description = "Scopes wider than the issuer's", body = Error),
+        (status = 403, description = "Scopes wider than the user's", body = Error),
         (status = 503, description = "The store is unavailable", body = Error)
     ),
     tag = "auth"
 )]
 async fn create(
-    caller: Option<Caller>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     request: Result<Json<CreateRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<CreateResponse>), Error> {
     let Json(request) = request?;
     request.validate()?;
-    if let Some(key) = caller.and_then(|caller| caller.key) {
-        let secret = bearer_secret(&headers).ok_or_else(|| {
-            Error::invalid_argument("a key's session is signed here only for its bearer secret")
-        })?;
-        let issued = sessions::issue_for_key(
-            &key,
-            &secret,
-            request.sub,
-            request.scopes.as_ref(),
-            request.ttl,
-        )?;
-        return Ok((StatusCode::CREATED, Json(CreateResponse::new(issued, None))));
-    }
     let login = request.login(totp_of(&headers))?;
-    let claim = dsql::with_conn(&state.db, async |c| sessions::claim(c, &login).await).await?;
-    // The hash check holds no connection.
-    let proven = claim.check(&login).await?;
-    let (issued, user) =
-        dsql::with_conn(&state.db, async |c| sessions::login(c, proven, login).await).await?;
+    let (token, session, user) = sessions::login(&state.db, login).await?;
     Ok((
         StatusCode::CREATED,
-        Json(CreateResponse::new(issued, Some(user))),
+        Json(CreateResponse::new(token, session, Some(user))),
     ))
 }
 
@@ -214,7 +192,7 @@ async fn create(
 enum Issuer {
     /// The user, at login.
     User,
-    /// A key: its secret, or a session it signed.
+    /// A key: a session it signed.
     Key,
 }
 
@@ -238,7 +216,7 @@ struct ReadResponse {
     scopes: Packed,
     /// Unix seconds.
     issued_at: i64,
-    /// Unix seconds; a key's bearer secret: now.
+    /// Unix seconds.
     expires_at: i64,
     /// How its login proved who it is (`pwd` or `passphrase`, then `otp`);
     /// empty for a key's.
@@ -259,20 +237,20 @@ struct ReadResponse {
     ),
     tag = "auth"
 )]
-async fn read(caller: Caller) -> Json<ReadResponse> {
-    let kind = match caller.session.client {
+async fn read(session: Session) -> Json<ReadResponse> {
+    let kind = match session.claims.client {
         Client::User(_) => Issuer::User,
         Client::Key(_) => Issuer::Key,
     };
     Json(ReadResponse {
         kind,
-        user: caller.user,
-        key: caller.key,
-        sub: caller.session.sub,
-        scopes: caller.session.scopes.pack(),
-        issued_at: caller.session.issued_at,
-        expires_at: caller.session.expires_at,
-        amr: caller.session.amr,
+        user: session.user,
+        key: session.key,
+        sub: session.claims.sub,
+        scopes: session.claims.scopes.pack(),
+        issued_at: session.claims.issued_at,
+        expires_at: session.claims.expires_at,
+        amr: session.claims.amr,
     })
 }
 
@@ -305,14 +283,18 @@ struct DeleteQuery {
     tag = "auth"
 )]
 async fn delete(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     query: Result<Query<DeleteQuery>, QueryRejection>,
 ) -> Result<StatusCode, Error> {
     let Query(query) = query?;
     if query.all {
-        dsql::with_conn(&state.db, async |c| {
-            sessions::invalidate_issuer(c, &caller.user, &caller.session).await
+        // Every session the caller's issuer (its user, or its key) issued
+        // until now refused.
+        let (user, at) = (&session.user.id, now());
+        dsql::with_conn(&state.db, async |c| match &session.claims.client {
+            Client::User(_) => user::db::invalidate(c, user, at).await,
+            Client::Key(id) => user_key::db::invalidate(c, user, id, at).await,
         })
         .await?;
     }

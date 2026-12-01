@@ -11,7 +11,7 @@ members = [
     "packages/decimal",
     "packages/crypto",
     "packages/rpc",
-    "packages/http-server",
+    "packages/httpio",
     "packages/tasks",
     "packages/dsql",
     "packages/error",
@@ -28,6 +28,8 @@ edition = "2024"
 rust-version = "1.91"
 
 [workspace.dependencies]
+# `async fn` in the `dyn` traits (stores, chains, RPC clients): boxed `Send` futures.
+async-trait = "0.1.92"
 clap = { version = "4.6", features = ["derive"] }
 alloy-primitives = { version = "1", default-features = false, features = ["std"] }
 alloy-consensus = { version = "1.8", features = ["k256"] }

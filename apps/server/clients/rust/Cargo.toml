@@ -16,6 +16,7 @@ bs58 = "0.5"
 crc = "3"
 futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false, optional = true }
+getrandom = "0.4"
 hmac = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
 scope = { path = "../../../../packages/scope" }

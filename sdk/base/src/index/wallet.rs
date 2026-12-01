@@ -11,8 +11,8 @@ use error::{Result, ensure};
 
 use super::{CLOSES, IndexState, Indexed, IntoIndex, Progress, Skipped, behind, lowest_next};
 use crate::{
-    Address, Addressed, Asset, Balances, Chained, Future, Holding, Indexes, Line, Network,
-    Networked, NotServed,
+    Address, Addressed, Asset, Balances, Chained, Holding, Indexes, Line, Network, Networked,
+    NotServed,
 };
 
 /// Where a new watch starts.
@@ -55,10 +55,11 @@ impl Indexed for WalletIndex {
 }
 
 /// A finished index is its own target.
+#[async_trait::async_trait]
 impl IntoIndex<Self> for WalletIndex {
-    fn index(&self) -> Future<'_, Result<Self>> {
+    async fn index(&self) -> Result<Self> {
         let index = self.clone();
-        Box::pin(async move { Ok(index) })
+        Ok(index)
     }
 }
 
@@ -118,57 +119,57 @@ impl WalletIndexTarget {
 /// block below the line, whatever the start (the next step settles it; the
 /// confirmed block on [`Line::Final`]); else ([`Line::Depth`]) the start,
 /// refused when older than the tip less the depth.
+#[async_trait::async_trait]
 impl IntoIndex<WalletIndex> for WalletIndexTarget {
-    fn index(&self) -> Future<'_, Result<WalletIndex>> {
-        Box::pin(async move {
-            let network = self.chain.network();
-            ensure!(
-                self.address.network == *network && self.asset.network() == network,
-                InvalidArgument,
-                reason = "wrong_network",
-                "{:?} or {:?} is not of {network:?}",
-                self.address.network,
-                self.asset
-            );
-            let tips = self.chain.tips().await?;
-            let requested_from = match self.start {
-                Birthday::Fresh => tips.position,
-                Birthday::At(position) => position,
-            };
-            ensure!(
-                requested_from <= tips.position,
-                InvalidArgument,
-                reason = "invalid_start",
-                "start {requested_from} is above the tip {}: start at it or below",
-                tips.position
-            );
-            let confirmations = self.chain.confirmations();
-            let birthday = match self.chain.line() {
-                line @ Line::Depth(depth) if !self.settles => {
-                    let earliest = line.at(tips, confirmations);
-                    ensure!(
-                        requested_from >= earliest,
-                        InvalidArgument,
-                        reason = "invalid_start",
-                        "start {requested_from} is more than this network's max_depth \
+    async fn index(&self) -> Result<WalletIndex> {
+        let network = self.chain.network();
+        ensure!(
+            self.address.network == *network && self.asset.network() == network,
+            InvalidArgument,
+            reason = "wrong_network",
+            "{:?} or {:?} is not of {network:?}",
+            self.address.network,
+            self.asset
+        );
+        let tips = self.chain.tips().await?;
+        let requested_from = match self.start {
+            Birthday::Fresh => tips.position,
+            Birthday::At(position) => position,
+        };
+        ensure!(
+            requested_from <= tips.position,
+            InvalidArgument,
+            reason = "invalid_start",
+            "start {requested_from} is above the tip {}: start at it or below",
+            tips.position
+        );
+        let confirmations = self.chain.confirmations();
+        let birthday = match self.chain.line() {
+            line @ Line::Depth(depth) if !self.settles => {
+                let earliest = line.at(tips, confirmations);
+                ensure!(
+                    requested_from >= earliest,
+                    InvalidArgument,
+                    reason = "invalid_start",
+                    "start {requested_from} is more than this network's max_depth \
                          of {depth} positions below the tip: start at {earliest} or later"
-                    );
-                    requested_from
-                }
-                line => line.at(tips, confirmations).saturating_sub(1),
-            };
-            Ok(WalletIndex {
-                address: self.address.clone(),
-                asset: self.asset.clone(),
-                requested_from,
-                birthday,
-                progress: Progress::default(),
-            })
+                );
+                requested_from
+            }
+            line => line.at(tips, confirmations).saturating_sub(1),
+        };
+        Ok(WalletIndex {
+            address: self.address.clone(),
+            asset: self.asset.clone(),
+            requested_from,
+            birthday,
+            progress: Progress::default(),
         })
     }
 }
 
 /// Where wallet indexes are kept.
+#[async_trait::async_trait]
 pub trait WalletIndexStore: Send + Sync {
     /// Keeps the index `index` becomes; one already kept keeps its birthday
     /// and progress.
@@ -176,14 +177,14 @@ pub trait WalletIndexStore: Send + Sync {
     /// # Errors
     ///
     /// When the chain refuses the target, or the store cannot write.
-    fn insert<'a>(&'a self, index: &'a dyn IntoIndex<WalletIndex>) -> Future<'a, Result<()>>;
+    async fn insert(&self, index: &dyn IntoIndex<WalletIndex>) -> Result<()>;
 
     /// Every index of `network`, whatever its state.
     ///
     /// # Errors
     ///
     /// When the store cannot read.
-    fn find_all<'a>(&'a self, network: &'a Network) -> Future<'a, Result<Vec<WalletIndex>>>;
+    async fn find_all(&self, network: &Network) -> Result<Vec<WalletIndex>>;
 
     /// The lowest [`Indexed::next`] of `network`'s [`IndexState::Indexing`]
     /// indexes at or above `from` and at or below `through`; with `None`,
@@ -193,13 +194,13 @@ pub trait WalletIndexStore: Send + Sync {
     /// # Errors
     ///
     /// When the store cannot read.
-    fn find_next<'a>(
-        &'a self,
-        network: &'a Network,
+    async fn find_next(
+        &self,
+        network: &Network,
         from: u64,
         through: Option<u64>,
-    ) -> Future<'a, Result<Option<u64>>> {
-        Box::pin(async move { Ok(lowest_next(&self.find_all(network).await?, from, through)) })
+    ) -> Result<Option<u64>> {
+        Ok(lowest_next(&self.find_all(network).await?, from, through))
     }
 
     /// `network`'s [`IndexState::Indexing`] indexes whose [`Indexed::next`]
@@ -209,13 +210,13 @@ pub trait WalletIndexStore: Send + Sync {
     /// # Errors
     ///
     /// When the store cannot read.
-    fn find_behind<'a>(
-        &'a self,
-        network: &'a Network,
+    async fn find_behind(
+        &self,
+        network: &Network,
         below: u64,
         limit: usize,
-    ) -> Future<'a, Result<Vec<WalletIndex>>> {
-        Box::pin(async move { Ok(behind(self.find_all(network).await?, below, limit)) })
+    ) -> Result<Vec<WalletIndex>> {
+        Ok(behind(self.find_all(network).await?, below, limit))
     }
 
     /// Moves the birthday of `index` to `start`, only while it has not
@@ -224,19 +225,19 @@ pub trait WalletIndexStore: Send + Sync {
     /// # Errors
     ///
     /// When the store cannot write.
-    fn move_start<'a>(&'a self, index: &'a WalletIndex, start: u64) -> Future<'a, Result<()>>;
+    async fn move_start(&self, index: &WalletIndex, start: u64) -> Result<()>;
 
     /// Sets the state of `index`, and its reason (`None` clears it).
     ///
     /// # Errors
     ///
     /// When the store cannot write.
-    fn set_state<'a>(
-        &'a self,
-        index: &'a WalletIndex,
+    async fn set_state(
+        &self,
+        index: &WalletIndex,
         state: IndexState,
-        reason: Option<&'a str>,
-    ) -> Future<'a, Result<()>>;
+        reason: Option<&str>,
+    ) -> Result<()>;
 
     /// Settles `index` at `holding`, what the chain says it holds at a
     /// final position `S` (`holding.position`), in one write, no block
@@ -249,11 +250,7 @@ pub trait WalletIndexStore: Send + Sync {
     /// # Errors
     ///
     /// When the store cannot read or write.
-    fn settle<'a>(
-        &'a self,
-        index: &'a WalletIndex,
-        holding: &'a Holding,
-    ) -> Future<'a, Result<bool>>;
+    async fn settle(&self, index: &WalletIndex, holding: &Holding) -> Result<bool>;
 
     /// Restarts `index` at `birthday`, the jump line it fell below, in one
     /// write: its birthday there, `indexed_at` unset, indexing; its
@@ -265,7 +262,7 @@ pub trait WalletIndexStore: Send + Sync {
     /// # Errors
     ///
     /// When the store cannot write.
-    fn restart<'a>(&'a self, index: &'a WalletIndex, birthday: u64) -> Future<'a, Result<()>>;
+    async fn restart(&self, index: &WalletIndex, birthday: u64) -> Result<()>;
 }
 
 /// The wallet indexes of one network, as one part of its
@@ -318,9 +315,10 @@ impl Networked for WalletIndexer {
     }
 }
 
+#[async_trait::async_trait]
 impl Indexes for WalletIndexer {
-    fn next<'a>(&'a self, from: u64, through: Option<u64>) -> Future<'a, Result<Option<u64>>> {
-        self.store.find_next(self.network(), from, through)
+    async fn next(&self, from: u64, through: Option<u64>) -> Result<Option<u64>> {
+        self.store.find_next(self.network(), from, through).await
     }
 
     /// Closes the gaps of at most a few indexes whose next block is below
@@ -328,42 +326,38 @@ impl Indexes for WalletIndexer {
     /// one failing does not stop the others, and the first failure, naming
     /// its index, is the answer. Each runs in an `index.close` span
     /// (`wallet asset`).
-    fn close<'a>(&'a self, line: u64, confirmed: u64) -> Future<'a, Result<()>> {
-        Box::pin(async move {
-            let behind = self.store.find_behind(self.network(), line, CLOSES);
-            let mut failed = None;
-            for index in &behind.await? {
-                let (address, asset) = (&index.address.value, &index.asset.id);
-                let span = tracing::info_span!("index.close", wallet = %address, asset = %asset);
-                let closed = self.close_one(index, line, confirmed).instrument(span);
-                if let Err(error) = closed.await {
-                    failed.get_or_insert(error.context(format!("wallet index {address} {asset}")));
-                }
+    async fn close(&self, line: u64, confirmed: u64) -> Result<()> {
+        let behind = self.store.find_behind(self.network(), line, CLOSES);
+        let mut failed = None;
+        for index in &behind.await? {
+            let (address, asset) = (&index.address.value, &index.asset.id);
+            let span = tracing::info_span!("index.close", wallet = %address, asset = %asset);
+            let closed = self.close_one(index, line, confirmed).instrument(span);
+            if let Err(error) = closed.await {
+                failed.get_or_insert(error.context(format!("wallet index {address} {asset}")));
             }
-            failed.map_or(Ok(()), Err)
-        })
+        }
+        failed.map_or(Ok(()), Err)
     }
 
-    fn skip<'a>(&'a self, below: u64, start: u64) -> Future<'a, Result<Skipped>> {
-        Box::pin(async move {
-            let mut skipped = Skipped::default();
-            let behind = self.store.find_behind(self.network(), below, usize::MAX);
-            for index in &behind.await? {
-                let Some(position) = index.next() else {
-                    continue;
-                };
-                if index.progress.indexed_at.is_none() {
-                    self.store.move_start(index, start).await?;
-                    skipped.moved = true;
-                } else {
-                    let reason = NotServed { position }.to_string();
-                    let state = IndexState::NoData;
-                    self.store.set_state(index, state, Some(&reason)).await?;
-                    skipped.stopped = true;
-                }
+    async fn skip(&self, below: u64, start: u64) -> Result<Skipped> {
+        let mut skipped = Skipped::default();
+        let behind = self.store.find_behind(self.network(), below, usize::MAX);
+        for index in &behind.await? {
+            let Some(position) = index.next() else {
+                continue;
+            };
+            if index.progress.indexed_at.is_none() {
+                self.store.move_start(index, start).await?;
+                skipped.moved = true;
+            } else {
+                let reason = NotServed { position }.to_string();
+                let state = IndexState::NoData;
+                self.store.set_state(index, state, Some(&reason)).await?;
+                skipped.stopped = true;
             }
-            Ok(skipped)
-        })
+        }
+        Ok(skipped)
     }
 }
 

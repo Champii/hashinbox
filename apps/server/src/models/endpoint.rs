@@ -115,7 +115,7 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When a write fails.
-    pub(crate) async fn replace(
+    pub(crate) async fn upsert(
         conn: &mut Conn,
         network: &Network,
         endpoints: &RpcEndpoints,

@@ -1,3 +1,6 @@
+import base64
+import json
+import re
 from typing import Any
 
 import pytest
@@ -20,11 +23,28 @@ def test_signing_is_byte_identical(case: dict[str, Any]) -> None:
         subject=case["sub"],
         ttl=case["exp"] - case["iat"],
         issued_at=case["iat"],
+        jti=case["jti"],
     )
     assert session.token == case["token"]
     assert session.issuer == VECTORS["id"]
     assert session.subject == case["sub"]
     assert session.scopes == Scopes.parse(case["scopes"]).expand(DEPENDS)
+
+
+def _jti(session: Session) -> str:
+    payload = session.token.split(".")[1]
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    return str(claims["jti"])
+
+
+def test_a_session_gets_a_random_jti_or_the_one_given() -> None:
+    ids = [_jti(secret().issue()) for _ in range(3)]
+    assert all(re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{16}", id) for id in ids), ids
+    assert len(set(ids)) == 3
+    assert _jti(secret().issue(jti="Ac8Fz2Pq9WxLm4Rt")) == "Ac8Fz2Pq9WxLm4Rt"
+    for bad in ["Ac8Fz2Pq9WxLm4R", "Ac8Fz2Pq9WxLm4R0"]:
+        with pytest.raises(ValueError):
+            secret().issue(jti=bad)
 
 
 def test_a_server_made_token_parses() -> None:

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use crate::models::{Caller, NetworkAsset, Session, network_asset::NetworkAssetKind};
+use crate::models::{NetworkAsset, Session, network_asset::NetworkAssetKind};
 
 use crate::{api::AppState, models::Network, usecase::networks};
 use error::Error;
@@ -179,11 +179,11 @@ impl From<CreateRequest> for Network {
     tag = "networks"
 )]
 async fn create(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     request: Result<Json<CreateRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<NetworkResponse>), Error> {
-    scope::require!(caller, "com.hashinbox.networks");
+    scope::require!(session, "com.hashinbox.networks");
     let Json(request) = request?;
     let network = Network::from(request);
     network.validate()?;

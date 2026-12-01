@@ -6,6 +6,7 @@
 
 use crypto::mnemonic::Mnemonic;
 use dsql::Page;
+use error::ResultExt as _;
 use serde_json::{Value, json};
 
 use super::support::db::fresh;
@@ -39,14 +40,7 @@ async fn signs_in(db: &Db, credential: Credential) -> bool {
         scopes: None,
         ttl: None,
     };
-    let mut conn = db.conn().await.expect("a connection");
-    let Ok(claim) = sessions::claim(&mut conn, &login).await else {
-        return false;
-    };
-    let Ok(proven) = claim.check(&login).await else {
-        return false;
-    };
-    sessions::login(&mut conn, proven, login).await.is_ok()
+    sessions::login(db, login).await.is_ok()
 }
 
 /// The users kept and the `instance` setting.
@@ -54,7 +48,7 @@ async fn kept(db: &Db) -> (Option<user::User>, String, bool) {
     let mut conn = db.conn().await.expect("a connection");
     dsql::read(&mut conn, async |tx| {
         Ok::<_, error::Error>((
-            user::db::find_by_email(tx, EMAIL).await?,
+            user::db::get_by_email(tx, EMAIL).await.optional()?,
             setting::instance(tx).await?,
             setting::recovery_passphrase(tx).await?.is_some(),
         ))

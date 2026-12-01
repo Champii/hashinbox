@@ -13,6 +13,7 @@ openapi = ["dep:utoipa"]
 testing = ["base/testing"]
 
 [dependencies]
+async-trait.workspace = true
 error = { path = "../../packages/error" }
 base = { path = "../base" }
 serde = { workspace = true, features = ["derive"] }

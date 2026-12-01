@@ -3,7 +3,7 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-use crate::{Answer, Batch, BoxFuture, Client, Error, RawJson, Request, Statistics};
+use crate::{Answer, Batch, Client, Error, RawJson, Request, Statistics};
 
 /// A client whose nodes can be replaced while every holder keeps the same
 /// handle.
@@ -70,20 +70,21 @@ impl fmt::Debug for Swap {
     }
 }
 
+#[async_trait::async_trait]
 impl Client for Swap {
-    fn request<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<RawJson, Error>> {
+    async fn request(&self, request: Request) -> Result<RawJson, Error> {
         let transport = self.current();
-        Box::pin(async move { transport.request(request).await })
+        transport.request(request).await
     }
 
-    fn batch<'a>(&'a self, batch: Batch) -> BoxFuture<'a, Result<Vec<Answer>, Error>> {
+    async fn batch(&self, batch: Batch) -> Result<Vec<Answer>, Error> {
         let transport = self.current();
-        Box::pin(async move { transport.batch(batch).await })
+        transport.batch(batch).await
     }
 
-    fn broadcast<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<(), Error>> {
+    async fn broadcast(&self, request: Request) -> Result<(), Error> {
         let transport = self.current();
-        Box::pin(async move { transport.broadcast(request).await })
+        transport.broadcast(request).await
     }
 }
 

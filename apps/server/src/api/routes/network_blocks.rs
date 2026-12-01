@@ -19,8 +19,7 @@ use super::networks::NetworkPath;
 use crate::api::IndexParams;
 use crate::{
     api::AppState,
-    models::{Block, int},
-    usecase::networks,
+    models::{Block, block, int},
 };
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
@@ -68,8 +67,12 @@ async fn list(
     let Query(index) = index?;
     let page = index.page("blocks")?;
     let limit = page.limit;
+    let network = path.network();
+    // Not configured here: 404 (`unsupported`), not an empty page.
+    state.container.service(&network)?;
+    // Live, latest first.
     let blocks = dsql::with_conn(&state.db, async |c| {
-        networks::blocks_page(&state.container, c, path.network(), page).await
+        block::db::find_page(c, &network, page).await
     })
     .await?;
     Ok(Json(ListResponse {
@@ -124,10 +127,13 @@ async fn read(
 ) -> Result<Json<Block>, Error> {
     scope::require!(session, "com.hashinbox.networks:read");
     let (network, position) = path.at()?;
-    Ok(Json(
-        dsql::with_conn(&state.db, async |c| {
-            networks::block(c, network, position).await
-        })
-        .await?,
-    ))
+    let found = dsql::with_conn(&state.db, async |c| {
+        block::db::get_by_position(c, &network, position)
+            .await
+            .optional()
+    });
+    let found = found.await?;
+    Ok(Json(found.ok_or_else(|| {
+        Error::not_found("no live block is kept at this position")
+    })?))
 }

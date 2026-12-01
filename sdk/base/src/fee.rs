@@ -8,7 +8,7 @@ use std::{sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Address, Asset, Cache, Decimal, Future, Network, Networked, TransactionError};
+use crate::{Address, Asset, Cache, Decimal, Network, Networked, TransactionError};
 
 /// How fast a payment should land.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,13 +151,14 @@ impl Rule for Fee {
 
 /// The network's rate now. One per chain; its factory shares one,
 /// [`RateProviderCached`], with every builder and its estimator.
+#[async_trait::async_trait]
 pub trait RateProvider: Networked + Send + Sync {
     /// The rate now.
     ///
     /// # Errors
     ///
     /// The node's failure.
-    fn rate(&self) -> Future<'_, Result<Rate, TransactionError>>;
+    async fn rate(&self) -> Result<Rate, TransactionError>;
 }
 
 /// Any [`RateProvider`], its rate kept for a time to live, so the node is
@@ -184,10 +185,11 @@ impl Networked for RateProviderCached {
     }
 }
 
+#[async_trait::async_trait]
 impl RateProvider for RateProviderCached {
     /// Kept, else asked.
-    fn rate(&self) -> Future<'_, Result<Rate, TransactionError>> {
-        Box::pin(self.kept.get(|| self.inner.rate()))
+    async fn rate(&self) -> Result<Rate, TransactionError> {
+        self.kept.get(|| self.inner.rate()).await
     }
 }
 
@@ -197,6 +199,7 @@ impl RateProvider for RateProviderCached {
 /// A chain's wallet factory hands the same estimator to every builder it
 /// makes, and builders price their transactions only through it, so an
 /// estimate and the fee a builder pays agree.
+#[async_trait::async_trait]
 pub trait Estimator: Networked + Send + Sync {
     /// Worst-case native fee of `spends`, each everything its sender holds of
     /// its asset sent to its recipient: one transaction per sender on account
@@ -210,7 +213,7 @@ pub trait Estimator: Networked + Send + Sync {
     ///
     /// An asset the network does not send, an address of another network,
     /// or a node or store failure while refreshing.
-    fn estimate<'a>(&'a self, spends: &'a Spends) -> Future<'a, error::Result<Decimal>>;
+    async fn estimate(&self, spends: &Spends) -> error::Result<Decimal>;
 }
 
 /// One send an [`Estimator`] prices: who sends, which asset, and to whom.
@@ -284,6 +287,7 @@ impl<S: Into<Spend>> FromIterator<S> for Spends {
 /// costs less on chains where a first receipt creates the recipient's account
 /// (Ethereum, Tron) or balance (an ERC-20's, a Solana token account). Read
 /// once per estimate or signing.
+#[async_trait::async_trait]
 pub trait Holdings: Send + Sync {
     /// For each of `spends`, in order, whether its recipient, a wallet whose
     /// key is kept, holds its asset now; `false` without a recipient or when
@@ -292,7 +296,7 @@ pub trait Holdings: Send + Sync {
     /// # Errors
     ///
     /// A store failure.
-    fn holds<'a>(&'a self, spends: &'a Spends) -> Future<'a, error::Result<Vec<bool>>>;
+    async fn holds(&self, spends: &Spends) -> error::Result<Vec<bool>>;
 }
 
 /// [`Holdings`] that know of no holder: every send is priced as to a new
@@ -300,9 +304,10 @@ pub trait Holdings: Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoHoldings;
 
+#[async_trait::async_trait]
 impl Holdings for NoHoldings {
-    fn holds<'a>(&'a self, spends: &'a Spends) -> Future<'a, error::Result<Vec<bool>>> {
-        Box::pin(async { Ok(vec![false; spends.len()]) })
+    async fn holds(&self, spends: &Spends) -> error::Result<Vec<bool>> {
+        Ok(vec![false; spends.len()])
     }
 }
 
@@ -319,7 +324,7 @@ mod tests {
     use futures_executor::block_on;
 
     use super::{Fee, Level, Rate, RateProvider, RateProviderCached, Rule as _};
-    use crate::{Future, Network, Networked, TransactionError};
+    use crate::{Network, Networked, TransactionError};
 
     const fn rate(base: u128, tip: u128) -> Rate {
         Rate { base, tip }
@@ -391,10 +396,11 @@ mod tests {
         }
     }
 
+    #[async_trait::async_trait]
     impl RateProvider for Counting {
-        fn rate(&self) -> Future<'_, Result<Rate, TransactionError>> {
+        async fn rate(&self) -> Result<Rate, TransactionError> {
             let count = self.1.fetch_add(1, Ordering::Relaxed) + 1;
-            Box::pin(async move { Ok(rate(0, count.into())) })
+            Ok(rate(0, count.into()))
         }
     }
 

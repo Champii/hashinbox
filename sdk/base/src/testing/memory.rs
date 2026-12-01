@@ -8,8 +8,8 @@ use std::{
 use error::Result;
 
 use crate::{
-    Address, Addressed, BlockHeader, BlockStore, Blocks, Confirmed, Future, Holding, Holdings,
-    IndexState, Indexed, InputStore, Inputs, IntoIndex, Kept, Leg, Network, Storage, Transaction,
+    Address, Addressed, BlockHeader, BlockStore, Blocks, Confirmed, Holding, Holdings, IndexState,
+    Indexed, InputStore, Inputs, IntoIndex, Kept, Leg, Network, Storage, Transaction,
     TransactionIndex, TransactionIndexStore, TransactionState, WalletIndex, WalletIndexStore,
 };
 
@@ -125,13 +125,9 @@ fn rewound(indexed_at: Option<u64>, from: u64, start: u64) -> Option<u64> {
     }
 }
 
-/// Async `value`.
-fn ready<'a, T: Send + 'a>(value: T) -> Future<'a, Result<T>> {
-    Box::pin(async move { Ok(value) })
-}
-
+#[async_trait::async_trait]
 impl BlockStore for Memory {
-    fn insert<'a>(&'a self, run: &'a Blocks) -> Future<'a, Result<Kept>> {
+    async fn insert(&self, run: &Blocks) -> Result<Kept> {
         let mut state = self.state();
         let state = &mut *state;
         for block in run.iter() {
@@ -140,7 +136,7 @@ impl BlockStore for Memory {
             if let Some(held) = kept.get(&at.position)
                 && held.hash != at.hash
             {
-                return Box::pin(async { Err(error::Error::aborted("a kept block conflicts")) });
+                return Err(error::Error::aborted("a kept block conflicts"));
             }
         }
         for block in run.iter() {
@@ -165,17 +161,17 @@ impl BlockStore for Memory {
             let kept = state.blocks.entry(network.clone()).or_default();
             kept.insert(at.position, at.clone());
         }
-        ready(Kept::default())
+        Ok(Kept::default())
     }
 
-    fn find_last<'a>(&'a self, network: &'a Network) -> Future<'a, Result<Option<BlockHeader>>> {
+    async fn find_last(&self, network: &Network) -> Result<Option<BlockHeader>> {
         let state = self.state();
         let kept = state.blocks.get(network);
         let last = kept.and_then(|kept| kept.values().next_back().cloned());
-        ready(last)
+        Ok(last)
     }
 
-    fn delete<'a>(&'a self, network: &'a Network, from: u64) -> Future<'a, Result<()>> {
+    async fn delete(&self, network: &Network, from: u64) -> Result<()> {
         let mut state = self.state();
         if let Some(kept) = state.blocks.get_mut(network) {
             kept.retain(|position, _| *position < from);
@@ -196,152 +192,142 @@ impl BlockStore for Memory {
                 (index.found, index.reverted) = (None, false);
             }
         }
-        ready(())
+        Ok(())
     }
 }
 
+#[async_trait::async_trait]
 impl WalletIndexStore for Memory {
-    fn insert<'a>(&'a self, index: &'a dyn IntoIndex<WalletIndex>) -> Future<'a, Result<()>> {
-        Box::pin(async move {
-            let index = index.index().await?;
-            let mut state = self.state();
-            let indexes = &mut state.wallet_indexes;
-            let kept = indexes
-                .iter()
-                .any(|kept| kept.address == index.address && kept.asset == index.asset);
-            if !kept {
-                indexes.push(index);
-            }
-            Ok(())
-        })
+    async fn insert(&self, index: &dyn IntoIndex<WalletIndex>) -> Result<()> {
+        let index = index.index().await?;
+        let mut state = self.state();
+        let indexes = &mut state.wallet_indexes;
+        let kept = indexes
+            .iter()
+            .any(|kept| kept.address == index.address && kept.asset == index.asset);
+        if !kept {
+            indexes.push(index);
+        }
+        Ok(())
     }
 
-    fn find_all<'a>(&'a self, network: &'a Network) -> Future<'a, Result<Vec<WalletIndex>>> {
+    async fn find_all(&self, network: &Network) -> Result<Vec<WalletIndex>> {
         let state = self.state();
         let all = state.wallet_indexes.iter();
         let of = all.filter(|index| index.address.network == *network);
-        ready(of.cloned().collect())
+        Ok(of.cloned().collect())
     }
 
-    fn move_start<'a>(&'a self, index: &'a WalletIndex, start: u64) -> Future<'a, Result<()>> {
+    async fn move_start(&self, index: &WalletIndex, start: u64) -> Result<()> {
         self.wallet(index, |kept| {
             if kept.progress.indexed_at.is_none() {
                 kept.birthday = start;
             }
         });
-        ready(())
+        Ok(())
     }
 
-    fn set_state<'a>(
-        &'a self,
-        index: &'a WalletIndex,
+    async fn set_state(
+        &self,
+        index: &WalletIndex,
         state: IndexState,
-        reason: Option<&'a str>,
-    ) -> Future<'a, Result<()>> {
+        reason: Option<&str>,
+    ) -> Result<()> {
         self.wallet(index, |kept| {
             kept.progress.state = state;
             kept.progress.reason = reason.map(str::to_owned);
         });
-        ready(())
+        Ok(())
     }
 
     /// Continues `index` from the position after `holding`'s.
-    fn settle<'a>(
-        &'a self,
-        index: &'a WalletIndex,
-        holding: &'a Holding,
-    ) -> Future<'a, Result<bool>> {
+    async fn settle(&self, index: &WalletIndex, holding: &Holding) -> Result<bool> {
         self.wallet(index, |kept| {
             kept.progress.indexed_at = Some(holding.position)
         });
-        ready(true)
+        Ok(true)
     }
 
-    fn restart<'a>(&'a self, index: &'a WalletIndex, birthday: u64) -> Future<'a, Result<()>> {
+    async fn restart(&self, index: &WalletIndex, birthday: u64) -> Result<()> {
         self.wallet(index, |kept| {
             kept.birthday = birthday;
             kept.progress = crate::Progress::default();
         });
-        ready(())
+        Ok(())
     }
 }
 
+#[async_trait::async_trait]
 impl TransactionIndexStore for Memory {
-    fn insert<'a>(&'a self, index: &'a dyn IntoIndex<TransactionIndex>) -> Future<'a, Result<()>> {
-        Box::pin(async move {
-            let index = index.index().await?;
-            let mut state = self.state();
-            let indexes = &mut state.transaction_indexes;
-            if !indexes
-                .iter()
-                .any(|kept| kept.transaction == index.transaction)
-            {
-                indexes.push(index);
-            }
-            Ok(())
-        })
+    async fn insert(&self, index: &dyn IntoIndex<TransactionIndex>) -> Result<()> {
+        let index = index.index().await?;
+        let mut state = self.state();
+        let indexes = &mut state.transaction_indexes;
+        if !indexes
+            .iter()
+            .any(|kept| kept.transaction == index.transaction)
+        {
+            indexes.push(index);
+        }
+        Ok(())
     }
 
-    fn find_all<'a>(&'a self, network: &'a Network) -> Future<'a, Result<Vec<TransactionIndex>>> {
+    async fn find_all(&self, network: &Network) -> Result<Vec<TransactionIndex>> {
         let state = self.state();
         let all = state.transaction_indexes.iter();
         let of = all.filter(|index| index.transaction.network == *network);
-        ready(of.cloned().collect())
+        Ok(of.cloned().collect())
     }
 
-    fn move_start<'a>(&'a self, index: &'a TransactionIndex, start: u64) -> Future<'a, Result<()>> {
+    async fn move_start(&self, index: &TransactionIndex, start: u64) -> Result<()> {
         self.transaction(index, |kept| {
             if kept.progress.indexed_at.is_none() {
                 kept.broadcasted_at = start;
             }
         });
-        ready(())
+        Ok(())
     }
 
-    fn set_state<'a>(
-        &'a self,
-        index: &'a TransactionIndex,
+    async fn set_state(
+        &self,
+        index: &TransactionIndex,
         state: IndexState,
-        reason: Option<&'a str>,
-    ) -> Future<'a, Result<()>> {
+        reason: Option<&str>,
+    ) -> Result<()> {
         self.transaction(index, |kept| {
             kept.progress.state = state;
             kept.progress.reason = reason.map(str::to_owned);
         });
-        ready(())
+        Ok(())
     }
 
-    fn settle<'a>(
-        &'a self,
-        index: &'a TransactionIndex,
-        confirmed: &'a Confirmed,
-    ) -> Future<'a, Result<()>> {
+    async fn settle(&self, index: &TransactionIndex, confirmed: &Confirmed) -> Result<()> {
         self.transaction(index, |kept| {
             kept.progress.indexed_at = Some(confirmed.position);
             if confirmed.found.is_some() {
                 (kept.found, kept.reverted) = (confirmed.found, confirmed.reverted);
             }
         });
-        ready(())
+        Ok(())
     }
 
-    fn give_up<'a>(&'a self, index: &'a TransactionIndex) -> Future<'a, Result<()>> {
+    async fn give_up(&self, index: &TransactionIndex) -> Result<()> {
         self.transaction(index, |kept| kept.progress.state = IndexState::NoData);
         let id = &index.transaction;
         self.state().sent.retain(|sent| sent.id != *id);
-        ready(())
+        Ok(())
     }
 
-    fn delete<'a>(&'a self, index: &'a TransactionIndex) -> Future<'a, Result<()>> {
+    async fn delete(&self, index: &TransactionIndex) -> Result<()> {
         let id = &index.transaction;
         let mut state = self.state();
         state
             .transaction_indexes
             .retain(|kept| kept.transaction != *id);
-        ready(())
+        Ok(())
     }
 
-    fn find_sent<'a>(&'a self, sender: &'a Address) -> Future<'a, Result<Vec<Transaction>>> {
+    async fn find_sent(&self, sender: &Address) -> Result<Vec<Transaction>> {
         let pays = |leg: &Leg| {
             matches!(
                 leg,
@@ -350,18 +336,19 @@ impl TransactionIndexStore for Memory {
         };
         let state = self.state();
         let sent = state.sent.iter().filter(|sent| sent.legs.iter().any(pays));
-        ready(sent.cloned().collect())
+        Ok(sent.cloned().collect())
     }
 }
 
+#[async_trait::async_trait]
 impl InputStore for Memory {
-    fn find_unspent<'a>(&'a self, addresses: &'a [Address]) -> Future<'a, Result<Inputs>> {
+    async fn find_unspent(&self, addresses: &[Address]) -> Result<Inputs> {
         let state = self.state();
         let of = state
             .unspent
             .iter()
             .filter(|input| addresses.contains(&input.address));
-        ready(of.cloned().collect::<Vec<_>>().into())
+        Ok(of.cloned().collect::<Vec<_>>().into())
     }
 }
 

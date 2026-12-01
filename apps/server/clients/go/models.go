@@ -138,8 +138,7 @@ type CreateKeyRequest struct {
 }
 
 // CreateSessionRequest is `POST /v1/session` body: `email` and `password` or `passphrase` (and
-// the `X-Totp` header) log in; with `Authorization: Bearer his/…`, the key's session,
-// for `sub`.
+// the `X-Totp` header) log in.
 type CreateSessionRequest struct {
 	// A login: the user's email.
 	Email *string `json:"email,omitempty"`
@@ -148,13 +147,10 @@ type CreateSessionRequest struct {
 	Passphrase *string `json:"passphrase,omitempty"`
 	// A login: the user's password; or `passphrase`, not both.
 	Password *string `json:"password,omitempty"`
-	// Fewer scopes than the issuer's, packed
-	// (`{"com.hashinbox": ["wallets[x]:read"]}`); the issuer's when
+	// Fewer scopes than the user's, packed
+	// (`{"com.hashinbox": ["wallets[x]:read"]}`); the user's when
 	// absent.
 	Scopes map[string]ScopeGroup `json:"scopes,omitempty"`
-	// A key's session: who it is for (a customer); logged, grants
-	// nothing.
-	Sub *string `json:"sub,omitempty"`
 	// Seconds it lasts, 1 or more; 43200 when absent.
 	TTL *int64 `json:"ttl,omitempty"`
 }
@@ -208,9 +204,9 @@ type CreateWalletRequest struct {
 type CreatedKey struct {
 	// The key.
 	Key UserKey `json:"key"`
-	// `his/…`: its secret, never shown again. A bearer token as it is, and
-	// the HS256 key, as it is, of the sessions the key signs (`kid` and
-	// `iss`: the key's id).
+	// `his/…`: its secret, never shown again. Never a bearer token: the
+	// HS256 key, as it is, of the sessions the key signs (`kid` and `iss`:
+	// the key's id).
 	Secret string `json:"secret"`
 }
 
@@ -583,17 +579,6 @@ type LogTargets struct {
 	Targets []string `json:"targets"`
 }
 
-// Market is one `market` row.
-type Market struct {
-	// Whether it is asked for quotes.
-	Feed bool `json:"feed"`
-	// Its implementation: `binance`, `kraken`, `coinbase`, `bitstamp` or
-	// `coingecko`.
-	Name string `json:"name"`
-	// Unix ms it was last changed.
-	UpdatedAt int64 `json:"updated_at"`
-}
-
 // MarketCandle1h is one `market_candle_1h` row: open, high, low and close are exact decimal
 // USD.
 type MarketCandle1h struct {
@@ -627,7 +612,7 @@ type MarketList struct {
 	Prices map[string]string `json:"prices"`
 }
 
-// MarketListing is A market and when it last answered.
+// MarketListing is A market and when its last quote answered.
 type MarketListing struct {
 	// Whether it is asked for quotes.
 	Feed bool `json:"feed"`
@@ -841,21 +826,6 @@ type NewNetwork struct {
 	Testnet bool `json:"testnet"`
 }
 
-// Recovery is `GET /v1/recovery`: whether a passphrase is set, never its words.
-type Recovery struct {
-	// When it was created (Unix ms); absent when none is set.
-	CreatedAt *int64 `json:"created_at,omitempty"`
-	// Whether a passphrase is set.
-	Set bool `json:"set"`
-}
-
-// RecoveryCreated is `POST /v1/recovery`: the words, shown this once.
-type RecoveryCreated struct {
-	// 12 BIP39 English words, space-separated. Only their hash is kept:
-	// they are never shown again.
-	Passphrase string `json:"passphrase"`
-}
-
 // Report is the health of every indexed network.
 type Report struct {
 	// Every indexed network.
@@ -1031,6 +1001,8 @@ type SecretSetting struct {
 	Key string `json:"key"`
 	// Whether it has been set.
 	Set bool `json:"set"`
+	// When it was last set (Unix ms); absent when not set.
+	UpdatedAt *int64 `json:"updated_at,omitempty"`
 }
 
 // Send is `POST /v1/wallets/{id}/transactions` body: one payment from the path's
@@ -1070,7 +1042,7 @@ type SessionRead struct {
 	// How its login proved who it is (`pwd` or `passphrase`, then `otp`);
 	// empty for a key's.
 	Amr []Amr `json:"amr"`
-	// Unix seconds; a key's bearer secret: now.
+	// Unix seconds.
 	ExpiresAt int64 `json:"expires_at"`
 	// Unix seconds.
 	IssuedAt int64 `json:"issued_at"`
@@ -1454,7 +1426,7 @@ type Version struct {
 
 // Wallet is one wallet, as the API shows it: an address, whether its key is kept,
 // its tags, and its indexes (each with its balances, progress and legs;
-// read by [`db::find`] and [`db::find_page`], empty from the other
+// read by [`db::get`] and [`db::find_page`], empty from the other
 // reads). The key (`curve`, `secret`) is never serialized, and the API
 // reads leave it out. No `Debug`: it may hold the key.
 type Wallet struct {
@@ -1541,6 +1513,7 @@ type WalletList struct {
 
 // WriteSettingRequest is `PUT /v1/settings/{key}` body.
 type WriteSettingRequest struct {
-	// Its new value: JSON of the setting's type.
+	// Its new value: JSON of the setting's type; `null`, where the type
+	// takes it, back to its default.
 	Value jsonValue `json:"value"`
 }

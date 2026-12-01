@@ -12,9 +12,7 @@ use tracing::Instrument as _;
 use error::{Result, ensure};
 
 use super::{CLOSES, IndexState, Indexed, IntoIndex, Progress, Skipped, behind, lowest_next};
-use crate::{
-    Address, Chained, Future, Indexes, Network, Networked, NotServed, Transaction, TransactionId,
-};
+use crate::{Address, Chained, Indexes, Network, Networked, NotServed, Transaction, TransactionId};
 
 /// How far the blocks after a transaction's broadcast have been read for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,10 +133,11 @@ impl Indexed for TransactionIndex {
 }
 
 /// A finished index is its own target.
+#[async_trait::async_trait]
 impl IntoIndex<Self> for TransactionIndex {
-    fn index(&self) -> Future<'_, Result<Self>> {
+    async fn index(&self) -> Result<Self> {
         let index = self.clone();
-        Box::pin(async move { Ok(index) })
+        Ok(index)
     }
 }
 
@@ -177,26 +176,25 @@ impl TransactionIndexTarget {
 
 /// `broadcasted_at` is the produced tip now: it is made just before the
 /// broadcast.
+#[async_trait::async_trait]
 impl IntoIndex<TransactionIndex> for TransactionIndexTarget {
-    fn index(&self) -> Future<'_, Result<TransactionIndex>> {
-        Box::pin(async move {
-            let network = self.chain.network();
-            ensure!(
-                self.transaction.network == *network,
-                InvalidArgument,
-                reason = "wrong_network",
-                "{:?} is not of {network:?}",
-                self.transaction
-            );
-            Ok(TransactionIndex {
-                transaction: self.transaction.clone(),
-                broadcasted_at: self.chain.tips().await?.position,
-                expires_height: self.expires_height,
-                found: None,
-                reverted: false,
-                progress: Progress::default(),
-                confirmed: None,
-            })
+    async fn index(&self) -> Result<TransactionIndex> {
+        let network = self.chain.network();
+        ensure!(
+            self.transaction.network == *network,
+            InvalidArgument,
+            reason = "wrong_network",
+            "{:?} is not of {network:?}",
+            self.transaction
+        );
+        Ok(TransactionIndex {
+            transaction: self.transaction.clone(),
+            broadcasted_at: self.chain.tips().await?.position,
+            expires_height: self.expires_height,
+            found: None,
+            reverted: false,
+            progress: Progress::default(),
+            confirmed: None,
         })
     }
 }
@@ -216,6 +214,7 @@ pub struct Confirmed {
 
 /// A chain that can tell whether a transaction was mined, by its id:
 /// optional, a [`Service`](crate::Service) may lack it.
+#[async_trait::async_trait]
 pub trait Confirmer: Networked + Send + Sync {
     /// Whether transaction `id` was mined, judged at a final block at or
     /// after `at`. `None`: the chain has not finalized `at` yet.
@@ -223,28 +222,25 @@ pub trait Confirmer: Networked + Send + Sync {
     /// # Errors
     ///
     /// When the node cannot answer.
-    fn confirm<'a>(
-        &'a self,
-        id: &'a TransactionId,
-        at: u64,
-    ) -> Future<'a, Result<Option<Confirmed>>>;
+    async fn confirm(&self, id: &TransactionId, at: u64) -> Result<Option<Confirmed>>;
 }
 
 /// Where transaction indexes are kept.
+#[async_trait::async_trait]
 pub trait TransactionIndexStore: Send + Sync {
     /// Keeps the index `index` becomes; one already kept stays as it is.
     ///
     /// # Errors
     ///
     /// When the chain cannot answer, or the store cannot write.
-    fn insert<'a>(&'a self, index: &'a dyn IntoIndex<TransactionIndex>) -> Future<'a, Result<()>>;
+    async fn insert(&self, index: &dyn IntoIndex<TransactionIndex>) -> Result<()>;
 
     /// Every index of `network`, whatever its state.
     ///
     /// # Errors
     ///
     /// When the store cannot read.
-    fn find_all<'a>(&'a self, network: &'a Network) -> Future<'a, Result<Vec<TransactionIndex>>>;
+    async fn find_all(&self, network: &Network) -> Result<Vec<TransactionIndex>>;
 
     /// The lowest [`Indexed::next`] of `network`'s [`IndexState::Indexing`]
     /// indexes at or above `from` and at or below `through`; with `None`,
@@ -253,13 +249,13 @@ pub trait TransactionIndexStore: Send + Sync {
     /// # Errors
     ///
     /// When the store cannot read.
-    fn find_next<'a>(
-        &'a self,
-        network: &'a Network,
+    async fn find_next(
+        &self,
+        network: &Network,
         from: u64,
         through: Option<u64>,
-    ) -> Future<'a, Result<Option<u64>>> {
-        Box::pin(async move { Ok(lowest_next(&self.find_all(network).await?, from, through)) })
+    ) -> Result<Option<u64>> {
+        Ok(lowest_next(&self.find_all(network).await?, from, through))
     }
 
     /// `network`'s [`IndexState::Indexing`] indexes whose [`Indexed::next`]
@@ -269,13 +265,13 @@ pub trait TransactionIndexStore: Send + Sync {
     /// # Errors
     ///
     /// When the store cannot read.
-    fn find_behind<'a>(
-        &'a self,
-        network: &'a Network,
+    async fn find_behind(
+        &self,
+        network: &Network,
         below: u64,
         limit: usize,
-    ) -> Future<'a, Result<Vec<TransactionIndex>>> {
-        Box::pin(async move { Ok(behind(self.find_all(network).await?, below, limit)) })
+    ) -> Result<Vec<TransactionIndex>> {
+        Ok(behind(self.find_all(network).await?, below, limit))
     }
 
     /// Moves the `broadcasted_at` of `index` to `start`, only while it has
@@ -284,19 +280,19 @@ pub trait TransactionIndexStore: Send + Sync {
     /// # Errors
     ///
     /// When the store cannot write.
-    fn move_start<'a>(&'a self, index: &'a TransactionIndex, start: u64) -> Future<'a, Result<()>>;
+    async fn move_start(&self, index: &TransactionIndex, start: u64) -> Result<()>;
 
     /// Sets the state of `index`, and its reason (`None` clears it).
     ///
     /// # Errors
     ///
     /// When the store cannot write.
-    fn set_state<'a>(
-        &'a self,
-        index: &'a TransactionIndex,
+    async fn set_state(
+        &self,
+        index: &TransactionIndex,
         state: IndexState,
-        reason: Option<&'a str>,
-    ) -> Future<'a, Result<()>>;
+        reason: Option<&str>,
+    ) -> Result<()>;
 
     /// Settles `index` as the chain's [`Confirmer`] judged it (`confirmed`),
     /// in one write, no block kept: read through `confirmed.position`, the
@@ -306,11 +302,7 @@ pub trait TransactionIndexStore: Send + Sync {
     /// # Errors
     ///
     /// When the store cannot write.
-    fn settle<'a>(
-        &'a self,
-        index: &'a TransactionIndex,
-        confirmed: &'a Confirmed,
-    ) -> Future<'a, Result<()>>;
+    async fn settle(&self, index: &TransactionIndex, confirmed: &Confirmed) -> Result<()>;
 
     /// Gives `index` up, in one write: [`IndexState::NoData`], and its
     /// transaction forgotten while pending (`jump`), as a wallet's jump
@@ -319,14 +311,14 @@ pub trait TransactionIndexStore: Send + Sync {
     /// # Errors
     ///
     /// When the store cannot write.
-    fn give_up<'a>(&'a self, index: &'a TransactionIndex) -> Future<'a, Result<()>>;
+    async fn give_up(&self, index: &TransactionIndex) -> Result<()>;
 
     /// Forgets `index`: its sender is done with it.
     ///
     /// # Errors
     ///
     /// When the store cannot write.
-    fn delete<'a>(&'a self, index: &'a TransactionIndex) -> Future<'a, Result<()>>;
+    async fn delete(&self, index: &TransactionIndex) -> Result<()>;
 
     /// The transactions in flight that `sender` pays (a spent, burned or
     /// fee leg), as signed: an Ethereum sender's next nonce follows them,
@@ -335,7 +327,7 @@ pub trait TransactionIndexStore: Send + Sync {
     /// # Errors
     ///
     /// When the store cannot read.
-    fn find_sent<'a>(&'a self, sender: &'a Address) -> Future<'a, Result<Vec<Transaction>>>;
+    async fn find_sent(&self, sender: &Address) -> Result<Vec<Transaction>>;
 }
 
 /// A [`TransactionIndexStore`] that keeps nothing: nothing watched, nothing
@@ -343,42 +335,38 @@ pub trait TransactionIndexStore: Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoTransactionIndexes;
 
+#[async_trait::async_trait]
 impl TransactionIndexStore for NoTransactionIndexes {
-    fn insert<'a>(&'a self, _: &'a dyn IntoIndex<TransactionIndex>) -> Future<'a, Result<()>> {
-        Box::pin(async { Ok(()) })
+    async fn insert(&self, _: &dyn IntoIndex<TransactionIndex>) -> Result<()> {
+        Ok(())
     }
 
-    fn find_all<'a>(&'a self, _: &'a Network) -> Future<'a, Result<Vec<TransactionIndex>>> {
-        Box::pin(async { Ok(Vec::new()) })
+    async fn find_all(&self, _: &Network) -> Result<Vec<TransactionIndex>> {
+        Ok(Vec::new())
     }
 
-    fn move_start<'a>(&'a self, _: &'a TransactionIndex, _: u64) -> Future<'a, Result<()>> {
-        Box::pin(async { Ok(()) })
+    async fn move_start(&self, _: &TransactionIndex, _: u64) -> Result<()> {
+        Ok(())
     }
 
-    fn set_state<'a>(
-        &'a self,
-        _: &'a TransactionIndex,
-        _: IndexState,
-        _: Option<&'a str>,
-    ) -> Future<'a, Result<()>> {
-        Box::pin(async { Ok(()) })
+    async fn set_state(&self, _: &TransactionIndex, _: IndexState, _: Option<&str>) -> Result<()> {
+        Ok(())
     }
 
-    fn settle<'a>(&'a self, _: &'a TransactionIndex, _: &'a Confirmed) -> Future<'a, Result<()>> {
-        Box::pin(async { Ok(()) })
+    async fn settle(&self, _: &TransactionIndex, _: &Confirmed) -> Result<()> {
+        Ok(())
     }
 
-    fn give_up<'a>(&'a self, _: &'a TransactionIndex) -> Future<'a, Result<()>> {
-        Box::pin(async { Ok(()) })
+    async fn give_up(&self, _: &TransactionIndex) -> Result<()> {
+        Ok(())
     }
 
-    fn delete<'a>(&'a self, _: &'a TransactionIndex) -> Future<'a, Result<()>> {
-        Box::pin(async { Ok(()) })
+    async fn delete(&self, _: &TransactionIndex) -> Result<()> {
+        Ok(())
     }
 
-    fn find_sent<'a>(&'a self, _: &'a Address) -> Future<'a, Result<Vec<Transaction>>> {
-        Box::pin(async { Ok(Vec::new()) })
+    async fn find_sent(&self, _: &Address) -> Result<Vec<Transaction>> {
+        Ok(Vec::new())
     }
 }
 
@@ -429,50 +417,47 @@ impl Networked for TransactionIndexer {
     }
 }
 
+#[async_trait::async_trait]
 impl Indexes for TransactionIndexer {
-    fn next<'a>(&'a self, from: u64, through: Option<u64>) -> Future<'a, Result<Option<u64>>> {
-        self.store.find_next(self.network(), from, through)
+    async fn next(&self, from: u64, through: Option<u64>) -> Result<Option<u64>> {
+        self.store.find_next(self.network(), from, through).await
     }
 
     /// Closes the gaps of at most a few indexes whose next block is below
     /// `line` (`close_one`), at `confirmed`, the confirmed position;
     /// one failing does not stop the others, and the first failure is the
     /// answer. Each runs in an `index.close` span (`txid`).
-    fn close<'a>(&'a self, line: u64, confirmed: u64) -> Future<'a, Result<()>> {
-        Box::pin(async move {
-            let behind = self.store.find_behind(self.network(), line, CLOSES);
-            let mut failed = None;
-            for index in &behind.await? {
-                let txid = &index.transaction.id;
-                let span = tracing::info_span!("index.close", txid = %txid);
-                if let Err(error) = self.close_one(index, confirmed).instrument(span).await {
-                    failed.get_or_insert(error);
-                }
+    async fn close(&self, line: u64, confirmed: u64) -> Result<()> {
+        let behind = self.store.find_behind(self.network(), line, CLOSES);
+        let mut failed = None;
+        for index in &behind.await? {
+            let txid = &index.transaction.id;
+            let span = tracing::info_span!("index.close", txid = %txid);
+            if let Err(error) = self.close_one(index, confirmed).instrument(span).await {
+                failed.get_or_insert(error);
             }
-            failed.map_or(Ok(()), Err)
-        })
+        }
+        failed.map_or(Ok(()), Err)
     }
 
-    fn skip<'a>(&'a self, below: u64, start: u64) -> Future<'a, Result<Skipped>> {
-        Box::pin(async move {
-            let mut skipped = Skipped::default();
-            let behind = self.store.find_behind(self.network(), below, usize::MAX);
-            for index in &behind.await? {
-                let Some(position) = index.next() else {
-                    continue;
-                };
-                if index.progress.indexed_at.is_none() {
-                    self.store.move_start(index, start).await?;
-                    skipped.moved = true;
-                } else {
-                    let reason = NotServed { position }.to_string();
-                    let state = IndexState::NoData;
-                    self.store.set_state(index, state, Some(&reason)).await?;
-                    skipped.stopped = true;
-                }
+    async fn skip(&self, below: u64, start: u64) -> Result<Skipped> {
+        let mut skipped = Skipped::default();
+        let behind = self.store.find_behind(self.network(), below, usize::MAX);
+        for index in &behind.await? {
+            let Some(position) = index.next() else {
+                continue;
+            };
+            if index.progress.indexed_at.is_none() {
+                self.store.move_start(index, start).await?;
+                skipped.moved = true;
+            } else {
+                let reason = NotServed { position }.to_string();
+                let state = IndexState::NoData;
+                self.store.set_state(index, state, Some(&reason)).await?;
+                skipped.stopped = true;
             }
-            Ok(skipped)
-        })
+        }
+        Ok(skipped)
     }
 }
 

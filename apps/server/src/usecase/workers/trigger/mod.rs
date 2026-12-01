@@ -24,7 +24,7 @@ use std::{num::NonZeroUsize, sync::Arc, time::Instant};
 
 use ::trigger::{Decision, actions::Registry};
 use dsql::Conn;
-use error::ensure;
+use error::{ResultExt as _, ensure};
 use tasks::{Ack, Job, OnLock, Policy, Status, Topic, Worker};
 use tracing::Instrument as _;
 
@@ -94,32 +94,37 @@ impl Worker for Round {
             let service = self.container.service(&network)?;
             let fees = service.wallets.factory.fees();
             let now = tasks::now();
-            let mut conn = self.db.conn().await?;
-            // One read: the confirmed position, the triggers and every
-            // wallet read agree.
-            let decided = dsql::read(&mut conn, async |tx| {
-                let Some(confirmed) = network_index::db::find_confirmed(tx, &network).await? else {
-                    return Ok::<_, error::Error>(None);
-                };
-                let triggers = trigger::db::find_enabled(tx, &network).await?;
-                let round = ::trigger::Round::new(
-                    &self.actions,
-                    fees,
-                    &service.assets,
-                    network.clone(),
-                    uint(confirmed)?,
-                    now,
-                );
-                let mut store = Sqlite::new(tx, network.clone(), confirmed);
-                Ok(Some(round.run(&mut store, triggers).await))
+            // One read: the confirmed position and the triggers; the
+            // connection goes back before the round prices with nodes.
+            let read = dsql::with_conn(&self.db, async |c| {
+                dsql::read(c, async |tx| {
+                    let Some(confirmed) = network_index::db::get_confirmed(tx, &network)
+                        .await
+                        .optional()?
+                    else {
+                        return Ok::<_, error::Error>(None);
+                    };
+                    let triggers = trigger::db::find_enabled(tx, &network).await?;
+                    Ok(Some((confirmed, triggers)))
+                })
+                .await
             });
-            let decided = decided.await?;
-            drop(conn);
-            let Some(decided) = decided else {
+            let Some((confirmed, triggers)) = read.await? else {
                 return Ok::<_, error::Error>(Ack::Idle);
             };
+            let round = ::trigger::Round::new(
+                &self.actions,
+                fees,
+                &service.assets,
+                network.clone(),
+                uint(confirmed)?,
+                now,
+            );
+            // Its wallet reads are pinned to `confirmed`, and the round's
+            // topic keeps the network's broadcasts out: no snapshot needed.
+            let mut store = Sqlite::new(self.db.clone(), network.clone(), confirmed);
+            let decided = round.run(&mut store, triggers).await;
             let (evaluated, mut fired, mut refused, mut wallets) = (decided.len(), 0, 0, 0);
-            let mut payments = Vec::new();
             for one in &decided {
                 let (trigger_id, stats) = (one.trigger.as_str(), one.last.stats);
                 wallets += stats.selected;
@@ -142,11 +147,6 @@ impl Worker for Round {
                     continue;
                 }
                 fired += 1;
-                let sends = one
-                    .effects
-                    .iter()
-                    .map(|job| (one.trigger.clone(), job.input.clone()));
-                payments.extend(sends);
             }
             // What every trigger saw, and every acting trigger's jobs and
             // run, in one write: all or none, so a rerun never decides again
@@ -154,11 +154,17 @@ impl Worker for Round {
             let jobs = if decided.is_empty() {
                 Vec::new()
             } else {
-                let mut conn = self.db.conn().await?;
-                dsql::begin(&mut conn, async |tx| save(tx, &job, now, &decided).await).await?
+                let save = async |c: &mut Conn| {
+                    dsql::begin(c, async |tx| save(tx, &job, now, &decided).await).await
+                };
+                dsql::with_conn(&self.db, save).await?
             };
-            for ((trigger_id, input), job_id) in payments.into_iter().zip(&jobs) {
-                let send = serde_json::from_value::<SendIntent>(input).ok();
+            let queued = decided.iter().zip(&jobs).flat_map(|(one, ids)| {
+                let effects = one.effects.iter().zip(ids);
+                effects.map(|(effect, id)| (one.trigger.as_str(), effect, *id))
+            });
+            for (trigger_id, effect, job_id) in queued {
+                let send = serde_json::from_value::<SendIntent>(effect.input.clone()).ok();
                 let (wallet, asset, amount) = send
                     .map(|send| (send.address, send.asset, send.amount))
                     .unwrap_or_default();
@@ -184,7 +190,7 @@ impl Worker for Round {
                     evaluated, fired, skipped, refused, wallets, ms
                 );
             }
-            if jobs.is_empty() {
+            if jobs.iter().all(Vec::is_empty) {
                 return Ok::<_, error::Error>(Ack::Idle);
             }
             self.queue.notify();
@@ -195,7 +201,9 @@ impl Worker for Round {
 }
 
 /// Every trigger's last round, and each acting one's jobs and run, at
-/// `now`; the jobs' ids, in decision then effect order. The one write to
+/// `now`; each decision's job ids, in effect order. A trigger disabled or
+/// deleted since the round read it keeps nothing and queues nothing (no
+/// ids). The one write to
 /// the queue outside its store, allowed because the jobs are not unique:
 /// each is admitted. The `round` itself ends in the same write, fenced by
 /// its attempt: a crash before its ack never runs it again to decide
@@ -205,27 +213,28 @@ async fn save(
     round: &Job,
     now: u64,
     decided: &[Decision<Job>],
-) -> error::Result<Vec<i64>> {
+) -> error::Result<Vec<Vec<i64>>> {
     let now = int(now)?;
-    let mut queued = Vec::new();
+    let mut queued = Vec::with_capacity(decided.len());
     for one in decided {
-        trigger::db::set_last_round(conn, &one.trigger, &one.last).await?;
-        if one.effects.is_empty() {
+        let kept = trigger::db::update_last_round(conn, &one.trigger, &one.last).await?;
+        if kept == 0 || one.effects.is_empty() {
+            queued.push(Vec::new());
             continue;
         }
         let mut jobs = Vec::with_capacity(one.effects.len());
         for job in &one.effects {
             jobs.push(task::db::insert(conn, &Row::try_from(job)?, now).await?);
         }
-        queued.extend(&jobs);
         let run = TriggerRun {
             jobs: Json(jobs.iter().map(ToString::to_string).collect()),
             stats: Json(one.last.stats),
             ..TriggerRun::new(&one.trigger, now)
         };
         trigger_run::db::insert(conn, &run).await?;
+        queued.push(jobs);
     }
-    let status = if queued.is_empty() {
+    let status = if queued.iter().all(Vec::is_empty) {
         Status::Idle
     } else {
         Status::Done

@@ -12,13 +12,12 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use crate::models::Caller;
 use crate::models::Session;
 
 use super::networks::NetworkPath;
 use crate::{
     api::AppState,
-    models::{NetworkName, Route, Routes},
+    models::{NetworkName, Route, Routes, network},
     usecase::networks,
 };
 use error::Error;
@@ -60,10 +59,9 @@ async fn list(
 ) -> Result<Json<RoutesResponse>, Error> {
     scope::require!(session, "com.hashinbox.networks.routes:read");
     let network = path.network();
-    let routes = dsql::with_conn(&state.db, async |c| {
-        networks::routes(&state.container, c, &network).await
-    })
-    .await?;
+    // Each over its nodes in failover order.
+    let stored = dsql::with_conn(&state.db, async |c| network::db::get(c, &network).await);
+    let routes = stored.await?.routes;
     Ok(Json(RoutesResponse {
         routes,
         network: network.into(),
@@ -103,19 +101,17 @@ struct RoutesRequest {
     tag = "networks"
 )]
 async fn replace(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<NetworkPath>,
     request: Result<Json<RoutesRequest>, JsonRejection>,
 ) -> Result<Json<RoutesResponse>, Error> {
-    scope::require!(caller, "com.hashinbox.networks.routes");
+    scope::require!(session, "com.hashinbox.networks.routes");
     let Json(request) = request?;
     let routes = Routes::new(request.routes);
     routes.validate()?;
     let network = path.network();
-    let routes = dsql::with_conn(&state.db, async |c| {
-        networks::replace_routes(&state.container, c, &network, routes).await
-    });
+    let routes = networks::replace_routes(&state.container, &state.db, &network, routes);
     Ok(Json(RoutesResponse {
         routes: routes.await?,
         network: network.into(),

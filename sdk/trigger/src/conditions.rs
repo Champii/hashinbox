@@ -2,7 +2,7 @@
 //! [`Compare`] and [`Since`], and [`Logic`] (`all`/`any`/`not`) over any of
 //! them.
 
-use base::{Asset, Decimal, Future};
+use base::{Asset, Decimal};
 use error::{Error, Wrap as _, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 
@@ -13,10 +13,11 @@ use crate::{
 };
 
 /// Whether something holds about the wallets being evaluated.
+#[async_trait::async_trait]
 pub trait Condition: Send + Sync {
     /// Whether it holds. A term it cannot know (a sibling not fully indexed,
     /// no asset) is `false`; a read error stays an error.
-    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, error::Result<bool>>;
+    async fn holds(&self, on: &mut Context<'_>) -> error::Result<bool>;
 
     /// The rules it must keep to be stored.
     ///
@@ -122,30 +123,29 @@ impl<A: Amount> Compare<A> {
     }
 }
 
+#[async_trait::async_trait]
 impl<A: Amount> Condition for Compare<A> {
-    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, error::Result<bool>> {
-        Box::pin(async move {
-            let Some(wallets) = on.wallets(&self.of).await? else {
-                return Ok(false);
-            };
-            if self.aggregate == Aggregate::Count {
-                return self.count(wallets.len());
-            }
-            let Some(asset) = self.asset(on) else {
-                return Ok(false);
-            };
-            let balances = wallets.values().map(|one| one.held(self.balance).clone());
-            let left = match self.aggregate {
-                Aggregate::Min => balances.min(),
-                Aggregate::Max => balances.max(),
-                Aggregate::Sum | Aggregate::Count => Some(balances.sum()),
-            };
-            let right = self.value.atomic(on, &asset).await?;
-            let (Some(left), Some(right)) = (left, right) else {
-                return Ok(false);
-            };
-            Ok(self.operator.holds(&left, &right))
-        })
+    async fn holds(&self, on: &mut Context<'_>) -> error::Result<bool> {
+        let Some(wallets) = on.wallets(&self.of).await? else {
+            return Ok(false);
+        };
+        if self.aggregate == Aggregate::Count {
+            return self.count(wallets.len());
+        }
+        let Some(asset) = self.asset(on) else {
+            return Ok(false);
+        };
+        let balances = wallets.values().map(|one| one.held(self.balance).clone());
+        let left = match self.aggregate {
+            Aggregate::Min => balances.min(),
+            Aggregate::Max => balances.max(),
+            Aggregate::Sum | Aggregate::Count => Some(balances.sum()),
+        };
+        let right = self.value.atomic(on, &asset).await?;
+        let (Some(left), Some(right)) = (left, right) else {
+            return Ok(false);
+        };
+        Ok(self.operator.holds(&left, &right))
     }
 
     fn validate(&self) -> Result<(), Error> {
@@ -177,9 +177,10 @@ pub struct Since {
     pub seconds: u64,
 }
 
+#[async_trait::async_trait]
 impl Condition for Since {
-    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, error::Result<bool>> {
-        Box::pin(std::future::ready(self.passed(on)))
+    async fn holds(&self, on: &mut Context<'_>) -> error::Result<bool> {
+        self.passed(on)
     }
 
     fn validate(&self) -> Result<(), Error> {
@@ -224,31 +225,30 @@ pub enum Logic<C> {
     Not(Box<Self>),
 }
 
+#[async_trait::async_trait]
 impl<C: Condition> Condition for Logic<C> {
     /// An error stays an error, under `not` too.
-    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, error::Result<bool>> {
-        Box::pin(async move {
-            match self {
-                Self::One(one) => one.holds(on).await,
-                Self::All(all) => {
-                    for one in all {
-                        if !one.holds(on).await? {
-                            return Ok(false);
-                        }
+    async fn holds(&self, on: &mut Context<'_>) -> error::Result<bool> {
+        match self {
+            Self::One(one) => one.holds(on).await,
+            Self::All(all) => {
+                for one in all {
+                    if !one.holds(on).await? {
+                        return Ok(false);
                     }
-                    Ok(true)
                 }
-                Self::Any(any) => {
-                    for one in any {
-                        if one.holds(on).await? {
-                            return Ok(true);
-                        }
-                    }
-                    Ok(false)
-                }
-                Self::Not(one) => Ok(!one.holds(on).await?),
+                Ok(true)
             }
-        })
+            Self::Any(any) => {
+                for one in any {
+                    if one.holds(on).await? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Self::Not(one) => Ok(!one.holds(on).await?),
+        }
     }
 
     /// Every condition keeps its rules, no "any of" is empty (it could never

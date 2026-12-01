@@ -37,18 +37,17 @@ pub(crate) mod db {
     use super::*;
     use dsql::{Conn, prelude::RunQueryDsl};
 
-    /// User `user_id`'s TOTP, if any.
-    pub(crate) async fn find(conn: &mut Conn, user_id: &str) -> QueryResult<Option<User2fa>> {
+    /// User `user_id`'s TOTP; not found when none.
+    pub(crate) async fn get(conn: &mut Conn, user_id: &str) -> QueryResult<User2fa> {
         user_2fa::table
             .find(user_id)
             .select(User2fa::as_select())
             .first(conn)
             .await
-            .optional()
     }
 
     /// Keeps `row`, replacing its user's unconfirmed one.
-    pub(crate) async fn replace(conn: &mut Conn, row: &User2fa) -> QueryResult<()> {
+    pub(crate) async fn upsert(conn: &mut Conn, row: &User2fa) -> QueryResult<()> {
         diesel::replace_into(user_2fa::table)
             .values((
                 user_2fa::user_id.eq(&row.user_id),

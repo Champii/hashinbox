@@ -6,6 +6,7 @@ package hashinbox
 import (
 	"bytes"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -59,6 +60,7 @@ type issue struct {
 	scopes  Scopes
 	subject string
 	ttl     time.Duration
+	jti     string
 }
 
 // WithScopes is what the session may do, covered by the key's; none when
@@ -79,6 +81,12 @@ func WithTTL(ttl time.Duration) IssueOption {
 	return func(i *issue) { i.ttl = ttl }
 }
 
+// WithJTI is the session's id (`jti`), 16 base-58 characters; random when
+// not given.
+func WithJTI(jti string) IssueOption {
+	return func(i *issue) { i.jti = jti }
+}
+
 // Issue signs a session of the key, issued now: HS256, `kid` and `iss` its
 // id, the HMAC key its whole `his/…` text. The server accepts it while its
 // clock is at most 60 s behind `iat` and before `exp`.
@@ -91,8 +99,17 @@ func (s Secret) Issue(opts ...IssueOption) (Session, error) {
 	if ttl < 1 {
 		return Session{}, fmt.Errorf("hashinbox: a session lasts 1 s at least, not %s", i.ttl)
 	}
+	if i.jti == "" {
+		id, err := sessionID()
+		if err != nil {
+			return Session{}, err
+		}
+		i.jti = id
+	} else if !isSessionID(i.jti) {
+		return Session{}, fmt.Errorf("hashinbox: a jti is 16 base-58 characters, not %q", i.jti)
+	}
 	iat := now().Unix()
-	c := claims{Iss: s.ID, Sub: i.subject, Iat: iat, Exp: iat + ttl, Scopes: i.scopes.Pack()}
+	c := claims{Iss: s.ID, Sub: i.subject, Iat: iat, Exp: iat + ttl, Jti: i.jti, Scopes: i.scopes.Pack()}
 	head, err := part(header{Typ: "JWT", Alg: "HS256", Kid: s.ID})
 	if err != nil {
 		return Session{}, err
@@ -121,6 +138,40 @@ func part(v any) (string, error) {
 
 // base58Alphabet is Bitcoin's.
 const base58Alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+// sessionIDLength is a session id's characters.
+const sessionIDLength = 16
+
+// sessionID is a new session id: 16 base-58 characters from crypto/rand.
+func sessionID() (string, error) {
+	id := make([]byte, 0, sessionIDLength)
+	buf := make([]byte, 32)
+	for len(id) < sessionIDLength {
+		if _, err := rand.Read(buf); err != nil {
+			return "", fmt.Errorf("hashinbox: no random bytes: %w", err)
+		}
+		for _, b := range buf {
+			// Under 232 (4 × 58), a byte picks a character unbiased.
+			if b < 232 && len(id) < sessionIDLength {
+				id = append(id, base58Alphabet[b%58])
+			}
+		}
+	}
+	return string(id), nil
+}
+
+// isSessionID is whether text is 16 base-58 characters.
+func isSessionID(text string) bool {
+	if len(text) != sessionIDLength {
+		return false
+	}
+	for i := 0; i < len(text); i++ {
+		if strings.IndexByte(base58Alphabet, text[i]) < 0 {
+			return false
+		}
+	}
+	return true
+}
 
 // base58Decode is the bytes base-58 text is, each leading `1` a zero byte;
 // false for a character not in the alphabet.

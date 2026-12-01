@@ -22,22 +22,21 @@ impl base::Networked for RateProvider {
     }
 }
 
+#[async_trait::async_trait]
 impl FeeRateProvider for RateProvider {
-    fn rate(&self) -> base::Future<'_, Result<base::FeeRate, TransactionError>> {
-        Box::pin(async move {
-            let minimum = self.rpc.mempool_minimum().await;
-            let base = minimum
-                .map_err(TransactionError::unavailable)?
-                .sat_per_kvb();
-            let estimate = self.rpc.fee_rate(self.target_blocks).await;
-            let total = estimate
-                .map_err(TransactionError::unavailable)?
-                .unwrap_or(self.floor)
-                .sat_per_kvb();
-            Ok(base::FeeRate {
-                base: base.into(),
-                tip: total.saturating_sub(base).into(),
-            })
+    async fn rate(&self) -> Result<base::FeeRate, TransactionError> {
+        let minimum = self.rpc.mempool_minimum().await;
+        let base = minimum
+            .map_err(TransactionError::unavailable)?
+            .sat_per_kvb();
+        let estimate = self.rpc.fee_rate(self.target_blocks).await;
+        let total = estimate
+            .map_err(TransactionError::unavailable)?
+            .unwrap_or(self.floor)
+            .sat_per_kvb();
+        Ok(base::FeeRate {
+            base: base.into(),
+            tip: total.saturating_sub(base).into(),
         })
     }
 }

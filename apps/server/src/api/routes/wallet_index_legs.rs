@@ -17,7 +17,11 @@ use crate::models::Session;
 
 use super::wallet_indexes::IndexPath;
 use crate::api::IndexParams;
-use crate::{api::AppState, models::leg::Movement, usecase::wallets};
+use crate::{
+    api::AppState,
+    models::leg::{self, Movement},
+    usecase::wallets,
+};
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
     OpenApiRouter::new().routes(routes!(legs))
@@ -68,9 +72,9 @@ async fn legs(
     let Query(index) = index?;
     let page = index.page("legs")?;
     let limit = page.limit;
-    let id = path.wallet()?;
+    let (_, index) = wallets::index_id(&state.container, &path.wallet()?, &path.asset)?;
     let legs = dsql::with_conn(&state.db, async |c| {
-        wallets::legs_page(&state.container, c, &id, &path.asset, page).await
+        leg::db::find_page(c, &index, page).await
     })
     .await?;
     Ok(Json(LegsResponse {

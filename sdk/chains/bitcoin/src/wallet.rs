@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use base::{
-    Address, Addressed, Asset, Decimal, Future, InputStore, Network, Networked, Signer,
-    TransactionError, TransactionErrorKind,
+    Address, Addressed, Asset, Decimal, InputStore, Network, Networked, Signer, TransactionError,
+    TransactionErrorKind,
 };
 use crypto::{Curve, SecretBytes};
 use error::{Kind, ResultExt as _};
@@ -32,28 +32,27 @@ impl WalletFactory {
     }
 }
 
+#[async_trait::async_trait]
 impl base::WalletFactory for WalletFactory {
-    fn generate(&self) -> Future<'_, error::Result<SecretBytes>> {
-        Box::pin(async move { Ok(KeyPair::generate(self.native(), self.address_type)?.secret()) })
+    async fn generate(&self) -> error::Result<SecretBytes> {
+        Ok(KeyPair::generate(self.native(), self.address_type)?.secret())
     }
 
-    fn from_pk(&self, secret: SecretBytes) -> Future<'_, error::Result<Arc<dyn base::Wallet>>> {
-        Box::pin(async move {
-            let key = KeyPair::import(&secret, self.native(), self.address_type)
-                .with_kind(Kind::InvalidArgument)
-                .with_reason("invalid_secret")?;
-            let wallet: Arc<dyn base::Wallet> = Arc::new(Wallet {
-                key,
-                factory: self.clone(),
-            });
-            Ok(wallet)
-        })
+    async fn from_pk(&self, secret: SecretBytes) -> error::Result<Arc<dyn base::Wallet>> {
+        let key = KeyPair::import(&secret, self.native(), self.address_type)
+            .with_kind(Kind::InvalidArgument)
+            .with_reason("invalid_secret")?;
+        let wallet: Arc<dyn base::Wallet> = Arc::new(Wallet {
+            key,
+            factory: self.clone(),
+        });
+        Ok(wallet)
     }
 
     /// WIF of a compressed key of this network.
-    fn from_pk_text(&self, text: &str) -> Future<'_, error::Result<Arc<dyn base::Wallet>>> {
+    async fn from_pk_text(&self, text: &str) -> error::Result<Arc<dyn base::Wallet>> {
         let secret = wif(text, self.native());
-        Box::pin(async move { self.from_pk(secret?).await })
+        self.from_pk(secret?).await
     }
 
     /// Any-case text of an address of this network; returns canonical text.

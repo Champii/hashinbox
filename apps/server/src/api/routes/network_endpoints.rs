@@ -24,14 +24,16 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use error::{Error, ensure};
 
-use crate::models::Caller;
 use crate::models::Session;
 
 use super::networks::NetworkPath;
 use crate::api::IndexParams;
 use crate::{
     api::AppState,
-    models::{Endpoint, EndpointFailure, EndpointFailures, Endpoints, NetworkName, RpcEndpoints},
+    models::{
+        Endpoint, EndpointFailure, EndpointFailures, Endpoints, NetworkName, RpcEndpoints,
+        endpoint_failure,
+    },
     usecase::networks::{self, Nodes},
 };
 
@@ -89,7 +91,7 @@ async fn list(
 ) -> Result<Json<EndpointsResponse>, Error> {
     scope::require!(session, "com.hashinbox.networks.endpoints:read");
     let nodes = dsql::with_conn(&state.db, async |c| {
-        networks::endpoints(&state.container, c, &path.network()).await
+        networks::endpoints(c, &path.network()).await
     })
     .await?;
     Ok(Json(nodes.into()))
@@ -149,18 +151,22 @@ impl NodesRequest {
     tag = "networks"
 )]
 async fn add(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<NetworkPath>,
     request: Result<Json<NodesRequest>, JsonRejection>,
 ) -> Result<Json<EndpointsResponse>, Error> {
-    scope::require!(caller, "com.hashinbox.networks.endpoints");
+    scope::require!(session, "com.hashinbox.networks.endpoints");
     let Json(request) = request?;
     request.validate()?;
     let (container, network) = (&state.container, path.network());
-    let nodes = dsql::with_conn(&state.db, async |c| {
-        networks::add_endpoints(container, c, &state.queue, &network, request.nodes()).await
-    })
+    let nodes = networks::add_endpoints(
+        container,
+        &state.db,
+        &state.queue,
+        &network,
+        request.nodes(),
+    )
     .await?;
     Ok(Json(nodes.into()))
 }
@@ -189,20 +195,18 @@ async fn add(
     tag = "networks"
 )]
 async fn replace(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<NetworkPath>,
     request: Result<Json<NodesRequest>, JsonRejection>,
 ) -> Result<Json<EndpointsResponse>, Error> {
-    scope::require!(caller, "com.hashinbox.networks.endpoints");
+    scope::require!(session, "com.hashinbox.networks.endpoints");
     let Json(request) = request?;
     let nodes = RpcEndpoints::new(request.nodes());
     nodes.validate()?;
     let (container, network) = (&state.container, path.network());
-    let nodes = dsql::with_conn(&state.db, async |c| {
-        networks::replace_endpoints(container, c, &state.queue, &network, nodes).await
-    })
-    .await?;
+    let nodes =
+        networks::replace_endpoints(container, &state.db, &state.queue, &network, nodes).await?;
     Ok(Json(nodes.into()))
 }
 
@@ -248,12 +252,12 @@ struct TestResponse {
     tag = "networks"
 )]
 async fn test(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<NetworkPath>,
     request: Result<Json<TestRequest>, JsonRejection>,
 ) -> Result<Json<TestResponse>, Error> {
-    scope::require!(caller, "com.hashinbox.networks.endpoints");
+    scope::require!(session, "com.hashinbox.networks.endpoints");
     let Json(request) = request?;
     let endpoint = rpc::Endpoint::new(request.url);
     let info = networks::test_endpoint(&state.container, &path.network(), &endpoint).await?;
@@ -334,18 +338,17 @@ struct AddManyResponse {
     tag = "networks"
 )]
 async fn add_many(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     request: Result<Json<AddManyRequest>, JsonRejection>,
 ) -> Result<Json<AddManyResponse>, Error> {
-    scope::require!(caller, "com.hashinbox.networks.endpoints");
+    scope::require!(session, "com.hashinbox.networks.endpoints");
     let Json(request) = request?;
     request.validate()?;
     let nodes = request.nodes();
-    let changed = dsql::with_conn(&state.db, async |c| {
-        networks::add_endpoints_each(&state.container, c, &state.queue, nodes).await
-    });
-    let networks = changed.await?.into_iter().map(Into::into).collect();
+    let changed =
+        networks::add_endpoints_each(&state.container, &state.db, &state.queue, nodes).await?;
+    let networks = changed.into_iter().map(Into::into).collect();
     Ok(Json(AddManyResponse { networks }))
 }
 
@@ -379,15 +382,14 @@ struct NodePath {
     tag = "networks"
 )]
 async fn remove(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<NodePath>,
 ) -> Result<Json<EndpointsResponse>, Error> {
-    scope::require!(caller, "com.hashinbox.networks.endpoints");
+    scope::require!(session, "com.hashinbox.networks.endpoints");
     let network = base::Network::new(base::Chain::new(path.chain), path.network);
-    let nodes = dsql::with_conn(&state.db, async |c| {
-        networks::remove_endpoint(&state.container, c, &state.queue, &network, path.id).await
-    });
+    let nodes =
+        networks::remove_endpoint(&state.container, &state.db, &state.queue, &network, path.id);
     Ok(Json(nodes.await?.into()))
 }
 
@@ -438,26 +440,23 @@ struct StateRequest {
     tag = "networks"
 )]
 async fn set_state(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<NodePath>,
     request: Result<Json<StateRequest>, JsonRejection>,
 ) -> Result<Json<EndpointsResponse>, Error> {
-    scope::require!(caller, "com.hashinbox.networks.endpoints");
+    scope::require!(session, "com.hashinbox.networks.endpoints");
     let Json(request) = request?;
     let network = base::Network::new(base::Chain::new(path.chain), path.network);
-    let nodes = dsql::with_conn(&state.db, async |c| {
-        networks::set_endpoint_state(
-            &state.container,
-            c,
-            &state.queue,
-            &network,
-            path.id,
-            request.state == NodeState::Enabled,
-            request.reason,
-        )
-        .await
-    });
+    let nodes = networks::set_endpoint_state(
+        &state.container,
+        &state.db,
+        &state.queue,
+        &network,
+        path.id,
+        request.state == NodeState::Enabled,
+        request.reason,
+    );
     Ok(Json(nodes.await?.into()))
 }
 
@@ -507,8 +506,15 @@ async fn list_failures(
     let page = index.page("failures")?;
     let limit = page.limit;
     let network = base::Network::new(base::Chain::new(path.chain), path.network);
+    // Newest first.
     let failures = dsql::with_conn(&state.db, async |c| {
-        networks::endpoint_failures_page(&state.container, c, &network, path.id, page).await
+        let nodes = networks::stored(c, &network).await?;
+        ensure!(
+            nodes.iter().any(|node| node.id == path.id),
+            NotFound,
+            "no such node"
+        );
+        Ok::<EndpointFailures, Error>(endpoint_failure::db::find_page(c, path.id, page).await?)
     })
     .await?;
     Ok(Json(FailuresResponse {

@@ -147,28 +147,27 @@ impl base::Networked for Estimator {
     }
 }
 
+#[async_trait::async_trait]
 impl base::FeeEstimator for Estimator {
     /// Σ per spend `gas limit × max fee per gas`, each sender its own
     /// transaction, each under `limits`' ceiling: exactly the fee leg a
     /// builder signs.
-    fn estimate<'a>(&'a self, spends: &'a Spends) -> base::Future<'a, error::Result<Decimal>> {
-        Box::pin(async move {
-            let held = self.holds(spends).await?;
-            let fees = self.rates.rate().await?;
-            let mut gas = Vec::with_capacity(spends.len());
-            for (spend, held) in spends.iter().zip(held) {
-                gas.push(self.gas(spend, held).await?);
-            }
-            let mut total = U256::ZERO;
-            for gas in gas {
-                total = total
-                    .checked_add(self.limits.total(gas, fees)?)
-                    .context("Ethereum fee estimate overflows")?;
-            }
-            Ok(Decimal::from_atomic(
-                BigUint::from_bytes_be(&total.to_be_bytes::<32>()),
-                0,
-            ))
-        })
+    async fn estimate(&self, spends: &Spends) -> error::Result<Decimal> {
+        let held = self.holds(spends).await?;
+        let fees = self.rates.rate().await?;
+        let mut gas = Vec::with_capacity(spends.len());
+        for (spend, held) in spends.iter().zip(held) {
+            gas.push(self.gas(spend, held).await?);
+        }
+        let mut total = U256::ZERO;
+        for gas in gas {
+            total = total
+                .checked_add(self.limits.total(gas, fees)?)
+                .context("Ethereum fee estimate overflows")?;
+        }
+        Ok(Decimal::from_atomic(
+            BigUint::from_bytes_be(&total.to_be_bytes::<32>()),
+            0,
+        ))
     }
 }

@@ -12,7 +12,7 @@ use error::{Error, Kind, Wrap as _};
 use serde_json::Value;
 
 use super::{
-    BoxFuture, Market,
+    Market,
     http::{decimal_of, get},
     quoted,
 };
@@ -45,33 +45,29 @@ fn symbol(ticker: &str) -> Option<&'static str> {
     })
 }
 
+#[async_trait::async_trait]
 impl Market for Binance {
     fn name(&self) -> &'static str {
         "binance"
     }
 
-    fn quotes<'a>(
-        &'a self,
-        assets: &'a [NetworkAsset],
-    ) -> BoxFuture<'a, Result<Vec<Quote>, Error>> {
-        Box::pin(async move {
-            let markets: Vec<(&str, &str)> = assets
-                .iter()
-                .filter_map(|asset| Some((symbol(&asset.ticker)?, asset.ticker.as_str())))
-                .collect();
-            if markets.is_empty() {
-                return Ok(Vec::new());
-            }
-            let symbols: Vec<&str> = markets.iter().map(|(symbol, _)| *symbol).collect();
-            let query = [(
-                "symbols",
-                serde_json::to_string(&symbols).wrap(Kind::Internal)?,
-            )];
-            Ok(quoted(
-                self.name(),
-                parse(&get(&self.client, URL, &query).await?, &markets)?,
-            ))
-        })
+    async fn quotes(&self, assets: &[NetworkAsset]) -> Result<Vec<Quote>, Error> {
+        let markets: Vec<(&str, &str)> = assets
+            .iter()
+            .filter_map(|asset| Some((symbol(&asset.ticker)?, asset.ticker.as_str())))
+            .collect();
+        if markets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let symbols: Vec<&str> = markets.iter().map(|(symbol, _)| *symbol).collect();
+        let query = [(
+            "symbols",
+            serde_json::to_string(&symbols).wrap(Kind::Internal)?,
+        )];
+        Ok(quoted(
+            self.name(),
+            parse(&get(&self.client, URL, &query).await?, &markets)?,
+        ))
     }
 }
 

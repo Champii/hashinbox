@@ -122,7 +122,7 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When a write fails.
-    pub(crate) async fn replace(
+    pub(crate) async fn update(
         conn: &mut Conn,
         endpoint_ids: &[i64],
         routes: &Routes,

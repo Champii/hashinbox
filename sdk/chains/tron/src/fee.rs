@@ -163,40 +163,38 @@ impl base::Networked for Estimator {
 }
 
 /// The energy price is the rate's base; nothing is paid on top.
+#[async_trait::async_trait]
 impl FeeRateProvider for Estimator {
-    fn rate(&self) -> base::Future<'_, Result<FeeRate, TransactionError>> {
-        Box::pin(async move {
-            let prices = self.prices().await?;
-            Ok(FeeRate {
-                base: prices.energy.into(),
-                tip: 0,
-            })
+    async fn rate(&self) -> Result<FeeRate, TransactionError> {
+        let prices = self.prices().await?;
+        Ok(FeeRate {
+            base: prices.energy.into(),
+            tip: 0,
         })
     }
 }
 
+#[async_trait::async_trait]
 impl base::FeeEstimator for Estimator {
     /// Σ per spend [`Estimator::fee`], each sender its own transaction:
     /// exactly the fee leg a builder signs.
-    fn estimate<'a>(&'a self, spends: &'a Spends) -> base::Future<'a, error::Result<Decimal>> {
-        Box::pin(async move {
-            let held = self.holds(spends).await?;
-            let prices = self.prices().await?;
-            let rate = self.rate().await?;
-            let mut total = 0_u64;
-            for (spend, held) in spends.iter().zip(held) {
-                error::ensure!(
-                    spend.from.network == self.network,
-                    InvalidArgument,
-                    reason = "invalid_address",
-                    "not an address of this Tron network"
-                );
-                let contract = self.tokens.contract(&spend.asset)?;
-                let limit = contract.map(|_| self.fee_limit(rate)).transpose()?;
-                let fee = Self::fee(prices, limit, held && spend.to.is_some());
-                total = total.saturating_add(fee);
-            }
-            Ok(Decimal::from(total))
-        })
+    async fn estimate(&self, spends: &Spends) -> error::Result<Decimal> {
+        let held = self.holds(spends).await?;
+        let prices = self.prices().await?;
+        let rate = self.rate().await?;
+        let mut total = 0_u64;
+        for (spend, held) in spends.iter().zip(held) {
+            error::ensure!(
+                spend.from.network == self.network,
+                InvalidArgument,
+                reason = "invalid_address",
+                "not an address of this Tron network"
+            );
+            let contract = self.tokens.contract(&spend.asset)?;
+            let limit = contract.map(|_| self.fee_limit(rate)).transpose()?;
+            let fee = Self::fee(prices, limit, held && spend.to.is_some());
+            total = total.saturating_add(fee);
+        }
+        Ok(Decimal::from(total))
     }
 }

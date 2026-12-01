@@ -29,25 +29,29 @@ pub(crate) struct Kept {
 /// Keeps `run` (one network, linked): each block's row, then applies it
 /// ([`apply`]), its legs valued by `candles`; what each
 /// block kept. A block conflicting with a kept one at
-/// its position fails the write ([`block::db::save`]); links need no check:
+/// its position fails the write ([`block::db::insert`]); links need no check:
 /// the run is linked, and the indexer reads forward from the last kept
 /// block.
 ///
 /// # Errors
 ///
-/// When a block does not decode or a write fails.
+/// When a block does not decode or a write fails; in one transaction, so
+/// nothing is kept then.
 pub(crate) async fn keep(
     conn: &mut Conn,
     run: &[BaseBlock],
     candles: &MarketCandles1hExchangeAssetMapCached,
 ) -> error::Result<Vec<Kept>> {
-    let mut kept = Vec::with_capacity(run.len());
-    for base in run {
-        let mut block = Block::try_from(base)?;
-        block::db::save(conn, &mut block).await?;
-        kept.push(apply(conn, block, candles).await?);
-    }
-    Ok(kept)
+    dsql::begin(conn, async |tx| {
+        let mut kept = Vec::with_capacity(run.len());
+        for base in run {
+            let mut block = Block::try_from(base)?;
+            block::db::insert(tx, &mut block).await?;
+            kept.push(apply(tx, block, candles).await?);
+        }
+        Ok(kept)
+    })
+    .await
 }
 
 /// Applies kept `block` to the indexes, in 072's order:
@@ -73,8 +77,8 @@ async fn apply(
 ) -> error::Result<Kept> {
     let transactions = block.transactions.len();
     let ours = wallet_index::db::advance(conn, &block).await?;
-    transaction_index::db::set_indexed_at(conn, &block).await?;
-    let watched = transaction_index::db::set_found_at(conn, &block, &block.txids()).await?;
+    transaction_index::db::update_indexed_at(conn, &block).await?;
+    let watched = transaction_index::db::update_found_at(conn, &block, &block.txids()).await?;
     let senders = block.indexes_of(&watched);
     let behind = wallet_index::db::find_behind_block(conn, &block, &senders).await?;
     block.keep(&ours, &watched, &behind);
@@ -105,7 +109,7 @@ async fn apply(
 /// rows first, each model its own, so a block holds only its rewards once
 /// it goes: others' transactions gone with their legs, adjustments gone (no
 /// block to go with), then ours (`broadcasted_at`) and their legs pending;
-/// the indexes back below `from`.
+/// the indexes back below `from`. In one transaction: all or none.
 ///
 /// # Errors
 ///
@@ -116,13 +120,16 @@ pub(crate) async fn delete_from(
     from: i64,
 ) -> error::Result<()> {
     let to = from - 1;
-    transaction::db::delete_unbroadcast_from(conn, network, from).await?;
-    leg::db::delete_kind_from(conn, network, from, leg::ADJUSTMENT).await?;
-    leg::db::set_pending_from(conn, network, from).await?;
-    transaction::db::set_pending_from(conn, network, from).await?;
-    block::db::delete_from(conn, network, from).await?;
-    wallet_index::db::cap_indexed_at(conn, network, to).await?;
-    transaction_index::db::cap_indexed_at(conn, network, to).await?;
-    transaction_index::db::clear_found_from(conn, network, from).await?;
-    Ok(())
+    dsql::begin(conn, async |tx| {
+        transaction::db::delete_unbroadcast_from(tx, network, from).await?;
+        leg::db::delete_kind_from(tx, network, from, leg::ADJUSTMENT).await?;
+        leg::db::update_pending_from(tx, network, from).await?;
+        transaction::db::update_pending_from(tx, network, from).await?;
+        block::db::delete_from(tx, network, from).await?;
+        wallet_index::db::cap_indexed_at(tx, network, to).await?;
+        transaction_index::db::cap_indexed_at(tx, network, to).await?;
+        transaction_index::db::update_unfound_from(tx, network, from).await?;
+        Ok(())
+    })
+    .await
 }

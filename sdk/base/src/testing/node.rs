@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rpc::{
-    Answer, Batch, BoxFuture, Client, Error, RawJson, Request,
+    Answer, Batch, Client, Error, RawJson, Request,
     testing::{Faults, Switch},
 };
 use serde_json::Value;
@@ -209,20 +209,21 @@ impl<M: Model> Answering<M> {
     }
 }
 
+#[async_trait::async_trait]
 impl<M: Model> Client for Answering<M> {
-    fn request<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<RawJson, Error>> {
+    async fn request(&self, request: Request) -> Result<RawJson, Error> {
         let call = request.into_call();
         let answer = self.answer(&call.method, &call.params);
-        Box::pin(async move { answer.map_err(Error::Remote) })
+        answer.map_err(Error::Remote)
     }
 
-    fn batch<'a>(&'a self, batch: Batch) -> BoxFuture<'a, Result<Vec<Answer>, Error>> {
+    async fn batch(&self, batch: Batch) -> Result<Vec<Answer>, Error> {
         let answers = batch
             .into_calls()
             .iter()
             .map(|call| self.answer(&call.method, &call.params))
             .collect();
-        Box::pin(async move { Ok(answers) })
+        Ok(answers)
     }
 }
 
@@ -254,16 +255,17 @@ impl<M: Model> Node<M> {
     }
 }
 
+#[async_trait::async_trait]
 impl<M: Model> Client for Node<M> {
-    fn request<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<RawJson, Error>> {
-        self.faults.request(request)
+    async fn request(&self, request: Request) -> Result<RawJson, Error> {
+        self.faults.request(request).await
     }
 
-    fn batch<'a>(&'a self, batch: Batch) -> BoxFuture<'a, Result<Vec<Answer>, Error>> {
-        self.faults.batch(batch)
+    async fn batch(&self, batch: Batch) -> Result<Vec<Answer>, Error> {
+        self.faults.batch(batch).await
     }
 
-    fn broadcast<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<(), Error>> {
-        self.faults.broadcast(request)
+    async fn broadcast(&self, request: Request) -> Result<(), Error> {
+        self.faults.broadcast(request).await
     }
 }

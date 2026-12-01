@@ -5,7 +5,7 @@
 //! USD 1:1 for a non-stable asset and leaves stablecoins out, so a
 //! stablecoin's peg is measured against USD.
 
-use std::{collections::BTreeMap, future::Future, pin::Pin, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
 
 use base::Decimal;
 use error::Error;
@@ -26,10 +26,8 @@ pub(crate) use coingecko::CoinGecko;
 pub(crate) use http::client;
 pub(crate) use kraken::Kraken;
 
-/// A boxed `Send` future: keeps [`Market`] object-safe.
-pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
 /// One market's client.
+#[async_trait::async_trait]
 pub(crate) trait Market: Send + Sync {
     /// Its `market.name`.
     fn name(&self) -> &'static str;
@@ -42,8 +40,7 @@ pub(crate) trait Market: Send + Sync {
 
     /// Its current USD quote of each of `assets` it lists (by ticker);
     /// assets it does not list are left out.
-    fn quotes<'a>(&'a self, assets: &'a [NetworkAsset])
-    -> BoxFuture<'a, Result<Vec<Quote>, Error>>;
+    async fn quotes(&self, assets: &[NetworkAsset]) -> Result<Vec<Quote>, Error>;
 }
 
 /// `prices` (USD, by ticker) as `market`'s quotes, answered now.
@@ -68,7 +65,7 @@ pub(crate) mod tests {
         time::Duration,
     };
 
-    use super::{BoxFuture, Error, Market, quoted};
+    use super::{Error, Market, quoted};
     use crate::models::{NetworkAsset, market::Quote, network_asset::NetworkAssetKind};
 
     /// A native asset of each of `tickers`.
@@ -104,6 +101,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[async_trait::async_trait]
     impl Market for Fixed {
         fn name(&self) -> &'static str {
             self.name
@@ -113,21 +111,16 @@ pub(crate) mod tests {
             self.interval
         }
 
-        fn quotes<'a>(
-            &'a self,
-            assets: &'a [NetworkAsset],
-        ) -> BoxFuture<'a, Result<Vec<Quote>, Error>> {
+        async fn quotes(&self, assets: &[NetworkAsset]) -> Result<Vec<Quote>, Error> {
             self.asked.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async move {
-                let price: base::Decimal = self
-                    .price
-                    .ok_or_else(|| Error::unavailable("HTTP 451"))?
-                    .parse()?;
-                let prices = assets
-                    .iter()
-                    .map(|asset| (asset.ticker.clone(), price.clone()));
-                Ok(quoted(self.name, prices.collect()))
-            })
+            let price: base::Decimal = self
+                .price
+                .ok_or_else(|| Error::unavailable("HTTP 451"))?
+                .parse()?;
+            let prices = assets
+                .iter()
+                .map(|asset| (asset.ticker.clone(), price.clone()));
+            Ok(quoted(self.name, prices.collect()))
         }
     }
 }

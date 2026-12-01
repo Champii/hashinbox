@@ -5,6 +5,7 @@
 //! endpoints share is a model (`crate::models`); each endpoint's own request
 //! and response bodies live in its resource file.
 
+mod extract;
 pub(crate) mod middleware;
 mod routes;
 mod state;
@@ -13,9 +14,12 @@ use std::sync::Arc;
 
 use axum::{
     Extension, Router,
-    middleware::{from_fn, from_fn_with_state},
+    extract::DefaultBodyLimit,
+    response::{IntoResponse as _, Response},
 };
+use httpio::middleware::{BearerMiddleware, ErrorsMiddleware, Middleware as _, Rejected};
 
+use tower::ServiceBuilder;
 use utoipa::OpenApi;
 
 use axum::http::StatusCode;
@@ -25,6 +29,11 @@ use utoipa::IntoParams;
 use error::{Context as _, Error};
 
 pub(crate) use state::AppState;
+
+use crate::{
+    models::session::SKEW,
+    usecase::sessions::{BEARER_REQUIRED, reason},
+};
 
 /// The document root: title, version, description and servers. Title and
 /// description are stated here and the version is this crate's own, so a
@@ -59,7 +68,7 @@ pub(crate) use state::AppState;
 struct Contract;
 
 /// The `bearer` security scheme every protected route names: a session
-/// JWT, or a key's secret (`his/…`).
+/// JWT, the only credential.
 struct Bearer;
 
 impl utoipa::Modify for Bearer {
@@ -69,7 +78,9 @@ impl utoipa::Modify for Bearer {
             .scheme(HttpAuthScheme::Bearer)
             .bearer_format("JWT")
             .description(Some(
-                "A session's JWT (`POST /v1/session`), or a key's secret `his/…`. A GET \
+                "A session's JWT: a login's (`POST /v1/session`), or one a key signs itself \
+                 (HS256, its secret `his/…` the HMAC key, `kid` its id). Nothing else \
+                 authenticates; a key's secret is never sent. A GET \
                  route also takes the JWT as `?token=`. A password or passphrase login's \
                  session past half its lifetime is renewed on any response but a 401: \
                  response header `X-Session` carries a new JWT (same user, scopes and `amr`, \
@@ -109,27 +120,43 @@ pub(crate) fn openapi() -> utoipa::openapi::OpenApi {
     routes::all().split_for_parts().1
 }
 
-/// The complete API router: every route under `config`'s body limit
-/// ([`http_server::protected_router`], given no token), and every route
-/// behind one middleware (`middleware::authenticate`) checking the bearer
-/// token against `state`'s users and keys; outermost, one logging every
-/// error response (`middleware::log_errors`). The OpenAPI contract is built
-/// from the same handlers.
-///
-/// # Errors
-///
-/// Returns the [`http_server::ConfigError`] of an invalid `config` (for
-/// example a non-loopback bind without TLS termination).
-pub(crate) fn router(
-    state: Arc<AppState>,
-    config: &http_server::Config,
-) -> Result<Router, http_server::ConfigError> {
+/// The complete API router: every route under a 1 MiB body limit, in its
+/// request span ([`middleware::SpanMiddleware`]), behind
+/// [`ErrorsMiddleware`] (with [`middleware::log_errors`]) and the
+/// middleware finding who is calling (`api::middleware`). The OpenAPI
+/// contract is built from the same handlers.
+pub(crate) fn router(state: Arc<AppState>) -> Router {
     let (routes, contract) = routes::all().split_for_parts();
-    let authenticate = from_fn_with_state(state.clone(), middleware::authenticate);
-    let routes = routes.layer(authenticate).with_state(state);
-    let routes = http_server::protected_router(routes, config)?;
+    // The order a request goes through: the bearer token read, a session
+    // JWT parsed, the caller found, its session renewed.
+    let jwt = middleware::SessionJwt::new(jwt_rejected).with_leeway(SKEW);
+    let auth = ServiceBuilder::new()
+        .layer(BearerMiddleware::new(bearer_rejected).layer())
+        .layer(jwt.layer())
+        .layer(middleware::AuthMiddleware::new(state.clone()).layer())
+        .layer(middleware::RenewalMiddleware.layer());
+    let routes = routes.layer(auth).with_state(state);
+    // A larger body is answered 413.
+    let routes = routes.layer(DefaultBodyLimit::max(1024 * 1024));
     let routes = routes.layer(Extension(Arc::new(contract)));
-    Ok(routes.layer(from_fn(middleware::log_errors)))
+    let routes = routes.layer(ErrorsMiddleware::new(middleware::log_errors).layer());
+    routes.layer(middleware::SpanMiddleware.layer())
+}
+
+/// A malformed `Authorization`: the 401 every bad token answers.
+fn bearer_rejected() -> Response {
+    Error::unauthenticated(BEARER_REQUIRED).into_response()
+}
+
+/// A refused session JWT: 401, `session_expired` when expired.
+fn jwt_rejected(why: Rejected) -> Response {
+    let error = if why == Rejected::Expired {
+        Error::unauthenticated("the session expired or was ended: log in again")
+            .with_reason(reason::SESSION_EXPIRED)
+    } else {
+        Error::unauthenticated(BEARER_REQUIRED)
+    };
+    error.into_response()
 }
 
 /// 201 for what a create made, 200 for what it found already kept.

@@ -653,7 +653,8 @@ pub(crate) mod db {
     /// index's seq and totals there are read once, and each leg, in order,
     /// takes the next of its index ([`Leg::follow`]); a spend of a coin the
     /// index archived (or never saw) subtracts as any other. Then inserts
-    /// them, in one statement.
+    /// them, in one statement. The read and the insert in one transaction
+    /// (the caller's, when in one).
     ///
     /// # Errors
     ///
@@ -664,16 +665,19 @@ pub(crate) mod db {
         legs: &mut Legs,
         position: i64,
     ) -> error::Result<()> {
-        let indexes = legs.indexes();
-        let mut running = find_running(conn, &indexes, position).await?;
-        for leg in &mut legs.0 {
-            let totals = running
-                .get_mut(leg.wallet_index_id.as_ref())
-                .context("a leg's index was not read")?;
-            leg.follow(totals)?;
-        }
-        insert(conn, legs.to_vec()).await?;
-        Ok(())
+        dsql::begin(conn, async |tx| {
+            let indexes = legs.indexes();
+            let mut running = find_running(tx, &indexes, position).await?;
+            for leg in &mut legs.0 {
+                let totals = running
+                    .get_mut(leg.wallet_index_id.as_ref())
+                    .context("a leg's index was not read")?;
+                leg.follow(totals)?;
+            }
+            insert(tx, legs.to_vec()).await?;
+            Ok(())
+        })
+        .await
     }
 
     /// Index `index`'s balance at `position`: the total of its last mined
@@ -682,7 +686,7 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When the read fails or a stored total does not decode.
-    pub(crate) async fn find_total(
+    pub(crate) async fn get_total(
         conn: &mut Conn,
         index: &WalletIndexId,
         position: i64,
@@ -804,7 +808,7 @@ pub(crate) mod db {
     /// `from` pending (no block, position, seq or totals): a reorg's, once
     /// only this server's sends' are left there. Rewards keep their block
     /// and go with it. How many.
-    pub(crate) async fn set_pending_from(
+    pub(crate) async fn update_pending_from(
         conn: &mut Conn,
         network: &Network,
         from: i64,
@@ -826,7 +830,7 @@ pub(crate) mod db {
 
     /// The position of the last mined leg (or adjustment) of wallet index
     /// `index` below `below`, if any.
-    pub(crate) async fn find_last_position(
+    pub(crate) async fn get_last_position(
         conn: &mut Conn,
         index: impl AsRef<str>,
         below: i64,

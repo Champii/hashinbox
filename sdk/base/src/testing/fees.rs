@@ -2,7 +2,7 @@
 
 use std::sync::Mutex;
 
-use crate::{Decimal, FeeEstimator, Future, Network, Networked, Spends};
+use crate::{Decimal, FeeEstimator, Network, Networked, Spends};
 
 /// Prices each spend at a fixed native fee: `to_new` for a spend to a new
 /// address (no recipient named), `to_known` for one to a named recipient.
@@ -75,8 +75,9 @@ impl Networked for Fees {
     }
 }
 
+#[async_trait::async_trait]
 impl FeeEstimator for Fees {
-    fn estimate<'a>(&'a self, spends: &'a Spends) -> Future<'a, error::Result<Decimal>> {
-        Box::pin(std::future::ready(self.price(spends)))
+    async fn estimate(&self, spends: &Spends) -> error::Result<Decimal> {
+        self.price(spends)
     }
 }

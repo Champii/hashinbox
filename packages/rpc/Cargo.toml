@@ -12,6 +12,7 @@ default = []
 testing = []
 
 [dependencies]
+async-trait.workspace = true
 tracing.workspace = true
 error = { path = "../error" }
 http = "1"

@@ -71,7 +71,7 @@ use base::{
     TransactionStatus, Transfer, WalletFactory,
 };
 use dsql::Conn;
-use error::{Context as _, bail};
+use error::{Context as _, ResultExt as _, bail};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -278,12 +278,15 @@ impl Broadcast {
     async fn keyed(&self, sender: &Address) -> error::Result<(Arc<dyn WalletFactory>, Signer)> {
         let factory = self.container.service(sender)?.wallets.factory.clone();
         let id = WalletId::of(sender)?;
-        let signer = dsql::with_conn(&self.db, async |c| wallet::db::find_signer(c, &id).await)
-            .await?
-            .ok_or_else(|| {
-                ::error::Error::invalid_argument("no keyed wallet of this address")
-                    .with_reason("invalid_address")
-            })?;
+        let signer = dsql::with_conn(&self.db, async |c| {
+            wallet::db::get_signer(c, &id).await.optional()
+        })
+        .await?
+        .flatten()
+        .ok_or_else(|| {
+            ::error::Error::invalid_argument("no keyed wallet of this address")
+                .with_reason("invalid_address")
+        })?;
         Ok((factory, signer))
     }
 
@@ -409,13 +412,15 @@ impl Broadcast {
         let (indexes, height) = dsql::read(&mut conn, async |tx| {
             let mut indexes = Vec::with_capacity(ids.len());
             for id in &ids {
-                indexes.push(transaction_index::db::find(tx, id).await?);
+                indexes.push(transaction_index::db::get(tx, id).await.optional()?);
             }
-            let confirmed = network_index::db::find_confirmed(tx, network).await?;
+            let confirmed = network_index::db::get_confirmed(tx, network)
+                .await
+                .optional()?;
             let height = match confirmed {
-                Some(confirmed) => {
-                    block::db::find_height_at_or_below(tx, network, confirmed).await?
-                }
+                Some(confirmed) => block::db::get_height_at_or_below(tx, network, confirmed)
+                    .await
+                    .optional()?,
                 None => None,
             };
             Ok::<_, error::Error>((indexes, height))
@@ -675,7 +680,10 @@ impl Broadcast {
     /// once forgotten.
     async fn kept(&self, network: &Network, txid: &str) -> error::Result<Option<Transaction>> {
         let id = TransactionId::new(network, txid)?;
-        dsql::with_conn(&self.db, async |c| transaction::db::get(c, &id).await).await
+        dsql::with_conn(&self.db, async |c| {
+            transaction::db::get(c, &id).await.optional()
+        })
+        .await
     }
 
     /// Ends the payment of `progress` as `outcome` with `ack`, in one
@@ -786,11 +794,10 @@ impl Broadcast {
         let Ok(mut conn) = self.db.conn().await else {
             return timeout;
         };
-        let stored = task::db::find_by_id(&mut conn, id).await;
+        let stored = task::db::get_by_id(&mut conn, id).await;
         drop(conn);
         let progress = stored
             .ok()
-            .flatten()
             .and_then(|(_, row, _, _)| row.state)
             .and_then(|state| serde_json::from_str::<Progress>(&state).ok());
         if let Some(progress) = progress {

@@ -27,7 +27,7 @@ pub(crate) struct NetworkIndex {
 }
 
 impl NetworkIndex {
-    /// One indexer step, what [`db::save`] writes: the tip as `after` has
+    /// One indexer step, what [`db::upsert`] writes: the tip as `after` has
     /// it, confirmed `confirmations` below it ([`base::Tips::confirmed`]),
     /// `checked_at` `now`, and each counter what it grew by since `before`
     /// (the stats last saved). `None` while no tip is known: nothing to
@@ -64,7 +64,7 @@ pub(crate) mod db {
     use crate::models::{int, schema::network_index};
 
     /// The `INSERT` of one step: `?1`..`?7` its tip, confirmed, indexed,
-    /// `checked_at` and counters, `?8`, `?9` its network ([`save`]).
+    /// `checked_at` and counters, `?8`, `?9` its network ([`upsert`]).
     const SAVE: &str = "
         INSERT INTO network_index
             (chain, network, tip, confirmed, indexed, checked_at, blocks, reorgs, failures)
@@ -92,7 +92,7 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When a value is out of range or the write fails.
-    pub(crate) async fn save(
+    pub(crate) async fn upsert(
         conn: &mut Conn,
         network: &base::Network,
         step: &NetworkIndex,
@@ -113,18 +113,17 @@ pub(crate) mod db {
         Ok(())
     }
 
-    /// `network`'s confirmed position; `None` while unknown (no row: no tip
-    /// yet).
-    pub(crate) async fn find_confirmed(
+    /// `network`'s confirmed position; not found while unknown (no row: no
+    /// tip yet).
+    pub(crate) async fn get_confirmed(
         conn: &mut Conn,
         network: &base::Network,
-    ) -> QueryResult<Option<i64>> {
+    ) -> QueryResult<i64> {
         network_index::table
             .filter(network_index::chain.eq(network.chain.as_str()))
             .filter(network_index::network.eq(&network.name))
             .select(network_index::confirmed)
             .first::<i64>(conn)
             .await
-            .optional()
     }
 }

@@ -516,6 +516,13 @@ pub trait ResultExt<T> {
     /// # Errors
     /// The error, of `kind`.
     fn with_kind(self, kind: Kind) -> Result<T>;
+
+    /// `None` for a [`Kind::NotFound`] error: a missing row the caller takes
+    /// as normal.
+    ///
+    /// # Errors
+    /// Any other error, unchanged.
+    fn optional(self) -> Result<Option<T>>;
 }
 
 impl<T, E: Into<Error>> ResultExt<T> for std::result::Result<T, E> {
@@ -529,6 +536,14 @@ impl<T, E: Into<Error>> ResultExt<T> for std::result::Result<T, E> {
 
     fn with_kind(self, kind: Kind) -> Result<T> {
         self.map_err(|error| error.into().with_kind(kind))
+    }
+
+    fn optional(self) -> Result<Option<T>> {
+        match self.map_err(Into::into) {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if error.kind == Kind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -704,6 +719,16 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn optional_takes_only_not_found_as_none() {
+        let found: Result<u8> = Ok(1);
+        assert_eq!(found.optional().unwrap(), Some(1));
+        let missing: Result<u8> = Err(Error::not_found("no wallet"));
+        assert_eq!(missing.optional().unwrap(), None);
+        let failed: Result<u8> = Err(Error::internal("the store failed"));
+        assert_eq!(failed.optional().unwrap_err().kind, Kind::Internal);
+    }
 
     #[test]
     fn the_body_has_each_part_only_when_set() {

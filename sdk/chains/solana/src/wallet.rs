@@ -2,9 +2,7 @@
 
 use std::sync::Arc;
 
-use base::{
-    Address, Addressed, Asset, Decimal, Future, Network, Networked, Signer, TransactionError,
-};
+use base::{Address, Addressed, Asset, Decimal, Network, Networked, Signer, TransactionError};
 use crypto::{Curve, Ed25519, PrivateKey as _, SecretBytes};
 use error::ResultExt as _;
 
@@ -21,27 +19,26 @@ pub struct WalletFactory {
     pub(crate) fees: Arc<Estimator>,
 }
 
+#[async_trait::async_trait]
 impl base::WalletFactory for WalletFactory {
-    fn generate(&self) -> Future<'_, error::Result<SecretBytes>> {
-        Box::pin(async move { Ok(KeyPair::generate(self.rpc.network())?.secret()) })
+    async fn generate(&self) -> error::Result<SecretBytes> {
+        Ok(KeyPair::generate(self.rpc.network())?.secret())
     }
 
-    fn from_pk(&self, secret: SecretBytes) -> Future<'_, error::Result<Arc<dyn base::Wallet>>> {
-        Box::pin(async move {
-            let key = KeyPair::import(&secret, self.rpc.network()).with_reason("invalid_secret")?;
-            let wallet: Arc<dyn base::Wallet> = Arc::new(Wallet {
-                key,
-                factory: self.clone(),
-            });
-            Ok(wallet)
-        })
+    async fn from_pk(&self, secret: SecretBytes) -> error::Result<Arc<dyn base::Wallet>> {
+        let key = KeyPair::import(&secret, self.rpc.network()).with_reason("invalid_secret")?;
+        let wallet: Arc<dyn base::Wallet> = Arc::new(Wallet {
+            key,
+            factory: self.clone(),
+        });
+        Ok(wallet)
     }
 
     /// Base58 of the 32-byte secret, or of the 64-byte keypair (the secret,
     /// then its public key, which must match).
-    fn from_pk_text(&self, text: &str) -> Future<'_, error::Result<Arc<dyn base::Wallet>>> {
+    async fn from_pk_text(&self, text: &str) -> error::Result<Arc<dyn base::Wallet>> {
         let secret = base58_key(text);
-        Box::pin(async move { self.from_pk(secret?).await })
+        self.from_pk(secret?).await
     }
 
     /// Canonical Base58 of 32 bytes, Solana's only textual form. An

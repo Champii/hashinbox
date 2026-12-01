@@ -2,9 +2,7 @@
 
 use std::sync::Arc;
 
-use base::{
-    Address, Addressed, Asset, Decimal, Future, Network, Networked, Signer, TransactionError,
-};
+use base::{Address, Addressed, Asset, Decimal, Network, Networked, Signer, TransactionError};
 use crypto::{Curve, SecretBytes};
 use error::{Kind, ResultExt as _};
 
@@ -23,26 +21,25 @@ pub struct WalletFactory {
     pub(crate) fees: Arc<Estimator>,
 }
 
+#[async_trait::async_trait]
 impl base::WalletFactory for WalletFactory {
-    fn generate(&self) -> Future<'_, error::Result<SecretBytes>> {
-        Box::pin(async move { Ok(KeyPair::generate(self.rpc.network())?.secret()) })
+    async fn generate(&self) -> error::Result<SecretBytes> {
+        Ok(KeyPair::generate(self.rpc.network())?.secret())
     }
 
-    fn from_pk(&self, secret: SecretBytes) -> Future<'_, error::Result<Arc<dyn base::Wallet>>> {
-        Box::pin(async move {
-            let key = KeyPair::import(&secret, self.rpc.network())
-                .with_kind(Kind::InvalidArgument)
-                .with_reason("invalid_secret")?;
-            let wallet: Arc<dyn base::Wallet> = Arc::new(Wallet {
-                key,
-                factory: self.clone(),
-            });
-            Ok(wallet)
-        })
+    async fn from_pk(&self, secret: SecretBytes) -> error::Result<Arc<dyn base::Wallet>> {
+        let key = KeyPair::import(&secret, self.rpc.network())
+            .with_kind(Kind::InvalidArgument)
+            .with_reason("invalid_secret")?;
+        let wallet: Arc<dyn base::Wallet> = Arc::new(Wallet {
+            key,
+            factory: self.clone(),
+        });
+        Ok(wallet)
     }
 
     /// 64 hexadecimal digits, `0x` optional.
-    fn from_pk_text(&self, text: &str) -> Future<'_, error::Result<Arc<dyn base::Wallet>>> {
+    async fn from_pk_text(&self, text: &str) -> error::Result<Arc<dyn base::Wallet>> {
         let text = text.trim();
         let digits = text
             .strip_prefix("0x")
@@ -57,7 +54,7 @@ impl base::WalletFactory for WalletFactory {
                 )
                 .with_reason("invalid_secret")
             });
-        Box::pin(async move { self.from_pk(secret?).await })
+        self.from_pk(secret?).await
     }
 
     /// Any-case `0x` hex; mixed case must carry a valid EIP-55 checksum.

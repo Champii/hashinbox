@@ -1,7 +1,7 @@
 //! Inputs and outputs of UTXO chains: what a transaction spends and what it
 //! creates, each with its collection.
 
-use crate::{Address, Addressed, Asset, Decimal, Future, Transacted, TransactionId};
+use crate::{Address, Addressed, Asset, Decimal, Transacted, TransactionId};
 
 /// Where a UTXO is: the output a `Received` leg created.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -119,6 +119,7 @@ impl<A: Addressed> IntoIterator for Inputs<A> {
 }
 
 /// Where spendable inputs are read.
+#[async_trait::async_trait]
 pub trait Store: Send + Sync {
     /// Every unspent output of `addresses`, as inputs to spend, in one read;
     /// each input names its address.
@@ -126,5 +127,5 @@ pub trait Store: Send + Sync {
     /// # Errors
     ///
     /// When the store cannot read.
-    fn find_unspent<'a>(&'a self, addresses: &'a [Address]) -> Future<'a, error::Result<Inputs>>;
+    async fn find_unspent(&self, addresses: &[Address]) -> error::Result<Inputs>;
 }

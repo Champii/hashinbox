@@ -10,7 +10,7 @@ use ::trigger::{
     amounts::Amount as _,
     selection::Target,
 };
-use base::{Asset, Assets, Decimal, Future, Network};
+use base::{Asset, Assets, Decimal, Network};
 use serde::{Deserialize, Serialize};
 use tasks::{Job, Worker as _};
 
@@ -45,6 +45,7 @@ pub(crate) struct SendInput {
     pub(crate) amount: Amount,
 }
 
+#[async_trait::async_trait]
 impl Action<Job> for Transfer {
     const NAME: &'static str = "send";
     type Input = SendInput;
@@ -84,75 +85,69 @@ impl Action<Job> for Transfer {
     /// Refuses many sources and many destinations, a source in another
     /// asset than the send's, a target not fully indexed, and a source not
     /// keyed here.
-    fn run<'a>(
-        &'a self,
-        send: &'a SendInput,
-        on: &'a mut Context<'_>,
-    ) -> Future<'a, ::error::Result<Vec<Job>>> {
-        Box::pin(async move {
-            let Some(sources) = on.wallets(&send.source).await? else {
-                bail!(FailedPrecondition, "a source is not fully indexed");
-            };
-            let Some(destinations) = on.wallets(&send.destination).await? else {
-                bail!(FailedPrecondition, "a destination is not fully indexed");
-            };
-            ensure!(
-                sources.values().all(|one| one.asset.id == send.asset),
-                FailedPrecondition,
-                "a source is not in the sent asset"
-            );
-            ensure!(
-                sources.len() <= 1 || destinations.len() <= 1,
-                FailedPrecondition,
-                "a send has many sources and many destinations"
-            );
-            // The side that is many is walked, the other is its one address;
-            // one to one is walked on the side the send names as `This`.
-            let per_source = match (sources.len(), destinations.len()) {
-                (1, 1) => !send.destination.is_this(),
-                (_, destinations) => destinations <= 1,
-            };
-            let (each, other) = if per_source {
-                (&sources, &destinations)
+    async fn run(&self, send: &SendInput, on: &mut Context<'_>) -> ::error::Result<Vec<Job>> {
+        let Some(sources) = on.wallets(&send.source).await? else {
+            bail!(FailedPrecondition, "a source is not fully indexed");
+        };
+        let Some(destinations) = on.wallets(&send.destination).await? else {
+            bail!(FailedPrecondition, "a destination is not fully indexed");
+        };
+        ensure!(
+            sources.values().all(|one| one.asset.id == send.asset),
+            FailedPrecondition,
+            "a source is not in the sent asset"
+        );
+        ensure!(
+            sources.len() <= 1 || destinations.len() <= 1,
+            FailedPrecondition,
+            "a send has many sources and many destinations"
+        );
+        // The side that is many is walked, the other is its one address;
+        // one to one is walked on the side the send names as `This`.
+        let per_source = match (sources.len(), destinations.len()) {
+            (1, 1) => !send.destination.is_this(),
+            (_, destinations) => destinations <= 1,
+        };
+        let (each, other) = if per_source {
+            (&sources, &destinations)
+        } else {
+            (&destinations, &sources)
+        };
+        let Some(other) = other.values().next() else {
+            return Ok(Vec::new());
+        };
+        let network = on.network().clone();
+        let asset = Asset {
+            network: network.clone(),
+            id: send.asset.clone(),
+        };
+        let mut jobs = Vec::new();
+        for one in each.values() {
+            let (from, to) = if per_source {
+                (one, other)
             } else {
-                (&destinations, &sources)
+                (other, one)
             };
-            let Some(other) = other.values().next() else {
-                return Ok(Vec::new());
-            };
-            let network = on.network().clone();
-            let asset = Asset {
-                network: network.clone(),
-                id: send.asset.clone(),
-            };
-            let mut jobs = Vec::new();
-            for one in each.values() {
-                let (from, to) = if per_source {
-                    (one, other)
-                } else {
-                    (other, one)
-                };
-                // A watch-only source cannot sign: passed over, like a zero
-                // amount.
-                if !from.keyed {
-                    continue;
-                }
-                let mut alone = on.with(each.only(one)?);
-                let amount = send.amount.atomic(&mut alone, &asset).await?;
-                let Some(amount) = amount.filter(|amount| *amount > Decimal::zero()) else {
-                    continue;
-                };
-                jobs.push(Broadcast::job(&SendIntent {
-                    chain: network.chain.as_str().to_owned(),
-                    network: network.name.clone(),
-                    address: from.address.value.clone(),
-                    asset: send.asset.clone(),
-                    to: to.address.value.clone(),
-                    amount: amount.to_string(),
-                    fee: base::FeeLevel::Normal,
-                })?);
+            // A watch-only source cannot sign: passed over, like a zero
+            // amount.
+            if !from.keyed {
+                continue;
             }
-            Ok(jobs)
-        })
+            let mut alone = on.with(each.only(one)?);
+            let amount = send.amount.atomic(&mut alone, &asset).await?;
+            let Some(amount) = amount.filter(|amount| *amount > Decimal::zero()) else {
+                continue;
+            };
+            jobs.push(Broadcast::job(&SendIntent {
+                chain: network.chain.as_str().to_owned(),
+                network: network.name.clone(),
+                address: from.address.value.clone(),
+                asset: send.asset.clone(),
+                to: to.address.value.clone(),
+                amount: amount.to_string(),
+                fee: base::FeeLevel::Normal,
+            })?);
+        }
+        Ok(jobs)
     }
 }

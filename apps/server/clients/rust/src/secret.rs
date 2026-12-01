@@ -1,8 +1,8 @@
 //! Hand-written: a key's [`Secret`] and the sessions it signs (design 096).
 //!
 //! A key session is an HS256 JWT: header `{typ, alg, kid}`, claims `iss`
-//! (= `kid`, the key's `hip/…` id), `sub?`, `iat`, `exp`, `scopes`
-//! (packed), the HMAC key the whole `his/…` text as given. The secret
+//! (= `kid`, the key's `hip/…` id), `sub?`, `iat`, `exp`, `jti` (its id,
+//! 16 base-58 characters), `scopes` (packed), the HMAC key the whole `his/…` text as given. The secret
 //! itself never goes over the wire.
 //!
 //! **Clocks:** the server takes `iat` at most 60 s ahead of its clock, and
@@ -73,12 +73,18 @@ impl Secret {
     ///
     /// # Errors
     ///
-    /// When its TTL is under 1 s.
+    /// When its TTL is under 1 s, its `jti` is not 16 base-58 characters,
+    /// or the OS gives no random bytes for one.
     pub fn issue(&self, issue: Issue) -> Result<Session, Invalid> {
         let ttl = issue.ttl.as_secs();
         if ttl == 0 {
             return Err(Invalid("a session lasts 1 s at least".into()));
         }
+        let jti = match issue.jti {
+            Some(jti) if is_session_id(&jti) => jti,
+            Some(_) => return Err(Invalid("a jti is 16 base-58 characters".into())),
+            None => session_id()?,
+        };
         let iat = issue.issued_at.unwrap_or_else(now);
         let header = Header {
             typ: "JWT".into(),
@@ -90,7 +96,7 @@ impl Secret {
             sub: issue.subject,
             iat,
             exp: iat + i64::try_from(ttl).unwrap_or(0),
-            jti: None,
+            jti: Some(jti),
             scopes: issue.scopes.pack(),
             amr: Vec::new(),
         };
@@ -105,14 +111,39 @@ impl Secret {
     }
 }
 
+/// A session id's characters: base 58.
+const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+/// A session id's length.
+const ID_LENGTH: usize = 16;
+
+/// A new session id: 16 base-58 characters from the OS's random.
+fn session_id() -> Result<String, Invalid> {
+    let mut id = String::with_capacity(ID_LENGTH);
+    while id.len() < ID_LENGTH {
+        let mut bytes = [0; 32];
+        getrandom::fill(&mut bytes).map_err(|_| Invalid("no random bytes".into()))?;
+        // Under 232 (4 × 58), a byte picks a character unbiased.
+        let picked = bytes.into_iter().filter(|byte| *byte < 232);
+        let chars = picked.map(|byte| char::from(ALPHABET[usize::from(byte % 58)]));
+        id.extend(chars.take(ID_LENGTH - id.len()));
+    }
+    Ok(id)
+}
+
+/// Whether `text` is 16 base-58 characters.
+fn is_session_id(text: &str) -> bool {
+    text.len() == ID_LENGTH && text.bytes().all(|byte| ALPHABET.contains(&byte))
+}
+
 /// What a [`Secret`] signs: scopes, a subject, a TTL (10 minutes unless
-/// set).
+/// set), its id (`jti`, random unless set).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Issue {
     pub(crate) scopes: Scopes,
     subject: Option<String>,
     pub(crate) ttl: Duration,
     issued_at: Option<i64>,
+    jti: Option<String>,
 }
 
 impl Default for Issue {
@@ -122,6 +153,7 @@ impl Default for Issue {
             subject: None,
             ttl: Duration::from_secs(10 * 60),
             issued_at: None,
+            jti: None,
         }
     }
 }
@@ -160,6 +192,13 @@ impl Issue {
     #[must_use]
     pub fn ttl(mut self, ttl: Duration) -> Self {
         self.ttl = ttl;
+        self
+    }
+
+    /// With id `jti` (16 base-58 characters) in place of a random one.
+    #[must_use]
+    pub fn jti(mut self, jti: impl Into<String>) -> Self {
+        self.jti = Some(jti.into());
         self
     }
 

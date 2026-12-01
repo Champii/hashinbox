@@ -10,7 +10,7 @@ use std::sync::{Arc, RwLock};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 
 use crate::client::http::{Answer, BoxFuture, Middleware, Retry, Sent};
-use crate::client::{ApiError, reason};
+use crate::error::{ApiError, reason};
 use crate::models::Kind;
 use crate::operations::SESSION_CREATE;
 use crate::session::Session;

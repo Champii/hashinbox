@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use base::{Address, Asset, Future};
+use base::{Address, Asset};
 
 use crate::selection::{Index, Selector};
 
@@ -11,15 +11,13 @@ use crate::selection::{Index, Selector};
 /// consistent read: only fully indexed ones (indexed through a live block at
 /// or above the confirmed position, the universe [`Selector::Not`] is
 /// relative to), each with its balances at that position.
+#[async_trait::async_trait]
 pub trait Store: Send {
     /// The indexes `selector` picks.
-    fn select<'a>(&'a mut self, selector: &'a Selector) -> Future<'a, error::Result<Vec<Index>>>;
+    async fn select(&mut self, selector: &Selector) -> error::Result<Vec<Index>>;
 
     /// Of `wanted`, the fully indexed ones; the rest are left out.
-    fn find<'a>(
-        &'a mut self,
-        wanted: &'a [(Address, Asset)],
-    ) -> Future<'a, error::Result<Vec<Index>>>;
+    async fn find(&mut self, wanted: &[(Address, Asset)]) -> error::Result<Vec<Index>>;
 }
 
 /// A [`Store`] over another that answers each selector, and each set of
@@ -42,29 +40,23 @@ impl<'s> CachedStore<'s> {
     }
 }
 
+#[async_trait::async_trait]
 impl Store for CachedStore<'_> {
-    fn select<'a>(&'a mut self, selector: &'a Selector) -> Future<'a, error::Result<Vec<Index>>> {
-        Box::pin(async move {
-            if let Some(found) = self.selected.get(selector) {
-                return Ok(found.clone());
-            }
-            let found = self.store.select(selector).await?;
-            self.selected.insert(selector.clone(), found.clone());
-            Ok(found)
-        })
+    async fn select(&mut self, selector: &Selector) -> error::Result<Vec<Index>> {
+        if let Some(found) = self.selected.get(selector) {
+            return Ok(found.clone());
+        }
+        let found = self.store.select(selector).await?;
+        self.selected.insert(selector.clone(), found.clone());
+        Ok(found)
     }
 
-    fn find<'a>(
-        &'a mut self,
-        wanted: &'a [(Address, Asset)],
-    ) -> Future<'a, error::Result<Vec<Index>>> {
-        Box::pin(async move {
-            if let Some(found) = self.found.get(wanted) {
-                return Ok(found.clone());
-            }
-            let found = self.store.find(wanted).await?;
-            self.found.insert(wanted.to_vec(), found.clone());
-            Ok(found)
-        })
+    async fn find(&mut self, wanted: &[(Address, Asset)]) -> error::Result<Vec<Index>> {
+        if let Some(found) = self.found.get(wanted) {
+            return Ok(found.clone());
+        }
+        let found = self.store.find(wanted).await?;
+        self.found.insert(wanted.to_vec(), found.clone());
+        Ok(found)
     }
 }

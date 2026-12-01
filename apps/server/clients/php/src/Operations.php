@@ -102,7 +102,7 @@ final readonly class KeyRevokeRequest implements Request
 /**
  * Revoke a key: `DELETE /v1/user/keys/{id}`.
  *
- * The key (its secret) and every session it signed answer 401 for good. `id` is the key's id without `hip/`.
+ * Every session the key signed answers 401 for good. `id` is the key's id without `hip/`.
  */
 function keyRevoke(Client $client, KeyRevokeRequest $request): void
 {
@@ -352,144 +352,6 @@ function ownUserUpdate(Client $client, OwnUserUpdateRequest $request): IssuedSes
 }
 
 /**
- * `POST /v1/recovery`.
- */
-const RECOVERY_CREATE = new Operation(
-    id: 'recovery_create',
-    method: 'POST',
-    path: '/v1/recovery',
-    templates: ['com.hashinbox.recovery'],
-);
-
-/**
- * The input of `recoveryCreate`.
- */
-final readonly class RecoveryCreateRequest implements Request
-{
-    public function operation(): Operation
-    {
-        return RECOVERY_CREATE;
-    }
-
-    public function params(): array
-    {
-        return [];
-    }
-
-    public function query(): array
-    {
-        return [];
-    }
-
-    public function content(): ?string
-    {
-        return null;
-    }
-}
-
-/**
- * Create or replace the recovery passphrase: `POST /v1/recovery`.
- *
- * 12 new BIP39 words, answered this once, in place of any passphrase set; only their argon2id hash is kept. Replacing ends every session the old words made (`session_expired`). They sign in as any user (`POST /v1/session` with `passphrase`), two-factor still asked: whoever holds them is every user without two-factor.
- */
-function recoveryCreate(Client $client, RecoveryCreateRequest $request = new RecoveryCreateRequest()): RecoveryCreated
-{
-    return RecoveryCreated::fromJson(Json::object($client->send($request)));
-}
-
-/**
- * `DELETE /v1/recovery`.
- */
-const RECOVERY_DELETE = new Operation(
-    id: 'recovery_delete',
-    method: 'DELETE',
-    path: '/v1/recovery',
-    templates: ['com.hashinbox.recovery'],
-);
-
-/**
- * The input of `recoveryDelete`.
- */
-final readonly class RecoveryDeleteRequest implements Request
-{
-    public function operation(): Operation
-    {
-        return RECOVERY_DELETE;
-    }
-
-    public function params(): array
-    {
-        return [];
-    }
-
-    public function query(): array
-    {
-        return [];
-    }
-
-    public function content(): ?string
-    {
-        return null;
-    }
-}
-
-/**
- * Remove the recovery passphrase: `DELETE /v1/recovery`.
- *
- * Passphrase logins are off (refused as wrong credentials) and every session the words made ends (`session_expired`). 204 when none is set too.
- */
-function recoveryDelete(Client $client, RecoveryDeleteRequest $request = new RecoveryDeleteRequest()): void
-{
-    $client->send($request);
-}
-
-/**
- * `GET /v1/recovery`.
- */
-const RECOVERY_GET = new Operation(
-    id: 'recovery_get',
-    method: 'GET',
-    path: '/v1/recovery',
-    templates: ['com.hashinbox.recovery'],
-);
-
-/**
- * The input of `recoveryGet`.
- */
-final readonly class RecoveryGetRequest implements Request
-{
-    public function operation(): Operation
-    {
-        return RECOVERY_GET;
-    }
-
-    public function params(): array
-    {
-        return [];
-    }
-
-    public function query(): array
-    {
-        return [];
-    }
-
-    public function content(): ?string
-    {
-        return null;
-    }
-}
-
-/**
- * Read whether the recovery passphrase is set: `GET /v1/recovery`.
- *
- * Whether a passphrase is set and when it was created; never its words or hash. Needs `recovery`, as the other recovery routes do.
- */
-function recoveryGet(Client $client, RecoveryGetRequest $request = new RecoveryGetRequest()): Recovery
-{
-    return Recovery::fromJson(Json::object($client->send($request)));
-}
-
-/**
  * `POST /v1/session`.
  */
 const SESSION_CREATE = new Operation(id: 'session_create', method: 'POST', path: '/v1/session', templates: []);
@@ -523,9 +385,9 @@ final readonly class SessionCreateRequest implements Request
 }
 
 /**
- * Log in, or sign a key's session: `POST /v1/session`.
+ * Log in: `POST /v1/session`.
  *
- * With `email` and `password` or `passphrase` (the recovery passphrase, any user's email; and the 6-digit code as header `X-Totp` once two-factor is on) and no `Authorization`: a session of the user, its scopes or fewer, its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used already) answers the same 401 `wrong_credentials`; the rest right without `X-Totp` answers 401 `totp_required`. With `Authorization: Bearer his/…`: a session of the key, signed here, for a caller that cannot sign (`sub`, `scopes` covered by the key's).
+ * With `email` and `password` or `passphrase` (the recovery passphrase, any user's email; and the 6-digit code as header `X-Totp` once two-factor is on) and no `Authorization`: a session of the user, its scopes or fewer, its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used already) answers the same 401 `wrong_credentials`; the rest right without `X-Totp` answers 401 `totp_required`. Never a key's session: a key signs its own.
  */
 function sessionCreate(Client $client, SessionCreateRequest $request): IssuedSession
 {
@@ -2528,7 +2390,7 @@ const SETTING_UPDATE = new Operation(
     id: 'setting_update',
     method: 'PUT',
     path: '/v1/settings/{key}',
-    templates: ['com.hashinbox.settings'],
+    templates: ['com.hashinbox.settings', 'com.hashinbox.recovery'],
 );
 
 /**
@@ -2565,11 +2427,11 @@ final readonly class SettingUpdateRequest implements Request
 /**
  * Write a setting: `PUT /v1/settings/{key}`.
  *
- * Stores the setting's value once it parses as the setting's type and passes its check. Whether it is public is the declaration's, never the request's. A secret setting is never written here: 403 `permission_denied`.
+ * Stores the setting's value once it parses as the setting's type and passes its check, as its declaration keeps it (`recovery_passphrase`: 12 BIP39 words, kept as their argon2id hash). `null`, where the type takes it, drops it back to its default. Whether it is public is the declaration's, never the request's. A secret setting is answered as listed: never its value. `recovery_passphrase` also needs `recovery`.
  */
-function settingUpdate(Client $client, SettingUpdateRequest $request): Setting
+function settingUpdate(Client $client, SettingUpdateRequest $request): Setting|SecretSetting
 {
-    return Setting::fromJson(Json::object($client->send($request)));
+    return listedFromJson($client->send($request));
 }
 
 /**
@@ -2611,7 +2473,7 @@ final readonly class SettingsListRequest implements Request
 /**
  * List the settings: `GET /v1/settings`.
  *
- * Every setting the server declares: its key, value (its default when never written), default, whether it is public, description and type. A secret setting (`recovery_passphrase`) shows only its key, whether it is set and its description.
+ * Every setting the server declares: its key, value (its default when never written), default, whether it is public, description and type. A secret setting (`recovery_passphrase`) shows only its key, whether it is set, when it was last set and its description.
  */
 function settingsList(Client $client, SettingsListRequest $request = new SettingsListRequest()): SettingList
 {

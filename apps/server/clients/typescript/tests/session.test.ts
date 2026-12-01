@@ -18,6 +18,7 @@ interface Vectors {
     scopes: string;
     iat: number;
     exp: number;
+    jti: string;
     token: string;
   }[];
   user: {
@@ -43,10 +44,30 @@ test("a key's session is the server's, byte for byte", async () => {
       subject: vector.sub ?? undefined,
       ttl: vector.exp - vector.iat,
       issuedAt: vector.iat,
+      jti: vector.jti,
     });
     assert.equal(session.token, vector.token);
     assert.equal(session.issuer, vectors.id);
   }
+});
+
+test("a session's jti is 16 random base-58 characters, or the one given", async () => {
+  const secret = Secret.parse(vectors.id, vectors.secret);
+  const jti = (session: Session) =>
+    (
+      JSON.parse(
+        Buffer.from(session.token.split(".")[1], "base64url").toString(),
+      ) as { jti: string }
+    ).jti;
+  const ids = await Promise.all(
+    [1, 2, 3].map(async () => jti(await secret.issue({ scopes: "" }))),
+  );
+  for (const id of ids) assert.match(id, /^[1-9A-HJ-NP-Za-km-z]{16}$/);
+  assert.equal(new Set(ids).size, 3);
+  const given = await secret.issue({ scopes: "", jti: "Ac8Fz2Pq9WxLm4Rt" });
+  assert.equal(jti(given), "Ac8Fz2Pq9WxLm4Rt");
+  for (const bad of ["Ac8Fz2Pq9WxLm4R", "Ac8Fz2Pq9WxLm4R0"])
+    await assert.rejects(secret.issue({ scopes: "", jti: bad }));
 });
 
 test("a secret with a typo is refused", () => {

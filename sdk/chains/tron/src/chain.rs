@@ -1,7 +1,7 @@
 //! [`Chain`]: Tron blocks as `base` blocks, confirmed `confirmations` below
 //! the tip.
 
-use base::{Block, Blocks, Chained, Dated, Future, Line, Network, Networked, Tips};
+use base::{Block, Blocks, Chained, Dated, Line, Network, Networked, Tips};
 
 use crate::{Client, Tokens};
 
@@ -41,9 +41,10 @@ impl Networked for Chain {
     }
 }
 
+#[async_trait::async_trait]
 impl Chained for Chain {
-    fn tips(&self) -> Future<'_, error::Result<Tips>> {
-        Box::pin(self.rpc.tips())
+    async fn tips(&self) -> error::Result<Tips> {
+        self.rpc.tips().await
     }
 
     fn confirmations(&self) -> u64 {
@@ -52,24 +53,21 @@ impl Chained for Chain {
 
     /// Tron skips no number: a block the node does not hold yet is an
     /// error, not `None`.
-    fn block(&self, position: u64) -> Future<'_, error::Result<Option<Block>>> {
-        Box::pin(async move {
-            let block = self.blocks(position, position).await?.first().cloned();
-            error::ensure!(
-                block.is_some(),
-                OutOfRange,
-                reason = "not_yet",
-                "Tron block {position} is not available yet"
-            );
-            Ok(block)
-        })
+    async fn block(&self, position: u64) -> error::Result<Option<Block>> {
+        let block = self.blocks(position, position).await?.first().cloned();
+        error::ensure!(
+            block.is_some(),
+            OutOfRange,
+            reason = "not_yet",
+            "Tron block {position} is not available yet"
+        );
+        Ok(block)
     }
 
-    fn blocks(&self, start: u64, end: u64) -> Future<'_, error::Result<Blocks>> {
-        Box::pin(
-            self.rpc
-                .blocks(start, end, &self.tokens, self.confirmations),
-        )
+    async fn blocks(&self, start: u64, end: u64) -> error::Result<Blocks> {
+        self.rpc
+            .blocks(start, end, &self.tokens, self.confirmations)
+            .await
     }
 
     /// The tip less `max_depth`; none set: no line. Tron reads no balance
@@ -80,8 +78,9 @@ impl Chained for Chain {
 }
 
 /// Finds blocks by time through header-only reads.
+#[async_trait::async_trait]
 impl Dated for Chain {
-    fn time(&self, position: u64) -> Future<'_, error::Result<Option<u64>>> {
-        Box::pin(async move { Ok(Some(self.rpc.time(position).await?)) })
+    async fn time(&self, position: u64) -> error::Result<Option<u64>> {
+        Ok(Some(self.rpc.time(position).await?))
     }
 }

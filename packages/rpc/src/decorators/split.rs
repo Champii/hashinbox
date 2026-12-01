@@ -2,9 +2,7 @@
 
 use std::num::NonZeroUsize;
 
-use crate::{
-    Answer, Batch, BoxFuture, Client, Endpoint, Error, RawJson, Request, Url, client::answer,
-};
+use crate::{Answer, Batch, Client, Endpoint, Error, RawJson, Request, Url, client::answer};
 
 /// What [`Split`] reads from a node's URL.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -60,17 +58,18 @@ impl<C: Client> Split<C> {
     }
 }
 
+#[async_trait::async_trait]
 impl<C: Client> Client for Split<C> {
-    fn request<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<RawJson, Error>> {
-        self.inner.request(request)
+    async fn request(&self, request: Request) -> Result<RawJson, Error> {
+        self.inner.request(request).await
     }
 
-    fn batch<'a>(&'a self, batch: Batch) -> BoxFuture<'a, Result<Vec<Answer>, Error>> {
-        Box::pin(self.send(batch))
+    async fn batch(&self, batch: Batch) -> Result<Vec<Answer>, Error> {
+        self.send(batch).await
     }
 
-    fn broadcast<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<(), Error>> {
-        self.inner.broadcast(request)
+    async fn broadcast(&self, request: Request) -> Result<(), Error> {
+        self.inner.broadcast(request).await
     }
 
     fn endpoint(&self) -> Option<&Endpoint> {

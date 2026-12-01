@@ -11,6 +11,8 @@ import base64
 import hashlib
 import hmac
 import json
+import re
+import secrets
 import time
 import zlib
 
@@ -20,6 +22,7 @@ from .session import Session
 __all__ = ["Secret"]
 
 _ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+_JTI = re.compile(f"[{_ALPHABET}]{{16}}")
 
 
 class Secret:
@@ -51,19 +54,24 @@ class Secret:
         subject: str | None = None,
         ttl: int = 600,
         issued_at: int | None = None,
+        jti: str | None = None,
     ) -> Session:
         """A session of the key, HS256-signed here (`iss` = `kid` = its id):
         `scopes` (none when None; the server refuses any the key does not
         cover), for `subject`, lasting `ttl` seconds (1 at least) from
-        `issued_at` (the clock's by default)."""
+        `issued_at` (the clock's by default), its id `jti` (16 base-58
+        characters; random when None)."""
         if ttl < 1:
             raise ValueError("ttl is 1 second at least")
+        jti = _session_id() if jti is None else jti
+        if not _JTI.fullmatch(jti):
+            raise ValueError("a jti is 16 base-58 characters")
         held = scopes if isinstance(scopes, Scopes) else Scopes.parse(scopes or "")
         iat = int(time.time()) if issued_at is None else issued_at
         claims: dict[str, object] = {"iss": self.id}
         if subject is not None:
             claims["sub"] = subject
-        claims |= {"iat": iat, "exp": iat + ttl, "scopes": held.pack()}
+        claims |= {"iat": iat, "exp": iat + ttl, "jti": jti, "scopes": held.pack()}
         header = {"typ": "JWT", "alg": "HS256", "kid": self.id}
         body = f"{_part(header)}.{_part(claims)}"
         mac = hmac.new(self._value.encode(), body.encode(), hashlib.sha256)
@@ -71,6 +79,11 @@ class Secret:
 
     def __repr__(self) -> str:
         return f"Secret({self.id!r}, …)"
+
+
+def _session_id() -> str:
+    """A new session id: 16 base-58 characters from the OS's random."""
+    return "".join(secrets.choice(_ALPHABET) for _ in range(16))
 
 
 def _part(value: object) -> str:

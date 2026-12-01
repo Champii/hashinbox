@@ -6,6 +6,7 @@
 //! payments are two jobs, run in order, each failing on its own; the second
 //! runs while the first waits for its check.
 
+use error::ResultExt as _;
 use std::sync::Arc;
 
 use base::{
@@ -131,7 +132,10 @@ impl Fixture {
     async fn recorded(&self, txid: &str) -> Option<Option<i64>> {
         let id = TransactionId::new(&network(), txid).expect("an id");
         let mut conn = self.db.conn().await.expect("a connection");
-        let kept = transaction::db::get(&mut conn, &id).await.expect("a read");
+        let kept = transaction::db::get(&mut conn, &id)
+            .await
+            .optional()
+            .expect("a read");
         kept.filter(|kept| kept.block.is_none())
             .map(|kept| kept.broadcasted_at)
     }
@@ -141,7 +145,7 @@ impl Fixture {
         let sender = base::Address::new(network(), "sender");
         let mut conn = self.db.conn().await.expect("a connection");
         let paused = base::IndexState::Paused;
-        wallet_index::db::set_state(&mut conn, &sender, Some("native"), paused, None)
+        wallet_index::db::update_state(&mut conn, &sender, Some("native"), paused, None)
             .await
             .expect("a write");
     }

@@ -17,15 +17,16 @@ use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use error::Error;
+use error::{Error, ResultExt as _};
 
 use crate::{
     api::{AppState, IndexParams},
-    models::{Caller, UserKey, user, user_key},
-    usecase::{
-        keys::{self, NewKey},
-        sessions::{self, Packed},
+    auth, events,
+    models::{
+        Session, User, UserKey, user,
+        user_key::{self, KeySecret},
     },
+    usecase::{now, sessions::Packed},
 };
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
@@ -65,16 +66,16 @@ struct ListResponse {
     tag = "auth"
 )]
 async fn list(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     index: Result<Query<IndexParams>, QueryRejection>,
 ) -> Result<Json<ListResponse>, Error> {
-    scope::require!(caller, "com.hashinbox.users.keys:read");
+    scope::require!(session, "com.hashinbox.users.keys:read");
     let Query(index) = index?;
     let page = index.page("key list")?;
     let limit = page.limit;
     let keys = dsql::with_conn(&state.db, async |c| {
-        user_key::db::find_page_of_user(c, &caller.user.id, page).await
+        user_key::db::find_page(c, &session.user.id, page).await
     })
     .await?;
     Ok(Json(ListResponse {
@@ -107,7 +108,7 @@ impl CreateRequest {
     pub(crate) fn validate(&self) -> Result<(), Error> {
         user::check_name(self.name.trim())?;
         if let Some(scopes) = &self.scopes {
-            sessions::unpacked(scopes)?;
+            auth::unpacked(scopes)?;
         }
         Ok(())
     }
@@ -119,9 +120,9 @@ impl CreateRequest {
 struct CreateResponse {
     /// The key.
     key: UserKey,
-    /// `his/…`: its secret, never shown again. A bearer token as it is, and
-    /// the HS256 key, as it is, of the sessions the key signs (`kid` and
-    /// `iss`: the key's id).
+    /// `his/…`: its secret, never shown again. Never a bearer token: the
+    /// HS256 key, as it is, of the sessions the key signs (`kid` and `iss`:
+    /// the key's id).
     secret: String,
 }
 
@@ -144,23 +145,31 @@ struct CreateResponse {
     tag = "auth"
 )]
 async fn create(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     request: Result<Json<CreateRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<CreateResponse>), Error> {
-    scope::require!(caller, "com.hashinbox.users.keys");
+    scope::require!(session, "com.hashinbox.users.keys");
     let Json(request) = request?;
     request.validate()?;
-    let new = NewKey {
-        name: request.name.trim().to_owned(),
-        scopes: request.scopes,
-        expires_at: request.expires_at,
+    let (user, within) = (&session.user, &session.claims.scopes);
+    // Its scopes covered by the creator's session's; theirs when absent.
+    let scopes = match &request.scopes {
+        Some(packed) => auth::narrowed(packed, within)?,
+        None => within.clone(),
     };
-    let (user, within) = (&caller.user, &caller.session.scopes);
-    let (key, secret) = dsql::with_conn(&state.db, async |c| {
-        keys::create(c, user, within, new).await
-    })
-    .await?;
+    let secret = KeySecret::generate()?;
+    let key = UserKey::new(
+        user.id.clone(),
+        request.name.trim().to_owned(),
+        scopes,
+        request.expires_at,
+        &secret,
+        now(),
+    )?;
+    dsql::with_conn(&state.db, async |c| user_key::db::insert(c, &key).await).await?;
+    tracing::info!(target: events::AUTH_KEY_CREATED, key = key.id, user = user.id);
+    let secret = secret.reveal().to_owned();
     Ok((StatusCode::CREATED, Json(CreateResponse { key, secret })))
 }
 
@@ -185,7 +194,7 @@ impl KeyPath {
     path = "/v1/user/keys/{id}",
     operation_id = "key_revoke",
     summary = "Revoke a key",
-    description = "The key (its secret) and every session it signed answer 401 for good. `id` \
+    description = "Every session the key signed answers 401 for good. `id` \
         is the key's id without `hip/`.",
     params(KeyPath),
     responses(
@@ -199,15 +208,15 @@ impl KeyPath {
     tag = "auth"
 )]
 async fn revoke(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<KeyPath>,
 ) -> Result<StatusCode, Error> {
-    scope::require!(caller, "com.hashinbox.users.keys");
-    dsql::with_conn(&state.db, async |c| {
-        keys::revoke(c, &caller.user, &path.key_id()).await
-    })
-    .await?;
+    scope::require!(session, "com.hashinbox.users.keys");
+    let id = path.key_id();
+    // It and every session it signed refused for good.
+    change(&state, &session.user, &id, user_key::db::revoke).await?;
+    tracing::info!(target: events::AUTH_KEY_REVOKED, key = id, user = session.user.id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -229,14 +238,40 @@ async fn revoke(
     tag = "auth"
 )]
 async fn rotate(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<KeyPath>,
 ) -> Result<Json<UserKey>, Error> {
-    scope::require!(caller, "com.hashinbox.users.keys");
-    let key = dsql::with_conn(&state.db, async |c| {
-        keys::rotate(c, &caller.user, &path.key_id()).await
-    })
+    scope::require!(session, "com.hashinbox.users.keys");
+    // Every session it signed until now refused; the key keeps working.
+    let key = change(
+        &state,
+        &session.user,
+        &path.key_id(),
+        user_key::db::invalidate,
+    )
     .await?;
     Ok(Json(key))
+}
+
+/// Runs `change` (revoke or invalidate) on `user`'s key `id` at now: the
+/// key, changed. Not found when `user` has no such key, or it is revoked.
+async fn change(
+    state: &AppState,
+    user: &User,
+    id: &str,
+    change: impl AsyncFnOnce(&mut dsql::Conn, &str, &str, i64) -> diesel::QueryResult<usize>,
+) -> Result<UserKey, Error> {
+    let at = now();
+    let changed = dsql::with_conn(&state.db, async |c| {
+        dsql::begin(c, async |tx| {
+            if change(tx, &user.id, id, at).await? == 0 {
+                return Ok::<_, Error>(None);
+            }
+            user_key::db::get(tx, id).await.optional()
+        })
+        .await
+    })
+    .await?;
+    changed.ok_or_else(|| Error::not_found("no such key, or revoked already"))
 }

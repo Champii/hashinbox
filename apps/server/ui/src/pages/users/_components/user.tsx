@@ -13,7 +13,7 @@ import { useState, type SubmitEvent } from 'react';
 import {
   ownUserUpdate,
   keysListOperation,
-  recoveryCreateOperation,
+  settingUpdateOperation,
   userUpdate,
   userUpdateOperation,
   type UpdateUserRequest,
@@ -64,7 +64,7 @@ export function UserDetail({
   const updates = useCan(userUpdateOperation, { id: user.id });
   const manages = updates && user.id !== me.user.id;
   const readsKeys = useCan(keysListOperation);
-  const recovers = useCan(recoveryCreateOperation);
+  const recovers = useCan(settingUpdateOperation);
   const disabled = user.disabled_at != null;
   const [password, setPassword] = useState(false);
   const [editing, setEditing] = useState(false);

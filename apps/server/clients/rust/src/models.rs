@@ -178,8 +178,7 @@ pub struct CreateKeyRequest {
 }
 
 /// `POST /v1/session` body: `email` and `password` or `passphrase` (and
-/// the `X-Totp` header) log in; with `Authorization: Bearer his/…`, the key's session,
-/// for `sub`.
+/// the `X-Totp` header) log in.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CreateSessionRequest {
     /// A login: the user's email.
@@ -192,15 +191,11 @@ pub struct CreateSessionRequest {
     /// A login: the user's password; or `passphrase`, not both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
-    /// Fewer scopes than the issuer's, packed
-    /// (`{"com.hashinbox": ["wallets[x]:read"]}`); the issuer's when
+    /// Fewer scopes than the user's, packed
+    /// (`{"com.hashinbox": ["wallets[x]:read"]}`); the user's when
     /// absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<BTreeMap<String, ScopeGroup>>,
-    /// A key's session: who it is for (a customer); logged, grants
-    /// nothing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sub: Option<String>,
     /// Seconds it lasts, 1 or more; 43200 when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl: Option<i64>,
@@ -265,9 +260,9 @@ pub struct CreateWalletRequest {
 pub struct CreatedKey {
     /// The key.
     pub key: UserKey,
-    /// `his/…`: its secret, never shown again. A bearer token as it is, and
-    /// the HS256 key, as it is, of the sessions the key signs (`kid` and
-    /// `iss`: the key's id).
+    /// `his/…`: its secret, never shown again. Never a bearer token: the
+    /// HS256 key, as it is, of the sessions the key signs (`kid` and `iss`:
+    /// the key's id).
     pub secret: String,
 }
 
@@ -797,18 +792,6 @@ pub struct LogTargets {
     pub targets: Vec<String>,
 }
 
-/// One `market` row.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Market {
-    /// Whether it is asked for quotes.
-    pub feed: bool,
-    /// Its implementation: `binance`, `kraken`, `coinbase`, `bitstamp` or
-    /// `coingecko`.
-    pub name: String,
-    /// Unix ms it was last changed.
-    pub updated_at: i64,
-}
-
 /// One `market_candle_1h` row: open, high, low and close are exact decimal
 /// USD.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -845,7 +828,7 @@ pub struct MarketList {
     pub prices: BTreeMap<String, String>,
 }
 
-/// A market and when it last answered.
+/// A market and when its last quote answered.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MarketListing {
     /// Whether it is asked for quotes.
@@ -1107,24 +1090,6 @@ pub struct NewNetwork {
     pub testnet: bool,
 }
 
-/// `GET /v1/recovery`: whether a passphrase is set, never its words.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Recovery {
-    /// When it was created (Unix ms); absent when none is set.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created_at: Option<i64>,
-    /// Whether a passphrase is set.
-    pub set: bool,
-}
-
-/// `POST /v1/recovery`: the words, shown this once.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RecoveryCreated {
-    /// 12 BIP39 English words, space-separated. Only their hash is kept:
-    /// they are never shown again.
-    pub passphrase: String,
-}
-
 /// The health of every indexed network.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Report {
@@ -1336,6 +1301,9 @@ pub struct SecretSetting {
     pub key: String,
     /// Whether it has been set.
     pub set: bool,
+    /// When it was last set (Unix ms); absent when not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<i64>,
 }
 
 /// `POST /v1/wallets/{id}/transactions` body: one payment from the path's
@@ -1381,7 +1349,7 @@ pub struct SessionRead {
     /// How its login proved who it is (`pwd` or `passphrase`, then `otp`);
     /// empty for a key's.
     pub amr: Vec<Amr>,
-    /// Unix seconds; a key's bearer secret: now.
+    /// Unix seconds.
     pub expires_at: i64,
     /// Unix seconds.
     pub issued_at: i64,
@@ -1812,7 +1780,7 @@ pub struct Version {
 
 /// One wallet, as the API shows it: an address, whether its key is kept,
 /// its tags, and its indexes (each with its balances, progress and legs;
-/// read by [`db::find`] and [`db::find_page`], empty from the other
+/// read by [`db::get`] and [`db::find_page`], empty from the other
 /// reads). The key (`curve`, `secret`) is never serialized, and the API
 /// reads leave it out. No `Debug`: it may hold the key.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1914,6 +1882,7 @@ pub struct WalletList {
 /// `PUT /v1/settings/{key}` body.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WriteSettingRequest {
-    /// Its new value: JSON of the setting's type.
+    /// Its new value: JSON of the setting's type; `null`, where the type
+    /// takes it, back to its default.
     pub value: serde_json::Value,
 }

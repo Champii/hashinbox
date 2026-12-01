@@ -19,20 +19,19 @@ impl base::Networked for RateProvider {
     }
 }
 
+#[async_trait::async_trait]
 impl FeeRateProvider for RateProvider {
-    fn rate(&self) -> base::Future<'_, Result<base::FeeRate, TransactionError>> {
-        Box::pin(async move {
-            let mut fees = self
-                .rpc
-                .priority_fees()
-                .await
-                .map_err(TransactionError::unavailable)?;
-            fees.sort_unstable();
-            let median = fees.get(fees.len().saturating_sub(1) / 2).copied();
-            Ok(base::FeeRate {
-                base: 0,
-                tip: median.unwrap_or(0).max(FLOOR).into(),
-            })
+    async fn rate(&self) -> Result<base::FeeRate, TransactionError> {
+        let mut fees = self
+            .rpc
+            .priority_fees()
+            .await
+            .map_err(TransactionError::unavailable)?;
+        fees.sort_unstable();
+        let median = fees.get(fees.len().saturating_sub(1) / 2).copied();
+        Ok(base::FeeRate {
+            base: 0,
+            tip: median.unwrap_or(0).max(FLOOR).into(),
         })
     }
 }

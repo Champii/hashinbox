@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use base::{
-    Addressed as _, Asset, Coin, Decimal, Fee, FeeRateProvider, FeeRule as _, Future, Input,
-    InputStore, Inputs, Output, Reason, Signer, TransactionError, TransactionId, Transfer,
+    Addressed as _, Asset, Coin, Decimal, Fee, FeeRateProvider, FeeRule as _, Input, InputStore,
+    Inputs, Output, Reason, Signer, TransactionError, TransactionId, Transfer,
 };
 use error::{bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -328,6 +328,7 @@ fn sats(amount: &Decimal) -> Result<u64, TransactionError> {
         .map_err(|error| TransactionError::failed(error.message))
 }
 
+#[async_trait::async_trait]
 impl base::Builder for Builder {
     fn with_default_source(&mut self, source: Signer) {
         self.default = Some(source);
@@ -359,31 +360,29 @@ impl base::Builder for Builder {
         self.fee = fee;
     }
 
-    fn sign(&mut self) -> Future<'_, Result<base::Transaction, TransactionError>> {
-        Box::pin(async move {
-            let Some((output, from)) = &self.payment else {
-                bail!(TransactionError::failed("no transfer to sign"));
-            };
-            let Some(signer) = from.as_ref().or(self.default.as_ref()) else {
-                bail!(TransactionError::failed("the transfer has no source"));
-            };
-            let key = KeyPair::from_signer(signer, self.rpc.network())?;
-            let old = self.state.as_ref();
-            ensure!(
-                old.is_none_or(|old| old.source == key.address().value),
-                TransactionError::failed("the payment continued is not the source's")
-            );
-            let now = self.rates.rate().await?;
-            let rate = self.floored(self.fee.rate(now, old.map(|old| old.rate)));
-            let rate = old.map_or(rate, |old| rate.higher(old.rate.times(1.1)));
-            let (transaction, state) = match old {
-                Some(old) if old.cancel => self.cancelled(&key, old, rate)?,
-                Some(old) => self.bump(&key, output, old, rate)?,
-                None => self.first(&key, output, rate).await?,
-            };
-            self.state = Some(state);
-            Ok(transaction.into())
-        })
+    async fn sign(&mut self) -> Result<base::Transaction, TransactionError> {
+        let Some((output, from)) = &self.payment else {
+            bail!(TransactionError::failed("no transfer to sign"));
+        };
+        let Some(signer) = from.as_ref().or(self.default.as_ref()) else {
+            bail!(TransactionError::failed("the transfer has no source"));
+        };
+        let key = KeyPair::from_signer(signer, self.rpc.network())?;
+        let old = self.state.as_ref();
+        ensure!(
+            old.is_none_or(|old| old.source == key.address().value),
+            TransactionError::failed("the payment continued is not the source's")
+        );
+        let now = self.rates.rate().await?;
+        let rate = self.floored(self.fee.rate(now, old.map(|old| old.rate)));
+        let rate = old.map_or(rate, |old| rate.higher(old.rate.times(1.1)));
+        let (transaction, state) = match old {
+            Some(old) if old.cancel => self.cancelled(&key, old, rate)?,
+            Some(old) => self.bump(&key, output, old, rate)?,
+            None => self.first(&key, output, rate).await?,
+        };
+        self.state = Some(state);
+        Ok(transaction.into())
     }
 
     fn save(&self) -> Result<serde_json::Value, TransactionError> {

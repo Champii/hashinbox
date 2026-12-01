@@ -2709,172 +2709,6 @@
         ]
       }
     },
-    "/v1/recovery": {
-      "get": {
-        "tags": [
-          "auth"
-        ],
-        "summary": "Read whether the recovery passphrase is set",
-        "description": "Whether a passphrase is set and when it was created; never its words or hash. Needs `recovery`, as the other recovery routes do.",
-        "operationId": "recovery_get",
-        "responses": {
-          "200": {
-            "description": "Set or not",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Recovery"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Missing or invalid bearer token",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Missing scope",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "The store is unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer": [
-              "com.hashinbox.recovery"
-            ]
-          }
-        ]
-      },
-      "post": {
-        "tags": [
-          "auth"
-        ],
-        "summary": "Create or replace the recovery passphrase",
-        "description": "12 new BIP39 words, answered this once, in place of any passphrase set; only their argon2id hash is kept. Replacing ends every session the old words made (`session_expired`). They sign in as any user (`POST /v1/session` with `passphrase`), two-factor still asked: whoever holds them is every user without two-factor.",
-        "operationId": "recovery_create",
-        "responses": {
-          "201": {
-            "description": "Created: the words, shown once",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RecoveryCreated"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Missing or invalid bearer token",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Missing scope",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "The store is unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer": [
-              "com.hashinbox.recovery"
-            ]
-          }
-        ]
-      },
-      "delete": {
-        "tags": [
-          "auth"
-        ],
-        "summary": "Remove the recovery passphrase",
-        "description": "Passphrase logins are off (refused as wrong credentials) and every session the words made ends (`session_expired`). 204 when none is set too.",
-        "operationId": "recovery_delete",
-        "responses": {
-          "204": {
-            "description": "Removed"
-          },
-          "401": {
-            "description": "Missing or invalid bearer token",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Missing scope",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "The store is unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer": [
-              "com.hashinbox.recovery"
-            ]
-          }
-        ]
-      }
-    },
     "/v1/session": {
       "get": {
         "tags": [
@@ -2915,8 +2749,8 @@
         "tags": [
           "auth"
         ],
-        "summary": "Log in, or sign a key's session",
-        "description": "With `email` and `password` or `passphrase` (the recovery passphrase, any user's email; and the 6-digit code as header `X-Totp` once two-factor is on) and no `Authorization`: a session of the user, its scopes or fewer, its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used already) answers the same 401 `wrong_credentials`; the rest right without `X-Totp` answers 401 `totp_required`. With `Authorization: Bearer his/…`: a session of the key, signed here, for a caller that cannot sign (`sub`, `scopes` covered by the key's).",
+        "summary": "Log in",
+        "description": "With `email` and `password` or `passphrase` (the recovery passphrase, any user's email; and the 6-digit code as header `X-Totp` once two-factor is on) and no `Authorization`: a session of the user, its scopes or fewer, its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used already) answers the same 401 `wrong_credentials`; the rest right without `X-Totp` answers 401 `totp_required`. Never a key's session: a key signs its own.",
         "operationId": "session_create",
         "requestBody": {
           "content": {
@@ -2960,7 +2794,7 @@
             }
           },
           "403": {
-            "description": "Scopes wider than the issuer's",
+            "description": "Scopes wider than the user's",
             "content": {
               "application/json": {
                 "schema": {
@@ -3047,7 +2881,7 @@
           "settings"
         ],
         "summary": "List the settings",
-        "description": "Every setting the server declares: its key, value (its default when never written), default, whether it is public, description and type. A secret setting (`recovery_passphrase`) shows only its key, whether it is set and its description.",
+        "description": "Every setting the server declares: its key, value (its default when never written), default, whether it is public, description and type. A secret setting (`recovery_passphrase`) shows only its key, whether it is set, when it was last set and its description.",
         "operationId": "settings_list",
         "responses": {
           "200": {
@@ -3106,7 +2940,7 @@
           "settings"
         ],
         "summary": "Write a setting",
-        "description": "Stores the setting's value once it parses as the setting's type and passes its check. Whether it is public is the declaration's, never the request's. A secret setting is never written here: 403 `permission_denied`.",
+        "description": "Stores the setting's value once it parses as the setting's type and passes its check, as its declaration keeps it (`recovery_passphrase`: 12 BIP39 words, kept as their argon2id hash). `null`, where the type takes it, drops it back to its default. Whether it is public is the declaration's, never the request's. A secret setting is answered as listed: never its value. `recovery_passphrase` also needs `recovery`.",
         "operationId": "setting_update",
         "parameters": [
           {
@@ -3131,11 +2965,11 @@
         },
         "responses": {
           "200": {
-            "description": "Stored",
+            "description": "Stored, as listed",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Setting"
+                  "$ref": "#/components/schemas/Listed"
                 }
               }
             }
@@ -3161,7 +2995,7 @@
             }
           },
           "403": {
-            "description": "Missing scope, or a secret setting",
+            "description": "Missing scope",
             "content": {
               "application/json": {
                 "schema": {
@@ -3184,7 +3018,8 @@
         "security": [
           {
             "bearer": [
-              "com.hashinbox.settings"
+              "com.hashinbox.settings",
+              "com.hashinbox.recovery"
             ]
           }
         ]
@@ -4269,7 +4104,7 @@
           "auth"
         ],
         "summary": "Revoke a key",
-        "description": "The key (its secret) and every session it signed answer 401 for good. `id` is the key's id without `hip/`.",
+        "description": "Every session the key signed answers 401 for good. `id` is the key's id without `hip/`.",
         "operationId": "key_revoke",
         "parameters": [
           {
@@ -6197,7 +6032,7 @@
       },
       "CreateSessionRequest": {
         "type": "object",
-        "description": "`POST /v1/session` body: `email` and `password` or `passphrase` (and\nthe `X-Totp` header) log in; with `Authorization: Bearer his/…`, the key's session,\nfor `sub`.",
+        "description": "`POST /v1/session` body: `email` and `password` or `passphrase` (and\nthe `X-Totp` header) log in.",
         "properties": {
           "email": {
             "type": "string",
@@ -6213,17 +6048,13 @@
           },
           "scopes": {
             "type": "object",
-            "description": "Fewer scopes than the issuer's, packed\n(`{\"com.hashinbox\": [\"wallets[x]:read\"]}`); the issuer's when\nabsent.",
+            "description": "Fewer scopes than the user's, packed\n(`{\"com.hashinbox\": [\"wallets[x]:read\"]}`); the user's when\nabsent.",
             "additionalProperties": {
               "$ref": "#/components/schemas/ScopeGroup"
             },
             "propertyNames": {
               "type": "string"
             }
-          },
-          "sub": {
-            "type": "string",
-            "description": "A key's session: who it is for (a customer); logged, grants\nnothing."
           },
           "ttl": {
             "type": "integer",
@@ -6335,7 +6166,7 @@
           },
           "secret": {
             "type": "string",
-            "description": "`his/…`: its secret, never shown again. A bearer token as it is, and\nthe HS256 key, as it is, of the sessions the key signs (`kid` and\n`iss`: the key's id)."
+            "description": "`his/…`: its secret, never shown again. Never a bearer token: the\nHS256 key, as it is, of the sessions the key signs (`kid` and `iss`:\nthe key's id)."
           }
         }
       },
@@ -7121,30 +6952,6 @@
           }
         }
       },
-      "Market": {
-        "type": "object",
-        "description": "One `market` row.",
-        "required": [
-          "name",
-          "feed",
-          "updated_at"
-        ],
-        "properties": {
-          "feed": {
-            "type": "boolean",
-            "description": "Whether it is asked for quotes."
-          },
-          "name": {
-            "type": "string",
-            "description": "Its implementation: `binance`, `kraken`, `coinbase`, `bitstamp` or\n`coingecko`."
-          },
-          "updated_at": {
-            "type": "integer",
-            "format": "int64",
-            "description": "Unix ms it was last changed."
-          }
-        }
-      },
       "MarketCandle1h": {
         "type": "object",
         "description": "One `market_candle_1h` row: open, high, low and close are exact decimal\nUSD.",
@@ -7235,28 +7042,37 @@
         }
       },
       "MarketListing": {
-        "allOf": [
-          {
-            "$ref": "#/components/schemas/Market"
-          },
-          {
-            "type": "object",
-            "required": [
-              "last_at"
-            ],
-            "properties": {
-              "last_at": {
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "format": "int64",
-                "description": "When its last quote answered, Unix ms; always present, null: no\ncandle kept."
-              }
-            }
-          }
+        "type": "object",
+        "description": "A market and when its last quote answered.",
+        "required": [
+          "name",
+          "feed",
+          "updated_at",
+          "last_at"
         ],
-        "description": "A market and when it last answered."
+        "properties": {
+          "feed": {
+            "type": "boolean",
+            "description": "Whether it is asked for quotes."
+          },
+          "last_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When its last quote answered, Unix ms; always present, null: no\ncandle kept."
+          },
+          "name": {
+            "type": "string",
+            "description": "Its implementation: `binance`, `kraken`, `coinbase`, `bitstamp` or\n`coingecko`."
+          },
+          "updated_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix ms it was last changed."
+          }
+        }
       },
       "Movement": {
         "allOf": [
@@ -7673,40 +7489,6 @@
         },
         "additionalProperties": false
       },
-      "Recovery": {
-        "type": "object",
-        "description": "`GET /v1/recovery`: whether a passphrase is set, never its words.",
-        "required": [
-          "set"
-        ],
-        "properties": {
-          "created_at": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "description": "When it was created (Unix ms); absent when none is set."
-          },
-          "set": {
-            "type": "boolean",
-            "description": "Whether a passphrase is set."
-          }
-        }
-      },
-      "RecoveryCreated": {
-        "type": "object",
-        "description": "`POST /v1/recovery`: the words, shown this once.",
-        "required": [
-          "passphrase"
-        ],
-        "properties": {
-          "passphrase": {
-            "type": "string",
-            "description": "12 BIP39 English words, space-separated. Only their hash is kept:\nthey are never shown again."
-          }
-        }
-      },
       "Report": {
         "type": "object",
         "description": "The health of every indexed network.",
@@ -8053,6 +7835,14 @@
           "set": {
             "type": "boolean",
             "description": "Whether it has been set."
+          },
+          "updated_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When it was last set (Unix ms); absent when not set."
           }
         }
       },
@@ -8154,7 +7944,7 @@
           "expires_at": {
             "type": "integer",
             "format": "int64",
-            "description": "Unix seconds; a key's bearer secret: now."
+            "description": "Unix seconds."
           },
           "issued_at": {
             "type": "integer",
@@ -9178,7 +8968,7 @@
       },
       "Wallet": {
         "type": "object",
-        "description": "One wallet, as the API shows it: an address, whether its key is kept,\nits tags, and its indexes (each with its balances, progress and legs;\nread by [`db::find`] and [`db::find_page`], empty from the other\nreads). The key (`curve`, `secret`) is never serialized, and the API\nreads leave it out. No `Debug`: it may hold the key.",
+        "description": "One wallet, as the API shows it: an address, whether its key is kept,\nits tags, and its indexes (each with its balances, progress and legs;\nread by [`db::get`] and [`db::find_page`], empty from the other\nreads). The key (`curve`, `secret`) is never serialized, and the API\nreads leave it out. No `Debug`: it may hold the key.",
         "required": [
           "id",
           "chain",
@@ -9385,7 +9175,7 @@
         ],
         "properties": {
           "value": {
-            "description": "Its new value: JSON of the setting's type."
+            "description": "Its new value: JSON of the setting's type; `null`, where the type\ntakes it, back to its default."
           }
         },
         "additionalProperties": false
@@ -9396,7 +9186,7 @@
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT",
-        "description": "A session's JWT (`POST /v1/session`), or a key's secret `his/…`. A GET route also takes the JWT as `?token=`. A password or passphrase login's session past half its lifetime is renewed on any response but a 401: response header `X-Session` carries a new JWT (same user, scopes and `amr`, issued now for the same length) to send from then on. A key's never is."
+        "description": "A session's JWT: a login's (`POST /v1/session`), or one a key signs itself (HS256, its secret `his/…` the HMAC key, `kid` its id). Nothing else authenticates; a key's secret is never sent. A GET route also takes the JWT as `?token=`. A password or passphrase login's session past half its lifetime is renewed on any response but a 401: response header `X-Session` carries a new JWT (same user, scopes and `amr`, issued now for the same length) to send from then on. A key's never is."
       }
     }
   },

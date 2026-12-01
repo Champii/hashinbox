@@ -12,14 +12,23 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use error::{Error, ensure};
+use crypto::{random, totp};
+use error::{Error, ResultExt as _, bail, ensure};
 
 use super::session::{CreateResponse as IssuedSession, totp_of};
 use crate::{
     api::AppState,
-    models::{Caller, User, UserKey, user, user_2fa},
-    usecase::{sessions, users},
+    events,
+    models::{Session, User, User2fa, UserKey, user, user_2fa},
+    usecase::{
+        now,
+        sessions::{self, TOTP_REQUIRED, reason},
+        users,
+    },
 };
+
+/// The issuer an authenticator app shows for a user's two-factor.
+const TOTP_ISSUER: &str = "hashinbox";
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
     OpenApiRouter::new()
@@ -30,13 +39,13 @@ pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
 
 /// The caller's own user, or 403 for a key: a password or a two-factor is
 /// the user's alone.
-fn own_user(caller: &Caller) -> Result<&User, Error> {
+fn own_user(session: &Session) -> Result<&User, Error> {
     ensure!(
-        caller.key.is_none(),
+        session.key.is_none(),
         PermissionDenied,
         "a key may not change its user"
     );
-    Ok(&caller.user)
+    Ok(&session.user)
 }
 
 /// A user's two-factor.
@@ -81,16 +90,16 @@ struct ReadResponse {
     tag = "auth"
 )]
 async fn read(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<ReadResponse>, Error> {
     let two_factor = dsql::with_conn(&state.db, async |c| {
-        user_2fa::db::find(c, &caller.user.id).await
+        user_2fa::db::get(c, &session.user.id).await.optional()
     })
     .await?;
     Ok(Json(ReadResponse {
-        user: caller.user,
-        key: caller.key,
+        user: session.user,
+        key: session.key,
         two_factor: two_factor.map(|row| TwoFactor {
             created_at: row.created_at,
             confirmed_at: row.confirmed_at,
@@ -136,19 +145,32 @@ impl UpdateRequest {
     tag = "auth"
 )]
 async fn update(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     request: Result<Json<UpdateRequest>, JsonRejection>,
 ) -> Result<Json<IssuedSession>, Error> {
-    let user = own_user(&caller)?;
+    let user = own_user(&session)?;
     let Json(request) = request?;
     request.validate()?;
     let hash = users::hashed(request.password).await?;
-    let issued = dsql::with_conn(&state.db, async |c| {
-        users::set_password(c, user, &caller.session, &hash).await
+    // Every other session ends: `invalidated_at` is now. The fresh session
+    // is issued the next second, so the invalidation (second precision)
+    // spares it alone.
+    let at = now();
+    dsql::with_conn(&state.db, async |c| {
+        user::db::update_password_hash(c, &user.id, &hash, at).await
     })
     .await?;
-    Ok(Json(IssuedSession::new(issued, Some(caller.user.clone()))))
+    let (scopes, amr) = (session.claims.scopes.clone(), session.claims.amr.clone());
+    let next_second = at.div_euclid(1000) + 1;
+    let ttl = sessions::DEFAULT_TTL;
+    let id = session.claims.id.clone();
+    let (token, issued) = sessions::issue(user, id, scopes, ttl, amr, next_second);
+    Ok(Json(IssuedSession::new(
+        token,
+        issued,
+        Some(session.user.clone()),
+    )))
 }
 
 /// `POST /v1/user/2fa`.
@@ -177,11 +199,33 @@ struct StartResponse {
     tag = "auth"
 )]
 async fn start_two_factor(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
 ) -> Result<(StatusCode, Json<StartResponse>), Error> {
-    let user = own_user(&caller)?;
-    let uri = dsql::with_conn(&state.db, async |c| users::start_two_factor(c, user).await).await?;
+    let user = own_user(&session)?;
+    // A new secret, not on until its first code is confirmed.
+    let row = User2fa {
+        user_id: user.id.clone(),
+        secret: random::<20>()?.to_vec(),
+        confirmed_at: None,
+        last_step: None,
+        created_at: now(),
+    };
+    let uri = totp::uri(&row.secret, TOTP_ISSUER, &user.email);
+    dsql::with_conn(&state.db, async |c| {
+        dsql::begin(c, async |tx| {
+            let kept = user_2fa::db::get(tx, &row.user_id).await.optional()?;
+            ensure!(
+                kept.is_none_or(|kept| kept.confirmed_at.is_none()),
+                FailedPrecondition,
+                "two-factor is on: turn it off first"
+            );
+            user_2fa::db::upsert(tx, &row).await?;
+            Ok::<_, Error>(())
+        })
+        .await
+    })
+    .await?;
     Ok((StatusCode::CREATED, Json(StartResponse { uri })))
 }
 
@@ -205,16 +249,22 @@ async fn start_two_factor(
     tag = "auth"
 )]
 async fn confirm_two_factor(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<StatusCode, Error> {
-    let user = own_user(&caller)?;
-    let code = totp_of(&headers).ok_or_else(sessions::totp_required)?;
-    dsql::with_conn(&state.db, async |c| {
-        users::confirm_two_factor(c, user, code).await
-    })
-    .await?;
+    let user = own_user(&session)?;
+    let Some(code) = totp_of(&headers) else {
+        bail!(
+            Unauthenticated,
+            reason = reason::TOTP_REQUIRED,
+            "{TOTP_REQUIRED}"
+        );
+    };
+    let row = dsql::with_conn(&state.db, async |c| users::use_code(c, user, code).await).await?;
+    if row.confirmed_at.is_none() {
+        tracing::info!(target: events::AUTH_2FA_ON, user = user.id);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -238,15 +288,31 @@ async fn confirm_two_factor(
     tag = "auth"
 )]
 async fn stop_two_factor(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<StatusCode, Error> {
-    let user = own_user(&caller)?;
-    let code = totp_of(&headers).ok_or_else(sessions::totp_required)?;
+    let user = own_user(&session)?;
+    let Some(code) = totp_of(&headers) else {
+        bail!(
+            Unauthenticated,
+            reason = reason::TOTP_REQUIRED,
+            "{TOTP_REQUIRED}"
+        );
+    };
+    // Logs the user out everywhere; the code used and two-factor off in
+    // one transaction.
+    let (id, at) = (&user.id, now());
     dsql::with_conn(&state.db, async |c| {
-        users::stop_two_factor(c, user, code).await
+        dsql::begin(c, async |tx| {
+            users::use_code(tx, user, code).await?;
+            user_2fa::db::delete(tx, id).await?;
+            user::db::invalidate(tx, id, at).await?;
+            Ok::<_, Error>(())
+        })
+        .await
     })
     .await?;
+    tracing::info!(target: events::AUTH_2FA_OFF, user = user.id);
     Ok(StatusCode::NO_CONTENT)
 }

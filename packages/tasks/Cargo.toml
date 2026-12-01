@@ -13,6 +13,7 @@ runner = ["tokio/time", "tokio/macros"]
 testing = []
 
 [dependencies]
+async-trait.workspace = true
 error = { path = "../error" }
 # A worker's panic fails its job instead of leaving its topic locked.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

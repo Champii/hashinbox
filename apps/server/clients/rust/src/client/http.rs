@@ -12,7 +12,7 @@ use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue};
 use super::{
     Error as CallError, Event, Events, Http, Method, RawEvent, RawEvents, Request, Response,
 };
-use crate::client::ApiError;
+use crate::error::ApiError;
 use crate::models::Kind;
 
 /// What a call returns: its answer, or why it failed.

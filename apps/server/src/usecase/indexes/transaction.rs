@@ -14,31 +14,35 @@ use crate::models::{
 
 /// Records `pending`, not yet sent, watched by `index`, in the caller's
 /// write, `broadcasted_at` now (before its broadcast): its outgoing legs
-/// hold the sender's funds and coins from now on.
+/// hold the sender's funds and coins from now on. In one transaction (the
+/// caller's, when in one).
 ///
 /// # Errors
 ///
 /// [`transaction::Refused`] when a sender's index is not kept, or cannot
-/// spend what it takes beyond what is in flight (the caller's write must
-/// roll back); when a write fails.
+/// spend what it takes beyond what is in flight (the write rolls back);
+/// when a write fails.
 pub(crate) async fn record(
     conn: &mut Conn,
     pending: &mut Transaction,
     index: &TransactionIndex,
 ) -> error::Result<()> {
-    transaction::db::save_pending(
-        conn,
-        pending,
-        i64::try_from(tasks::now()).wrap(error::Kind::Internal)?,
-    )
-    .await?;
-    transaction_index::db::insert(conn, index).await
+    dsql::begin(conn, async |conn| {
+        transaction::db::insert_pending(
+            conn,
+            pending,
+            i64::try_from(tasks::now()).wrap(error::Kind::Internal)?,
+        )
+        .await?;
+        transaction_index::db::insert(conn, index).await
+    })
+    .await
 }
 
 /// Replaces pending `current` with `next`, watched by `index`, in the
 /// caller's write: `current` forgotten (`replaced`) while its index watches
 /// on, as either may land, then `next` recorded ([`record`]): the funds are
-/// held once.
+/// held once. In one transaction (the caller's, when in one).
 ///
 /// # Errors
 ///
@@ -49,13 +53,17 @@ pub(crate) async fn replace(
     next: &mut Transaction,
     index: &TransactionIndex,
 ) -> error::Result<()> {
-    forget(conn, &[current], Why::Replaced).await?;
-    record(conn, next, index).await
+    dsql::begin(conn, async |conn| {
+        forget(conn, &[current], Why::Replaced).await?;
+        record(conn, next, index).await
+    })
+    .await
 }
 
 /// Undoes [`replace`] in the caller's write, `next` refused by every node:
 /// `next` forgotten (`refused`) and its index deleted; `current`, as it was
-/// kept before, pending again.
+/// kept before, pending again. In one transaction (the caller's, when in
+/// one).
 ///
 /// # Errors
 ///
@@ -65,21 +73,25 @@ pub(crate) async fn restore(
     current: &mut Transaction,
     next: &TransactionId,
 ) -> error::Result<()> {
-    forget(conn, &[next], Why::Refused).await?;
-    transaction_index::db::delete(conn, next).await?;
-    // Kept before: its `broadcasted_at` stays.
-    transaction::db::save_pending(
-        conn,
-        current,
-        i64::try_from(tasks::now()).wrap(error::Kind::Internal)?,
-    )
+    dsql::begin(conn, async |conn| {
+        forget(conn, &[next], Why::Refused).await?;
+        transaction_index::db::delete(conn, next).await?;
+        // Kept before: its `broadcasted_at` stays.
+        transaction::db::insert_pending(
+            conn,
+            current,
+            i64::try_from(tasks::now()).wrap(error::Kind::Internal)?,
+        )
+        .await
+    })
     .await
 }
 
 /// Forgets the pending transactions `ids` for `why`, a mined one kept: each
 /// is deleted with its legs, freeing what it held; its transaction index is
 /// given up (`no_data`, `why`), so its broadcast job learns, unless it was
-/// replaced: that one may still land. How many.
+/// replaced: that one may still land. How many. In one transaction (the
+/// caller's, when in one).
 ///
 /// # Errors
 ///
@@ -89,9 +101,12 @@ pub(crate) async fn forget(
     ids: &[impl AsRef<str>],
     why: Why,
 ) -> error::Result<usize> {
-    let gone = transaction::db::delete_pending(conn, ids).await?;
-    if why != Why::Replaced {
-        transaction_index::db::give_up(conn, &gone, why.as_str()).await?;
-    }
-    Ok(gone.len())
+    dsql::begin(conn, async |conn| {
+        let gone = transaction::db::delete_pending(conn, ids).await?;
+        if why != Why::Replaced {
+            transaction_index::db::give_up(conn, &gone, why.as_str()).await?;
+        }
+        Ok(gone.len())
+    })
+    .await
 }

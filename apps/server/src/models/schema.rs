@@ -387,6 +387,7 @@ diesel::joinable!(leg -> block (block));
 diesel::joinable!(wallet_index -> wallet (wallet_id));
 diesel::joinable!(network_endpoint_route -> network_endpoint (endpoint_id));
 diesel::joinable!(network_endpoint_failure -> network_endpoint (endpoint_id));
+diesel::joinable!(user_key -> users (user_id));
 
 diesel::allow_tables_to_appear_in_same_query!(
     block,
@@ -402,5 +403,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     network_endpoint_route,
     network_endpoint_failure,
     network_endpoint_stats,
-    log
+    log,
+    user_key,
+    users
 );

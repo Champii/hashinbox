@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use tracing::{Instrument as _, Span};
 
-use crate::{Answer, Batch, BoxFuture, Client, Endpoint, Error, RawJson, Request};
+use crate::{Answer, Batch, Client, Endpoint, Error, RawJson, Request};
 
 /// Makes the span of one call, a child of the span current then. It must
 /// return quickly.
@@ -27,17 +27,21 @@ impl<C> Spanned<C> {
     }
 }
 
+#[async_trait::async_trait]
 impl<C: Client> Client for Spanned<C> {
-    fn request<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<RawJson, Error>> {
-        Box::pin(self.inner.request(request).instrument((self.span)()))
+    async fn request(&self, request: Request) -> Result<RawJson, Error> {
+        self.inner.request(request).instrument((self.span)()).await
     }
 
-    fn batch<'a>(&'a self, batch: Batch) -> BoxFuture<'a, Result<Vec<Answer>, Error>> {
-        Box::pin(self.inner.batch(batch).instrument((self.span)()))
+    async fn batch(&self, batch: Batch) -> Result<Vec<Answer>, Error> {
+        self.inner.batch(batch).instrument((self.span)()).await
     }
 
-    fn broadcast<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<(), Error>> {
-        Box::pin(self.inner.broadcast(request).instrument((self.span)()))
+    async fn broadcast(&self, request: Request) -> Result<(), Error> {
+        self.inner
+            .broadcast(request)
+            .instrument((self.span)())
+            .await
     }
 
     fn endpoint(&self) -> Option<&Endpoint> {

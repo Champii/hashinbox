@@ -14,8 +14,7 @@ path = "src/main.rs"
 solana-node = []
 
 [dependencies]
-# Session JWTs (`models::session`); passwords, TOTP and mnemonics are `crypto`'s.
-jsonwebtoken.workspace = true
+async-trait.workspace = true
 # The scopes a user, key or session holds, and each endpoint's check.
 scope = { path = "../../packages/scope", features = ["utoipa"] }
 clap = { workspace = true, features = ["env"] }
@@ -34,7 +33,7 @@ hex.workspace = true
 # The market feeds' public HTTP APIs (`usecase::market`).
 reqwest.workspace = true
 # Parses the RFC 3339 time `GET .../tip?at=` finds a block by.
-http-server = { path = "../../packages/http-server" }
+httpio = { path = "../../packages/httpio" }
 rpc = { path = "../../packages/rpc" }
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
@@ -53,6 +52,8 @@ tokio = { workspace = true, features = ["fs", "net", "process", "rt", "signal", 
 # The trigger engine: its language's building blocks, the round, the stats
 # the API shows (`openapi`); the server adds storage and its actions.
 trigger = { path = "../../sdk/trigger", features = ["openapi"] }
+# The auth middleware composed in request order (`api::router`).
+tower = { version = "=0.5.2", features = ["util"] }
 # Events and spans; the one subscriber (stdout, the `log` table).
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -60,7 +61,6 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 utoipa = { version = "=5.5.0", features = ["axum_extras"] }
 utoipa-axum = "=0.2.0"
-url = "=2.5.8"
 zeroize.workspace = true
 
 [build-dependencies]
@@ -84,9 +84,9 @@ tasks = { path = "../../packages/tasks", features = ["runner", "testing"] }
 tempfile = "=3.27.0"
 # A fixed-price fee estimator for `send` over the SQLite store (`tests/pipe.rs`).
 trigger = { path = "../../sdk/trigger", features = ["openapi", "testing"] }
-tower = { version = "=0.5.2", features = ["util"] }
 # Hand-built JWTs the server must refuse (`alg: none`, `EdDSA`).
 base64 = "=0.22.1"
+jsonwebtoken.workspace = true
 
 [lints]
 workspace = true

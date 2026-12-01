@@ -1,12 +1,12 @@
 # 096: Users, keys, scopes and sessions
 
 Status: proposed (doc only). It replaces the single bearer token (`bearer_token_env`,
-`http_server::protected_router`). Scopes come from `packages/scope`. Open questions are at the
+`httpio::limited_router`). Scopes come from `packages/scope`. Open questions are at the
 end.
 
 ## Needs
 
-1. **A third party's server** calls the API with a secret: it creates wallets, reads them, sends.
+1. **A third party's server** calls the API with JWTs its key signs: it creates wallets, reads them, sends.
 2. **The dashboard** logs a user in with email, password (or the recovery passphrase) and,
    optionally, a TOTP code.
 3. **A browser "pay" form** gets a token, signed by the third party's server, that can only read
@@ -79,7 +79,7 @@ reads (`/v1/assets`, `/v1/markets`, `/v1/markets/{name}/candles`) need only a se
 | `users` | create users, change their scopes, disable them; `:read` lists them | `POST /v1/users`, `PATCH /v1/users/{id}`; `GET /v1/users` |
 | `users.keys` | the caller's keys: create, revoke, rotate; `:read` lists them | `POST /v1/user/keys`, `DELETE /v1/user/keys/{id}`, `POST …/{id}/rotate`; `GET /v1/user/keys` |
 | `settings` | write a setting; `:read` lists them | `PUT /v1/settings/{key}`; `GET /v1/settings` |
-| `recovery` | the recovery passphrase: read whether it is set, set, remove | `GET`/`POST`/`DELETE /v1/recovery` |
+| `recovery` | the recovery passphrase: set, replace, remove (with `settings`) | `PUT /v1/settings/recovery_passphrase` |
 
 Scopes are written in full (`com.hashinbox.wallets`); the table leaves out `com.hashinbox.`.
 
@@ -146,7 +146,7 @@ CREATE TABLE user_key (
     id           TEXT    PRIMARY KEY,          -- hip/…: the key's public client id
     user_id      TEXT    NOT NULL REFERENCES user (id) ON DELETE CASCADE,
     name         TEXT    NOT NULL,             -- "shop backend"
-    secret_hash  BLOB    NOT NULL UNIQUE,      -- SHA-256 of his/…: bearer lookup
+    secret_hash  BLOB    NOT NULL UNIQUE,      -- SHA-256 of his/…
     secret       TEXT    NOT NULL,             -- his/…, readable: the HS256 key of the key's sessions
     scopes       TEXT    NOT NULL,             -- JSON, packed; covered by user.scopes
     created_at   INTEGER NOT NULL,
@@ -170,8 +170,8 @@ CREATE TABLE user_2fa (
   the same shape the token carries. `Scopes::unpack` reads them, and `HASHINBOX.knows` refuses
   an unknown scope when one is written.
 - The server keeps `his/…` readable in `secret` (plain, like the TOTP secret; decided), because
-  checking an HMAC needs it, and its SHA-256 in `secret_hash`, which finds the key from a
-  `Bearer his/…` request. See Signing for the trade-off.
+  checking an HMAC needs it, and its SHA-256 in `secret_hash` (unique). See Signing for the
+  trade-off.
 - A user's `session_secret` never leaves the server: only the server signs and verifies user
   sessions.
 - `user_2fa.confirmed_at` stays NULL until the user enters a first valid code, so a half-finished
@@ -190,12 +190,13 @@ his/3xT9…Kq2x7Hq2W                         secret: base58 of 32 random bytes �
   nothing a URL or a double-click splits. Its length varies with the number (a leading zero
   byte is a `1`): an id is about 22 characters, a secret about 49.
 - The secret is one base-58 number of 36 bytes: the 32 random bytes, then their CRC32 (4 bytes,
-  big-endian). The CRC is our server's typo check only: it refuses a mistyped secret before any
-  lookup. A third party never computes it; it signs with the secret as given.
+  big-endian). The CRC is the clients' typo check only: they refuse a mistyped secret before
+  signing. The HMAC uses the secret as given.
 - A key is created by its user (a session, or a key holding `users.keys`). Its scopes must be
   covered by the creator's, and the secret is shown once.
-- `Authorization: Bearer his/…` authenticates as the key: a session with the key's scopes, still
-  covered by its user's.
+- Keys exist to issue JWTs: a key signs its own sessions with its secret.
+- The secret is never a credential: the server only accepts JWTs. `Bearer his/…` is 401.
+- The server never signs a key's session.
 
 ## Sessions: the JWT is the session
 
@@ -206,7 +207,7 @@ issuer by a **public client id** in `kid` and `iss`:
 |---|---|---|
 | Client id | `user/0193…` (the user id) | `hip/7Hq2…` (the key id) |
 | Signed with | HS256, the user's `session_secret`, held only by the server | HS256, the key's secret text `his/…` exactly as given (the server keeps it to verify) |
-| Made by | `POST /v1/session` with email, password and TOTP code | the third party, offline (or `POST /v1/session` with `Bearer his/…`) |
+| Made by | `POST /v1/session` with email, password and TOTP code | the third party, offline, with its key's secret |
 | `sub` | the user id | anything the third party wants (its customer); logged, grants nothing |
 | `scopes` | the user's, or fewer if asked | what the third party asks, covered by the key's |
 
@@ -219,7 +220,7 @@ issuer by a **public client id** in `kid` and `iss`:
   "sub": "customer-1832",
   "iat": 1795600000,
   "exp": 1795600900,
-  "jti": "0193…",                 // optional
+  "jti": "Ac8Fz2Pq9WxLm4Rt",       // required: the session id
   "scopes": { "com.hashinbox": ["wallets[ethereum.mainnet.0xabc]:read"] }
 }
 ```
@@ -232,8 +233,8 @@ whole `his/…` string as the HMAC key, exactly as given (no decoding, no checks
 - **Why:** a third party signs with any JWT library, in any language, and the plain secret it
   was shown: HMAC-SHA256 only, which every library and runtime has, and no key format.
 - **Trade-off:** the server must keep the secret readable (`user_key.secret`) to check the HMAC.
-  A leak of the database lets an attacker forge that key's sessions (within its scopes), as well
-  as use it as a bearer. It is stored plain by decision, like the TOTP secret; revoke or rotate
+  A leak of the database lets an attacker forge that key's sessions (within its scopes). It is
+  stored plain by decision, like the TOTP secret; revoke or rotate
   the key after a leak.
 - `jsonwebtoken` encodes and decodes. `Session::from_jwt` decodes without the signature (it
   only reads `kid` and the claims); the middleware then verifies with the issuer's key, the
@@ -258,6 +259,7 @@ const token = jwt.sign({ sub: "customer-1832", scopes }, secret, {
   keyid: keyId,
   issuer: keyId,
   expiresIn: "15m",
+  jwtid: sessionId(), // 16 random base-58 characters
 });
 ```
 
@@ -277,6 +279,7 @@ const claims = part({
   sub: "customer-1832",
   iat: now,
   exp: now + 15 * 60,
+  jti: sessionId(), // 16 random base-58 characters
   scopes: { "com.hashinbox": ["wallets[ethereum.mainnet.0xabc]:read"] },
 });
 const signature = createHmac("sha256", secret).update(`${header}.${claims}`).digest("base64url");
@@ -285,7 +288,17 @@ const token = `${header}.${claims}.${signature}`;
 
 - Send it as `Authorization: Bearer <token>`, or `?token=` on a GET.
 - Claims are fixed: `iss` (the key id, as `kid`), `iat`, `exp` (at most 24 hours after `iat`),
-  `scopes`, and optionally `sub` and `jti`. Any other claim is refused.
+  `jti`, `scopes`, and optionally `sub`. Any other claim is refused.
+
+### `jti`: the session id
+
+- Required on every session JWT: a login's and a key's.
+- Exactly 16 base-58 characters (key ids' alphabet), ~93 random bits.
+- Missing or malformed: 401, as any bad claim.
+- The server makes one per login; renewal and a password change keep it.
+- A key holder makes its own; the clients' `issue` does (random, or one passed in).
+- Logged: every log row of a request carries `session` (the id), `user`, `key`, `sub`,
+  `method` and `path` (the request's span).
 
 ### The `Session` model
 
@@ -304,7 +317,7 @@ pub(crate) struct Session {
     pub(crate) scopes: Scopes,
     pub(crate) issued_at: i64,    // iat
     pub(crate) expires_at: i64,   // exp
-    pub(crate) id: String,        // jti
+    pub(crate) id: SessionId,     // jti
     jwt: Option<String>,          // the JWT it was decoded from, for the issuer to check
 }
 
@@ -328,18 +341,18 @@ function per kind of token; each reads the issuer in one `db.read`, then asks th
 
 | Token | Function | Reads | Checks, each a model's method |
 |---|---|---|---|
-| `his/…` | `by_secret` | the key by the secret's SHA-256, and its user | `KeySecret::parse` (checksum); the session built plainly from the key (`client: hip/…`, the key's scopes, `issued_at = now`, signed by no one); `key.accepts`, `user.accepts` |
-| JWT, `kid: user/…` | `by_user_session` | the user; when was the recovery passphrase set, for a `passphrase` login | `Session::from_jwt` (HS256, `exp`, 24-hour maximum, `iat` at most 60 s ahead); `session.is_signed_by(user.session_secret)`; `user.accepts` |
-| JWT, `kid: hip/…` | `by_key_session` | the key and its user; the recovery passphrase's time, as above | `Session::from_jwt`; `session.is_signed_by(key.secret)`; `key.accepts`, `user.accepts` |
+| JWT, `kid: user/…` | `by_user_session` | the user | `Session::from_jwt` (HS256, `exp`, 24-hour maximum, `iat` at most 60 s ahead); `session.is_signed_by(user.session_secret)`; `user.accepts` |
+| JWT, `kid: hip/…` | `by_key_session` | the key and its user | `Session::from_jwt`; `session.is_signed_by(key.secret)`; `key.accepts`, `user.accepts` |
 
 - `UserKey::accepts(session, now)`: not revoked or expired, its `invalidated_at` before `iat`,
   session ⊆ key.
-- `User::accepts(session, key, recovery_set_at)`: not disabled, its `invalidated_at` before
-  `iat`, a `passphrase` session's `iat` after the recovery passphrase was last set (see Recovery
-  passphrase), session ⊆ user and key ⊆ user.
+- `User::accepts(session, key)`: not disabled, its `invalidated_at` before `iat`, session ⊆ user
+  and key ⊆ user.
+- The middleware does nothing about recovery: it only verifies.
 - A malformed or forged token, or one whose key or user is not kept: `401`, no reason. A genuine
   one no longer accepted (expired, invalidated, revoked, disabled, narrowed): `401`
   `session_expired`.
+- A bearer that is not a JWT (a raw `his/…` secret included): `401`.
 - **Invariant:** a `Session` a handler sees was checked by all of the above.
 
 ### `Caller`: what a handler checks scopes against
@@ -365,7 +378,6 @@ further by the session when the session asks for less:
 
 | Caller | `session.scopes` is | so it is |
 |---|---|---|
-| `Bearer his/…` | the key's (`by_secret` builds the session from them) | the key's |
 | a session a key signed (the pay form) | what the third party put in it, checked ⊆ key ⊆ user | at most the key's; less when narrowed |
 | a user session (dashboard) | what the login asked for, checked ⊆ user | at most the user's; less when narrowed |
 
@@ -378,9 +390,9 @@ further by the session when the session asks for less:
 
 ### Reading the user and key
 
-Each authenticated request reads its user (and key) by primary key or unique hash:
-`user::db::find(connection, id)`, `user_key::db::find(connection, id)` and
-`user_key::db::find_by_secret_hash(connection, hash)`, in one `db.read` when it needs both.
+Each authenticated request reads its user (and key) by primary key:
+`user::db::find(connection, id)` and `user_key::db::find(connection, id)`, in one `db.read`
+when it needs both.
 Login reads its user with `user::db::find_by_email`. Nothing is kept in memory, so revoke and
 invalidation take effect on the next request. The one cache is `root_exists`, an `AtomicBool`
 in `AppState` (see Bootstrap).
@@ -392,7 +404,7 @@ in `AppState` (see Bootstrap).
 | log out everywhere (`DELETE /v1/session?all=true`) | `user.invalidated_at = now` | every session the user and their keys issued until now: 401 |
 | password changed (`PUT /v1/user`), 2FA turned off | `user.invalidated_at = now` | the same; `PUT /v1/user` answers a fresh session issued the next second, which it spares |
 | key rotated | `user_key.invalidated_at = now` | every session the key issued until now: 401; the key keeps working |
-| key revoked | `user_key.revoked_at = now` | the key (bearer `his/…`) and every session it issued: 401 for good |
+| key revoked | `user_key.revoked_at = now` | every session the key issued: 401 for good |
 | user disabled | `user.disabled_at = now` | the user, their keys and every session: 401 |
 
 - The comparison is "issued at or before": a session issued in the same second as the
@@ -407,7 +419,6 @@ in `AppState` (see Bootstrap).
 | Method | Auth | Body | Answer |
 |---|---|---|---|
 | `POST` | none | `{email, password, totp?, scopes?, ttl?}` or `{email, passphrase, totp?, scopes?, ttl?}` | `201 {token, expires_at, user, scopes}` |
-| `POST` | `Bearer his/…` | `{sub?, scopes, ttl?}` | `201 {token, expires_at, scopes}`: a presigned token signed on the server, for a caller that cannot sign |
 | `GET` | `Bearer <jwt>` | – | `200 {kind, user, key?, sub, scopes, issued_at, expires_at, amr}`: the token decoded and checked |
 | `DELETE` | `Bearer <jwt>` | `?all=true` | `204`: alone, the client forgets the token; with `all`, sets the issuer's `invalidated_at` (every session until now: 401) |
 
@@ -438,9 +449,7 @@ in `AppState` (see Bootstrap).
 | `GET /v1/user` | any session | the logged-in user and their scopes (singular: always the caller, like `/v1/session`) |
 | `PUT /v1/user` | any session of the user (a key: `403`) | `{password}`: sets a new password, checked as at signup (8 characters at least); the current one is not asked. Sets `invalidated_at` (every other session ends) and answers `200` with a fresh session (the caller's scopes and `amr`). It replaces `PUT /v1/user/password` |
 | `GET /v1/version` | public | `{version}`, plus `missing_root: true` on a fresh install (no user yet); also the health check |
-| `GET /v1/recovery` | `recovery` (`Caller`) | `200 {set, created_at}` (`created_at` Unix ms, `null` when none is set); never the words or the hash |
-| `POST /v1/recovery` | `recovery` (`Caller`) | `201 {passphrase: "w1 … w12"}`, shown once; replaces any passphrase set and ends its sessions |
-| `DELETE /v1/recovery` | `recovery` (`Caller`) | `204`: removes it (none set: `204` too); passphrase logins are off and its sessions end |
+| `PUT /v1/settings/recovery_passphrase` | `settings` and `recovery` (`Caller`) | `{value: "w1 … w12"}` (made by the client) sets or replaces it, kept hashed; `{value: null}` removes it. Answers `{key, set, updated_at, description}`, never the words or the hash; `GET /v1/settings` lists the same |
 | `GET /v1/users`, `POST /v1/users`, `PATCH /v1/users/{id}` | `users:read` / `users` (`POST` with no user yet: public, creates root) | list, create (scopes covered by the creator's), change scopes, disable |
 | `GET /v1/user/keys`, `POST /v1/user/keys`, `DELETE /v1/user/keys/{id}`, `POST /v1/user/keys/{id}/rotate` | `users.keys:read` / `users.keys` | the logged-in user's own keys: list (never secrets), create (secret shown once), revoke, rotate |
 | `POST /v1/user/2fa` | session | start: answers the `otpauth://` URI for the QR code (unconfirmed) |
@@ -574,7 +583,7 @@ src/api/routes/*.rs     one file per resource, as today:
 - The protected/public split (`protected_routes`, `public_routes`) goes away. One middleware
   covers every route; a route file attaches nothing.
 - Route files import `crate::api::{Error, IndexParams, AppState}` in place of `super::…`.
-- `http_server::protected_router` keeps only the body limit. The bearer check moves to
+- `httpio::limited_router` keeps only the body limit. The bearer check moves to
   `middleware.rs`.
 
 ## One middleware
@@ -616,24 +625,19 @@ checksum, `crypto::mnemonic`). It signs in as any user when a password is lost.
 - **Hash only:** the secret setting `recovery_passphrase` keeps the argon2id hash of the
   normalised words (lower case, single spaces), never the words.
 - **Optional, the root's:** none is set after setup. The root creates, replaces or removes it at
-  any time (`/v1/recovery`, all three on full `recovery`, which only the root holds, through
-  `com.hashinbox`; reading whether it is set needs it too, so the scope has no `:read` use).
-  - `POST` makes 12 new words, keeps their hash in place of any one set (`setting::put`) and
-    answers them this once. `GET` says `{set, created_at}`, never the words. `DELETE` drops the
-    row (`setting::db::delete`).
+  any time through the generic settings route: `PUT /v1/settings/recovery_passphrase`, on
+  `settings` and full `recovery` (only the root holds it, through `com.hashinbox`).
+  - The client makes the 12 words (`generateMnemonic` in the TS client) and shows them once.
+  - Its `settings!` entry: `valid` checks 12 BIP39 words (`Mnemonic::parse`); `store` keeps their
+    argon2id hash, on a blocking thread, before the write takes its connection.
+  - `null` drops the row. `GET /v1/settings` lists it as `{set, updated_at}`, never the words.
   - With none set, a passphrase login answers `401 wrong_credentials` after the same decoy hash
     check, like any wrong secret.
-  - Logs: `auth.recovery.created`, `auth.recovery.replaced`, `auth.recovery.removed` (the
-    `user`, never the words).
-- **Replacing or removing ends its sessions:** a session with `passphrase` in its `amr` is
-  refused (`401 session_expired`) when no passphrase is set, or when its `iat` is in or before the
-  second the passphrase row was last written (its `updated_at`). The middleware reads that one
-  column only for such a session, in the read that finds its user, and checks it beside the
-  user's `invalidated_at` (`Session::is_ended_by_recovery`). No other state is kept.
-  - A login's session is issued as of the read that found the hash it checked, so a login in
-    flight while the words are replaced is refused too.
-  - `POST` answers the new words only once the second they were set in is over, so no session
-    they make is issued in that second (which would be refused).
+  - Logs: `setting.changed` with the `key`, never the value.
+- Replacing or removing it ends no session (no longer):
+  - Only `POST /v1/session` deals with the passphrase: its JWT carries `amr` `passphrase`.
+  - The middleware only verifies the JWT; it reads nothing about recovery.
+  - A leaked passphrase is the user's problem: replace it, and log out everywhere if needed.
 - **Any account:** `POST /v1/session {email, passphrase, totp?}` works for every user's email.
   `parse` takes any spacing or case and checks the words and checksum; text that is not a
   mnemonic is still hashed against the decoy, so it answers like a wrong one.
@@ -708,14 +712,13 @@ With no users and no keys there is nobody to authenticate, so `POST /v1/users` h
   `deny_unknown_fields` (`usecase::bootstrap`).
   - No user: in one write, the root is created as `POST /v1/users` creates it (same checks,
     `com.hashinbox`), then every setting written as `PUT /v1/settings/{key}` writes it;
-    `recovery_passphrase` is 12 BIP39 words (`Mnemonic::parse`), kept as the argon2id hash
-    `POST /v1/recovery` keeps. `root_exists` is set; `app.bootstrap` logs the email and the keys.
+    `recovery_passphrase` is 12 BIP39 words, kept hashed by the same `store`. `root_exists` is set; `app.bootstrap` logs the email and the keys.
   - No user and no `root`: the server does not start (settings without a root are refused).
   - A user exists: the config is not read; nothing is overwritten.
   - Any problem (unreadable file, bad JSON, unknown field, bad email or password, bad setting,
     bad mnemonic) stops the start, naming the field, never echoing the password or the words.
 - **Risk:** until the root exists, whoever reaches the server first becomes root. The server
-  binds loopback by default (`http_server` refuses a public bind without TLS), so this is
+  binds loopback by default (`httpio` refuses a public bind without TLS), so this is
   someone on the machine. See the open questions for a setup code.
 - The env bearer token (`bearer_token_env`) is removed (see the open questions).
 
@@ -765,7 +768,7 @@ green active, red disabled, grey no login). The detail has four sections:
 | `Session`, `Client` (the JWT's data, no table) | `apps/server/src/models/session.rs` |
 | the middleware, `Session` and `Caller` extractors | `apps/server/src/api/middleware.rs` |
 | `Caller` | `apps/server/src/models/caller.rs` |
-| `authenticate`, `by_secret`, `by_user_session`, `by_key_session` | `apps/server/src/usecase/sessions.rs` |
+| `authenticate`, `by_user_session`, `by_key_session` | `apps/server/src/usecase/sessions.rs` |
 | routes | `api/routes/{session,user,users,keys}.rs` |
 | dashboard | `ui/src/pages/login/`, `ui/src/pages/users/` (profile, keys, two-factor, sessions); the Lock dialog removed |
 

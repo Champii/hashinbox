@@ -7,9 +7,7 @@ use tokio::time::Instant;
 use tracing::Instrument as _;
 
 use super::{tally::Tally, throttle::waited};
-use crate::{
-    Answer, Batch, BoxFuture, Client, Endpoint, Error, MakeSpan, Outcome, RawJson, Request, events,
-};
+use crate::{Answer, Batch, Client, Endpoint, Error, MakeSpan, Outcome, RawJson, Request, events};
 
 /// When a pending request is first logged as slow.
 const SLOW: Duration = Duration::from_secs(5);
@@ -138,41 +136,39 @@ impl<C> Traced<C> {
     }
 }
 
+#[async_trait::async_trait]
 impl<C: Client> Client for Traced<C> {
-    fn request<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<RawJson, Error>> {
+    async fn request(&self, request: Request) -> Result<RawJson, Error> {
         let span = (self.span)();
-        Box::pin(
-            async move {
-                let method = request.method().to_owned();
-                self.trace(&method, None, self.inner.request(request)).await
-            }
-            .instrument(span),
-        )
+        async move {
+            let method = request.method().to_owned();
+            self.trace(&method, None, self.inner.request(request)).await
+        }
+        .instrument(span)
+        .await
     }
 
-    fn batch<'a>(&'a self, batch: Batch) -> BoxFuture<'a, Result<Vec<Answer>, Error>> {
+    async fn batch(&self, batch: Batch) -> Result<Vec<Answer>, Error> {
         let span = (self.span)();
-        Box::pin(
-            async move {
-                let method = batch.method().unwrap_or("batch").to_owned();
-                let calls = batch.len();
-                self.trace(&method, Some(calls), self.inner.batch(batch))
-                    .await
-            }
-            .instrument(span),
-        )
+        async move {
+            let method = batch.method().unwrap_or("batch").to_owned();
+            let calls = batch.len();
+            self.trace(&method, Some(calls), self.inner.batch(batch))
+                .await
+        }
+        .instrument(span)
+        .await
     }
 
-    fn broadcast<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<(), Error>> {
+    async fn broadcast(&self, request: Request) -> Result<(), Error> {
         let span = (self.span)();
-        Box::pin(
-            async move {
-                let method = request.method().to_owned();
-                self.trace(&method, None, self.inner.broadcast(request))
-                    .await
-            }
-            .instrument(span),
-        )
+        async move {
+            let method = request.method().to_owned();
+            self.trace(&method, None, self.inner.broadcast(request))
+                .await
+        }
+        .instrument(span)
+        .await
     }
 
     fn endpoint(&self) -> Option<&Endpoint> {
@@ -200,7 +196,7 @@ mod tests {
 
     use super::Traced;
     use crate::{
-        Answer, Batch, BoxFuture, Client, Error, RawJson, Request, events,
+        Answer, Batch, Client, Error, RawJson, Request, events,
         testing::{Reply, Script},
     };
 
@@ -210,16 +206,15 @@ mod tests {
         delay: Duration,
     }
 
+    #[async_trait::async_trait]
     impl Client for Late {
-        fn request<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<RawJson, Error>> {
-            Box::pin(async move {
-                tokio::time::sleep(self.delay).await;
-                self.inner.request(request).await
-            })
+        async fn request(&self, request: Request) -> Result<RawJson, Error> {
+            tokio::time::sleep(self.delay).await;
+            self.inner.request(request).await
         }
 
-        fn batch<'a>(&'a self, batch: Batch) -> BoxFuture<'a, Result<Vec<Answer>, Error>> {
-            self.inner.batch(batch)
+        async fn batch(&self, batch: Batch) -> Result<Vec<Answer>, Error> {
+            self.inner.batch(batch).await
         }
     }
 

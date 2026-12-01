@@ -235,7 +235,7 @@ the trait, the models, the operations, `Session` and `Secret` still compile.
 |---|---|
 | Scopes | `scope::{Scope, Scopes, ParseError}` re-exported; `escape_id(id)`; `fill(template, \|name\| value)` |
 | `Session` | `{ token, issuer, subject, scopes, issued_at, expires_at, amr }`; `Session::parse(jwt)` (decoded, **not verified**: HS256, `kid` = `iss`); `expired()`; `can(&OPERATION, &[("id", "…")])`; implements `client::Session` |
-| `Secret` | `Secret::parse("hip/…", "his/…")` (base 58, CRC32 checked); `secret.issue(Issue::new().scope("…")?.subject("…").ttl(d))`: HS256, the `his/…` text the key, header `{typ, alg, kid}` and claims `{iss, sub?, iat, exp, scopes}` in the server's order (byte-identical to its `jsonwebtoken`); TTL 10 min unless set, 1 s to 24 h |
+| `Secret` | `Secret::parse("hip/…", "his/…")` (base 58, CRC32 checked); `secret.issue(Issue::new().scope("…")?.subject("…").ttl(d))` (`.jti(id)` optional): HS256, the `his/…` text the key, header `{typ, alg, kid}` and claims `{iss, sub?, iat, exp, jti, scopes}` in the server's order (byte-identical to its `jsonwebtoken`); `jti` 16 random base-58 characters (`getrandom`) unless given; TTL 10 min unless set, 1 s to 24 h |
 | `Client` | `Client::builder(url).session(s).secret(s).scopes(s).ttl(d).http(reqwest::Client).timeout(d).check_scopes(bool).build()`; implements `client::Client` and `client::Streamer`; `login(email, password, totp)`, `logout(all)`, `session()`, `stream(&request)` → `Events<T, http::Error>` |
 | Errors | `ApiError { status, kind, message, reason, metadata, cause }` (`..ApiError::default()`: `Unavailable`, status 0); `ApiError::from(response)` (`From<Response>`) and `ApiError::from(error)` (`From<Error<T>>`: `Api` as is, any other with `cause`); `Error::Api(ApiError)` (an answer, or a missing scope, unsent); `Error::Decode`; `Error::Transport(http::Error)`; `error.reason()`; `reason::{WRONG_CREDENTIALS, TOTP_REQUIRED, SESSION_EXPIRED, MISSING_SCOPE}` |
 
@@ -273,7 +273,7 @@ generated operations take the `Client` interface, so the default transport is `*
 |---|---|
 | Scopes | `ParseScope(text)`, `scope.Covers(other)`, `.String()`; `Scopes` (`[]Scope`): `ParseScopes(packed)`, `MustScopes(texts...)`, `.Covers(scope)`, `.FirstUncovered(others)`, `.Pack()`; `EscapeID(id)`, `Fill(template, params)` (one pass, holes escaped) |
 | `Session` | `{Token, Issuer, Subject, Scopes, IssuedAt, ExpiresAt, Amr}`; `ParseSession(jwt)` (decoded, **not verified**); `.Expired(now)`; `.Can(op, params)` |
-| `Secret` | `ParseSecret("hip/…", "his/…")` (base 58, CRC32 checked); `secret.Issue(WithScopes(s), WithSubject(sub), WithTTL(d))`: HS256, the `his/…` text the key, header `{typ, alg, kid}` and claims `{iss, sub?, iat, exp, scopes}` in the server's order, no HTML escaping (byte-identical to its `jsonwebtoken`); TTL 10 min unless set, 1 s to `MaxTTL` (24 h); `String()` prints the id only |
+| `Secret` | `ParseSecret("hip/…", "his/…")` (base 58, CRC32 checked); `secret.Issue(WithScopes(s), WithSubject(sub), WithTTL(d), WithJTI(id))`: HS256, the `his/…` text the key, header `{typ, alg, kid}` and claims `{iss, sub?, iat, exp, jti, scopes}` in the server's order; `jti` 16 random base-58 characters (`crypto/rand`) unless given, no HTML escaping (byte-identical to its `jsonwebtoken`); TTL 10 min unless set, 1 s to `MaxTTL` (24 h); `String()` prints the id only |
 | `HTTPClient` | `NewClient(baseURL, WithSession(s) \| WithSecret(s), WithSecretScopes(s), WithSessionTTL(d), WithHTTPClient(c), WithTimeout(d), WithUserAgent(ua), WithoutScopeCheck())`; `Do` (`Client`), `Open` (`Streamer`); `Login(ctx, LoginRequest{Email, Password \| Passphrase, TOTP})`, `Logout(ctx, all)`, `Session()` |
 | Errors | `*APIError{Status, Kind, Message, Reason, Metadata, Cause}`, a struct literal; `APIErrorFrom(x any)` (never nil; the `*APIError` an error wraps, as is); `ReasonWrongCredentials`, `ReasonTOTPRequired`, `ReasonSessionExpired`, `ReasonMissingScope`; match on `APIErrorFrom(err).Reason`; a local missing scope is the server's 403 `*APIError`, unsent |
 
@@ -644,7 +644,7 @@ A **Session is always a JWT**; a key's secret never goes over the wire.
 | | Does | Scopes from |
 |---|---|---|
 | `Session.parse(jwt)` | holds a JWT someone issued (a login, or a token your backend signed); sent as `Bearer <jwt>` | the JWT's `scopes` claim, unpacked and expanded with `DEPENDS`; **not verified** (the client cannot; the server does) |
-| `Secret.issue({scopes?, subject?, ttl?})` | signs an HS256 JWT (096) with the `his/…` text and answers a `Session` | the scopes it signed |
+| `Secret.issue({scopes?, subject?, ttl?, jti?})` | signs an HS256 JWT (096) with the `his/…` text and answers a `Session` | the scopes it signed |
 | the client with a `secret` | signs its own sessions (10 min default), caches them, re-signs within 60 s of expiry or once after `session_expired`; never sends `his/…` | the scopes passed, else the key's own (read once with `GET /v1/session` on a scopeless signed session) |
 
 The machine's clock must be roughly right: the server accepts `iat` up to 60 s ahead, and at most
@@ -656,11 +656,11 @@ No JWT library: base64url + HMAC-SHA256 from the platform.
 
 | Language | HMAC from | Signature |
 |---|---|---|
-| TS | WebCrypto `crypto.subtle` (browsers, Node ≥ 20, Deno, Bun) | `await secret.issue({ scopes, subject?, ttl? })` → `Session`: async, WebCrypto is |
-| Go | `crypto/hmac`, `crypto/sha256` | `secret.Issue(WithScopes(..), WithSubject(..), WithTTL(..)) (Session, error)` |
-| Rust | `hmac` + `sha2` | `secret.issue(Issue::new().scope(..)?.subject(..).ttl(..)) -> Result<Session, Invalid>` |
-| Python | `hmac`, `hashlib` | `secret.issue(scopes=None, subject=None, ttl=600) -> Session` |
-| PHP | `hash_hmac('sha256', …)` (ext-hash) | `$secret->issue(?Scopes $scopes = null, ?string $subject = null, int $ttl = 600): Session` |
+| TS | WebCrypto `crypto.subtle` (browsers, Node ≥ 20, Deno, Bun) | `await secret.issue({ scopes, subject?, ttl?, jti? })` → `Session`: async, WebCrypto is |
+| Go | `crypto/hmac`, `crypto/sha256` | `secret.Issue(WithScopes(..), WithSubject(..), WithTTL(..), WithJTI(..)) (Session, error)` |
+| Rust | `hmac` + `sha2` | `secret.issue(Issue::new().scope(..)?.subject(..).ttl(..).jti(..)) -> Result<Session, Invalid>` |
+| Python | `hmac`, `hashlib` | `secret.issue(scopes=None, subject=None, ttl=600, jti=None) -> Session` |
+| PHP | `hash_hmac('sha256', …)` (ext-hash) | `$secret->issue(?Scopes $scopes = null, ?string $subject = null, int $ttl = 600, ?string $jti = null): Session` |
 
 - One TS package for browser and Node: WebCrypto removes the need for a separate `node` client.
   A browser never holds `his/…`; it gets a narrow JWT from its own server (096 need 3).
@@ -680,7 +680,7 @@ One universal package: browser and Node ≥ 20, ESM, web standards only (`fetch`
 |---|---|
 | `scope.ts` | `Scope.parse`, `.covers`, `.toString`; `Scopes.parse(text \| packed)`, `.covers`, `.firstUncovered`, `.compress`, `.pack`; `escapeId`, `fill(template, params)`. A port of `packages/scope`: same grammar, `%XX` escapes, Rust's `Ord` for `compress` |
 | `session.ts` | `Session.parse(jwt)` (decoded, not verified): `token`, `issuer`, `subject`, `scopes`, `issuedAt`, `expiresAt` (Unix s), `amr`; `.expired(now?)`, `.can(operation, params)` |
-| `secret.ts` | `Secret.parse(id, value)` checks `his/…`'s base-58 CRC32; `await secret.issue({ scopes, subject?, ttl = 600 })`: HS256 over the claims as the server writes them, byte for byte |
+| `secret.ts` | `Secret.parse(id, value)` checks `his/…`'s base-58 CRC32; `await secret.issue({ scopes, subject?, ttl = 600, jti? })`: HS256 over the claims as the server writes them, byte for byte; `jti` 16 random base-58 characters (`crypto.getRandomValues`) unless given |
 | `client.ts` | `new HashinboxClient(baseUrl = '', { session?, secret?, scopes?, ttl?, fetch?, timeout?, onSession?, onUnauthorized?, checkScopes = true })`: `Client` + `Streamer` for every generated op; `login`, `logout({ all })`, `session` get/set, `stream()` |
 
 - **A session is always a JWT; a secret is never sent.** With `secret`, the client signs its
@@ -720,7 +720,7 @@ and the generated files.
 |---|---|
 | `scope.py` | `Scope.parse`, `.covers`, `str()`; `Scopes.parse(text \| packed)`, `.covers(scope \| text)`, `.first_uncovered`, `.compress`, `.pack`; `Segment`, `ScopeError`, `escape_id`, `fill(template, params, escape=escape_id)`. A port of `packages/scope`: its grammar (`%+5` too), `%XX` escapes, Rust's `Ord` and `split_whitespace` |
 | `session.py` | `Session.parse(jwt)` (decoded, not verified), a frozen dataclass: `token`, `issuer`, `subject`, `scopes`, `issued_at`, `expires_at` (Unix s), `amr`; `.expired(now=None)`, `.can(operation, params)` |
-| `secret.py` | `Secret.parse(id, value)` checks `his/…`'s base-58 CRC32 (`zlib.crc32`); `secret.issue(scopes=None, subject=None, ttl=600, issued_at=None)`: HS256 with `hmac`/`hashlib`, the claims as serde writes them, byte for byte; its `repr` hides the secret |
+| `secret.py` | `Secret.parse(id, value)` checks `his/…`'s base-58 CRC32 (`zlib.crc32`); `secret.issue(scopes=None, subject=None, ttl=600, issued_at=None, jti=None)`: HS256 with `hmac`/`hashlib`, the claims as serde writes them, byte for byte; `jti` 16 random base-58 characters (`secrets`) unless given; its `repr` hides the secret |
 | `client.py` | `Client(base_url, *, session=None, secret=None, scopes=None, ttl=600, http=None, timeout=30.0, check_scopes=True)`, `async with`; `send`, `open`, `stream`, `login(email, password=None, passphrase=None, totp=None)`, `logout(all=False)`, `session` get/set; `ApiError(message, *, kind=UNAVAILABLE, reason=None, metadata=None, status=0)`, `ApiError.of(x)` (anything as one, an `httpx.Response` parsed; `from` is reserved), `Reason` |
 
 - **A session is always a JWT; a secret is never sent.** With `secret=`, the client signs its
@@ -757,7 +757,7 @@ generated files through `"files"`. Hand-written, one class per file: `Scope`, `S
 |---|---|
 | `Scope`, `Scopes` | `Scope::parse`, `->covers`, `(string)`; `Scopes::parse(text \| packed)`, `->covers(scope \| text)`, `->firstUncovered`, `->compress`, `->pack`; `Scope::escapeId(id)`, `Scope::fill(template, params, ?escape)`. A port of `packages/scope`: its grammar (`%+5` too), `%XX` escapes, Rust's `Ord` (bytes, `strcmp`) and `split_whitespace` |
 | `Session` | `Session::parse($jwt)` (decoded, not verified), a readonly class: `token`, `issuer`, `subject`, `scopes`, `issuedAt`, `expiresAt` (Unix s), `amr` (`list<Amr>`); `->expired(?int $now)`, `->can(Operation, array $params)` |
-| `Secret` | `Secret::parse($id, $value)` checks `his/…`'s base-58 CRC32 (`hash('crc32b')`); `->issue(?Scopes $scopes = null, ?string $subject = null, int $ttl = 600, ?int $issuedAt = null)`: HS256 with `hash_hmac`, the `his/…` text the key, header and claims in the server's byte order (`json_encode` unescaped slashes and Unicode, as serde writes them); `print_r`/`var_dump` show the id only |
+| `Secret` | `Secret::parse($id, $value)` checks `his/…`'s base-58 CRC32 (`hash('crc32b')`); `->issue(?Scopes $scopes = null, ?string $subject = null, int $ttl = 600, ?int $issuedAt = null, ?string $jti = null)`: HS256 with `hash_hmac`, `jti` 16 random base-58 characters (`random_int`) unless given, the `his/…` text the key, header and claims in the server's byte order (`json_encode` unescaped slashes and Unicode, as serde writes them); `print_r`/`var_dump` show the id only |
 | `Client` | `new Client(string $baseUrl, ?Session $session = null, ?Secret $secret = null, ?Scopes $scopes = null, int $ttl = 600, float $timeout = 30.0, bool $checkScopes = true, float $backoff = 0.5, float $backoffMax = 8.0)`; `send(Request): mixed`, `open(Request, ?Closure $decode): Stream<RawEvent>`, `stream(Request): Stream<Event<mixed>>`, `login($email, $password \| $passphrase, $totp): IssuedSession`, `logout(bool $all = false)`, `session()`, `setSession()` |
 | Errors | `new ApiError($message, kind: Kind::Unavailable, reason: null, metadata: [], status: 0)` (`getMessage()`, `kind`, `reason`, `metadata`, `status`); `ApiError::from($x)` (anything as one: a `Reply` parsed, a `Throwable` as `previous`); `Reason` constants; a missing scope is the server's 403 `missing_scope` `ApiError`, unsent; a transport failure is a `RuntimeException` (`curl: …`) |
 
@@ -816,7 +816,7 @@ The server adds one vendor extension on that media type:
 ## Streams: the 15 s window and the handle
 
 - **Server.** Every `text/event-stream` answer goes through one generic helper,
-  `http_server::sse::windowed(events, window)`: it lasts the window (`http_server::sse::
+  `httpio::sse::windowed(events, window)`: it lasts the window (`httpio::sse::
   SSE_WINDOW`, 15 s; the server's `AppState.stream_window`, shorter in tests), kept alive by
   comments, then sends `event: close` (data `{}`, `retry: 0`) and ends. A stream that ends
   before sends no `close`: it is done. Each reconnect is a new request, its

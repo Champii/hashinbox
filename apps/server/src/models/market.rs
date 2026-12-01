@@ -35,36 +35,19 @@ pub(crate) struct Quote {
     pub(crate) at: u64,
 }
 
-/// A market and when it last answered.
-pub(crate) struct Quoted {
-    pub(crate) market: Market,
-    /// Unix ms; `None`: no candle kept.
-    pub(crate) last_at: Option<i64>,
-}
-
 /// The `market` table's statements.
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
     use dsql::{Conn, prelude::RunQueryDsl};
 
-    /// Every market, by name.
-    pub(crate) async fn find_all(conn: &mut Conn) -> QueryResult<Vec<Market>> {
-        market::table
-            .order(market::name)
-            .select(Market::as_select())
-            .load(conn)
-            .await
-    }
-
-    /// Market `name`, if kept.
-    pub(crate) async fn find(conn: &mut Conn, name: &str) -> QueryResult<Option<Market>> {
+    /// Market `name`; not found unless kept.
+    pub(crate) async fn get(conn: &mut Conn, name: &str) -> QueryResult<Market> {
         market::table
             .find(name)
             .select(Market::as_select())
             .first(conn)
             .await
-            .optional()
     }
 
     /// The names of the markets asked for quotes, sorted.
@@ -79,7 +62,7 @@ pub(crate) mod db {
 
     /// Sets market `name`'s `feed` at `at` (Unix ms); how many (0: no such
     /// market).
-    pub(crate) async fn set_feed(
+    pub(crate) async fn update_feed(
         conn: &mut Conn,
         name: &str,
         feed: bool,

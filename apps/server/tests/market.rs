@@ -165,7 +165,7 @@ async fn each_market_keeps_its_own_candle_and_the_price_is_their_median() {
 #[tokio::test]
 async fn a_market_whose_feed_is_off_is_not_asked() {
     let (_, db, _directory) = seeded().await;
-    market::db::set_feed(&mut db.conn().await.unwrap(), "kraken", false, 1)
+    market::db::update_feed(&mut db.conn().await.unwrap(), "kraken", false, 1)
         .await
         .unwrap();
     let kraken = Fixed::new("kraken", Some("200"));
@@ -204,7 +204,7 @@ async fn a_new_hour_starts_new_candles() {
     let (_, db, _directory) = seeded().await;
     let earlier = tasks::now() / 1000 - 3600;
     let last_hour = candles_of(&[quote("binance", "90", earlier)]);
-    market_candle_1h::db::save(&mut db.conn().await.unwrap(), &last_hour)
+    market_candle_1h::db::upsert(&mut db.conn().await.unwrap(), &last_hour)
         .await
         .unwrap();
     let latest = MarketCandles1hExchangeAssetMapCached::default();

@@ -279,12 +279,17 @@ impl Fields {
     }
 }
 
-/// What a feed listener hears.
+/// What a feed listener hears; as JSON, the entry or `{"missed": n}`.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
 pub(crate) enum Heard {
     /// An entry its filter reads.
     Entry(Box<Log>),
-    /// How many entries it missed by lagging.
-    Missed(u64),
+    /// Entries it missed by lagging.
+    Missed {
+        /// How many entries were not sent.
+        missed: u64,
+    },
 }
 
 /// Every entry `filter` reads from now on, and each count missed by
@@ -312,7 +317,7 @@ pub(crate) fn listen(
                 let heard = match receiver.recv().await {
                     Ok(log) if filter.matches(&log) => Heard::Entry(Box::new(log)),
                     Ok(_) => continue,
-                    Err(broadcast::error::RecvError::Lagged(missed)) => Heard::Missed(missed),
+                    Err(broadcast::error::RecvError::Lagged(missed)) => Heard::Missed { missed },
                     Err(broadcast::error::RecvError::Closed) => return None,
                 };
                 return Some((heard, receiver));

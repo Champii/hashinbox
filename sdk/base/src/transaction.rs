@@ -2,15 +2,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error as StdError,
     fmt,
-    pin::Pin,
 };
 
 use serde::{Deserialize, Serialize};
 
 use crate::{Address, Addressed, Asset, Coin, Decimal, Fee, Network, Signer};
-
-/// The future transaction capabilities return: boxed so the traits stay `dyn`-safe.
-pub type Future<'a, T> = Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
 /// The transaction failures a caller branches on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,6 +233,7 @@ impl Transfer {
 ///
 /// It knows nothing of broadcasting: save the signed transaction, then
 /// hand it to a [`Broadcaster`].
+#[async_trait::async_trait]
 pub trait Builder: Send {
     /// Source used when the transfer has no `from` of its own.
     fn with_default_source(&mut self, source: Signer);
@@ -268,7 +265,7 @@ pub trait Builder: Send {
     /// `Failed` with nothing to sign, a transfer without a source, a key
     /// that does not sign for its address; any build, fee, funds, or signing
     /// failure. `FeeCap` above the chain's fee cap.
-    fn sign(&mut self) -> Future<'_, Result<Transaction, Error>>;
+    async fn sign(&mut self) -> Result<Transaction, Error>;
 
     /// What it chose for the last sign: enough to sign the same payment
     /// again, in the same slot. Never a key: the source is its address, its
@@ -325,6 +322,7 @@ pub trait Replace: Builder {
 ///    building anew;
 /// 4. forgets a pending record only once the chain proves it can never
 ///    mine (its [`crate::TransactionIndex`]): no clock frees its funds.
+#[async_trait::async_trait]
 pub trait Broadcaster: Send + Sync {
     /// Submits `transaction.bytes` to every configured node.
     ///
@@ -333,7 +331,7 @@ pub trait Broadcaster: Send + Sync {
     /// `Rejected` when a node refused it (it will not land); `Expired` when
     /// it can no longer land; `Unavailable` when no node answered (it may
     /// have landed): broadcast the same bytes again.
-    fn broadcast<'a>(&'a self, transaction: &'a Transaction) -> Future<'a, Result<(), Error>>;
+    async fn broadcast(&self, transaction: &Transaction) -> Result<(), Error>;
 }
 
 /// Transactions, in order.

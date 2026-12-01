@@ -4,8 +4,8 @@
 //! `models::session`'s. The tables are the `user`, `user_key` and
 //! `user_2fa` models; the checks run in `api::middleware`.
 
-use error::{Error, bail};
-use scope::Scopes;
+use error::{Context as _, Error, ResultExt as _, bail};
+use scope::{Packed, Scopes};
 
 scope::schema! {
     /// Every scope the server checks, a tree: a resource is the first
@@ -90,6 +90,33 @@ pub(crate) fn covered(within: &Scopes, scopes: &Scopes) -> Result<(), Error> {
         );
     }
     Ok(())
+}
+
+/// `packed` as scopes the schema knows, covered by `within` (the
+/// issuer's), each expanded: what a session, key or user may be issued.
+///
+/// # Errors
+///
+/// Invalid argument when one does not parse or is unknown; permission denied when one is
+/// wider than `within`.
+pub(crate) fn narrowed(packed: &Packed, within: &Scopes) -> Result<Scopes, Error> {
+    let scopes = unpacked(packed)?;
+    covered(within, &scopes)?;
+    Ok(scopes.compress())
+}
+
+/// `packed` as scopes the schema knows, reading nothing: the shape a
+/// request's `scopes` is validated by.
+///
+/// # Errors
+///
+/// Invalid argument, field `scopes`, when one does not parse or is unknown.
+pub(crate) fn unpacked(packed: &Packed) -> Result<Scopes, Error> {
+    let scopes = Scopes::unpack(packed)
+        .context("a scope does not parse")
+        .field("scopes", "does not parse")?;
+    known(&scopes)?;
+    Ok(scopes)
 }
 
 /// `scopes` and what they need ([`DEPENDS`]): what a session may do.

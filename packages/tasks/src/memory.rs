@@ -8,7 +8,7 @@ use std::{
 
 use crate::{
     job::{Id, Job, Status},
-    storage::{Admission, Claim, Store, StoreError, StoreFuture},
+    storage::{Admission, Claim, Store, StoreError},
     worker::OnLock,
 };
 
@@ -84,25 +84,21 @@ impl Line {
     }
 }
 
-/// `value` as a resolved store future.
-fn ready<'a, T: Send + 'a>(value: Result<T, StoreError>) -> StoreFuture<'a, T> {
-    Box::pin(std::future::ready(value))
-}
-
+#[async_trait::async_trait]
 impl Store for MemoryStore {
-    fn enqueue(&self, mut job: Job, unique: bool) -> StoreFuture<'_, Admission> {
+    async fn enqueue(&self, mut job: Job, unique: bool) -> Result<Admission, StoreError> {
         let mut line = self.line();
         if unique && let Some(held) = line.holder(&job) {
-            return ready(Ok(Admission::Duplicate(held)));
+            return Ok(Admission::Duplicate(held));
         }
         line.last += 1;
         job.id = Id(line.last);
         let id = job.id;
         line.keep(job);
-        ready(Ok(Admission::Queued(id)))
+        Ok(Admission::Queued(id))
     }
 
-    fn claim(&self, claim: Claim<'_>) -> StoreFuture<'_, Vec<Job>> {
+    async fn claim(&self, claim: Claim<'_>) -> Result<Vec<Job>, StoreError> {
         let Claim {
             kind,
             limit,
@@ -147,23 +143,23 @@ impl Store for MemoryStore {
             line.keep(running.clone());
             claimed.push(running);
         }
-        ready(Ok(claimed))
+        Ok(claimed)
     }
 
-    fn update(&self, job: Job, attempt: u32) -> StoreFuture<'_, ()> {
+    async fn update(&self, job: Job, attempt: u32) -> Result<(), StoreError> {
         let mut line = self.line();
         let running = line
             .jobs
             .get(&job.id)
             .is_some_and(|kept| kept.status == Status::Running && kept.attempts == attempt);
         if !running {
-            return ready(Err(StoreError::Stale));
+            return Err(StoreError::Stale);
         }
         line.keep(job);
-        ready(Ok(()))
+        Ok(())
     }
 
-    fn get(&self, id: Id) -> StoreFuture<'_, Option<Job>> {
-        ready(Ok(self.line().jobs.get(&id).cloned()))
+    async fn get(&self, id: Id) -> Result<Option<Job>, StoreError> {
+        Ok(self.line().jobs.get(&id).cloned())
     }
 }

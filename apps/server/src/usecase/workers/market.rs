@@ -121,7 +121,7 @@ impl Candles {
         let moved = self.candles.add(answers.iter().flatten().flatten());
         let mut conn = self.db.conn().await?;
         dsql::begin(&mut conn, async |tx| {
-            market_candle_1h::db::save(tx, &moved).await
+            market_candle_1h::db::upsert(tx, &moved).await
         })
         .await?;
         Ok(())

@@ -3,6 +3,7 @@
 //! reads (`usecase::trigger::Sqlite`), `send` over it, the stored JSON and
 //! the rows. How a trigger evaluates is the `trigger` package's own tests.
 
+use error::ResultExt as _;
 use std::collections::BTreeMap;
 
 use ::trigger::{
@@ -96,7 +97,7 @@ INSERT INTO network_index (chain, network, tip, confirmed) VALUES ('bitcoin', 'r
 struct Store {
     runtime: tokio::runtime::Runtime,
     conn: dsql::Pooled,
-    _db: crate::db::Db,
+    db: crate::db::Db,
 }
 
 impl Store {
@@ -119,11 +120,7 @@ fn seeded() -> (tempfile::TempDir, Store) {
         .unwrap();
     let (_, db, directory) = runtime.block_on(super::support::db::seeded());
     let conn = runtime.block_on(db.conn()).unwrap();
-    let mut store = Store {
-        runtime,
-        conn,
-        _db: db,
-    };
+    let mut store = Store { runtime, conn, db };
     store.sql(SEED).unwrap();
     (directory, store)
 }
@@ -133,7 +130,7 @@ fn seeded() -> (tempfile::TempDir, Store) {
 fn tag_with(store: &mut Store, address: &Address, name: &str) -> error::Result<bool> {
     store.run(async |conn| {
         wallet::db::insert(conn, &Wallet::from_address(address)?).await?;
-        wallet::db::set_tag(conn, &wallet::WalletId::of(address)?, name, true)
+        wallet::db::update_tag(conn, &wallet::WalletId::of(address)?, name, true)
             .await?
             .ok_or_else(|| error::Error::not_found("the wallet is kept"))
     })
@@ -142,8 +139,9 @@ fn tag_with(store: &mut Store, address: &Address, name: &str) -> error::Result<b
 /// The tags of the wallet of `address`.
 fn tags_of(store: &mut Store, address: &Address) -> Vec<String> {
     store.run(async |conn| {
-        wallet::db::find(conn, wallet::WalletId::of(address).unwrap())
+        wallet::db::get(conn, wallet::WalletId::of(address).unwrap())
             .await
+            .optional()
             .unwrap()
             .map(|wallet| wallet.tags.0.into_iter().collect())
             .unwrap_or_default()
@@ -166,7 +164,7 @@ fn id(address: &str, asset: &str) -> String {
 
 fn ids(selector: &Selector, store: &mut Store) -> Vec<String> {
     let found = store
-        .run(async |conn| wallet_index::db::select(conn, &network(), selector, 2).await)
+        .run(async |conn| wallet_index::db::find_selected(conn, &network(), selector, 2).await)
         .unwrap();
     found.into_iter().map(|one| one.id).collect()
 }
@@ -194,7 +192,7 @@ fn tags_are_kept_once_listed_and_removed() {
     let id = wallet::WalletId::of(&a).unwrap();
     assert_eq!(
         store
-            .run(async |conn| wallet::db::set_tag(conn, &id, "hot", false).await)
+            .run(async |conn| wallet::db::update_tag(conn, &id, "hot", false).await)
             .unwrap(),
         Some(true)
     );
@@ -202,7 +200,7 @@ fn tags_are_kept_once_listed_and_removed() {
     let nobody = "bitcoin.regtest.nobody";
     assert_eq!(
         store
-            .run(async |conn| wallet::db::set_tag(conn, nobody, "hot", true).await)
+            .run(async |conn| wallet::db::update_tag(conn, nobody, "hot", true).await)
             .unwrap(),
         None
     );
@@ -558,6 +556,23 @@ fn triggers_and_their_runs_are_stored() {
     assert_eq!(found[0].last_run, Some(20));
     assert!(start_run(&mut store, "missing", 10).is_err());
 
+    // A round's last is kept only while the trigger is still enabled: a
+    // round that read it before a pause keeps nothing (its save queues
+    // nothing for it).
+    let last = ::trigger::LastRound {
+        at: 30,
+        confirmed: TIP,
+        stats: ::trigger::Stats::default(),
+        refused: None,
+    };
+    let keep =
+        async |conn: &mut dsql::Conn| trigger::db::update_last_round(conn, "sweep", &last).await;
+    assert_eq!(store.run(keep).unwrap(), 1);
+    store
+        .sql(r#"UPDATE "trigger" SET enabled = 0 WHERE id = 'sweep'"#)
+        .unwrap();
+    assert_eq!(store.run(keep).unwrap(), 0);
+
     let deleted = store
         .run(async |conn| {
             diesel::delete(crate::models::schema::triggers::table.find("sweep"))
@@ -580,7 +595,7 @@ fn a_tag_picks_its_wallets_indexes_on_their_network_only() {
     let other = Network::new(Chain::new("bitcoin"), "other");
     let picked = |store: &mut Store, selector: &Selector| -> Vec<String> {
         let found = store
-            .run(async |conn| wallet_index::db::select(conn, &other, selector, 3).await)
+            .run(async |conn| wallet_index::db::find_selected(conn, &other, selector, 3).await)
             .unwrap();
         found.into_iter().map(|one| one.id).collect()
     };
@@ -637,8 +652,9 @@ fn plan(store: &mut Store, send: &SendInput, this: &[&str]) -> error::Result<Pla
         unreachable!("ids are a selector")
     };
     let confirmed = int(TIP)?;
-    let jobs = store.run(async |conn| {
-        let mut store = Sqlite::new(conn, network.clone(), confirmed);
+    let db = store.db.clone();
+    let jobs = store.run(async |_| {
+        let mut store = Sqlite::new(db, network.clone(), confirmed);
         let mut on = Context::new(&mut store, &fees, &assets, &network, 100_000, None);
         let kept = on.select(&kept).await?;
         Transfer.run(send, &mut on.with(kept)).await

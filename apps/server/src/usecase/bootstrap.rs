@@ -1,19 +1,18 @@
 //! The preset an empty database is seeded with (`--config`,
 //! `HASHINBOX_CONFIG`): the root user and settings, in one write, each
-//! checked as `POST /v1/users`, `PUT /v1/settings/{key}` and
-//! `POST /v1/recovery` check them. Once a user exists it is not read. Its
+//! checked and stored as `POST /v1/users` and `PUT /v1/settings/{key}`
+//! do. Once a user exists it is not read. Its
 //! content is never logged; its errors name the field, never the password
 //! or the words.
 
 use std::collections::BTreeMap;
 
-use crypto::mnemonic::Mnemonic;
 use error::{Context as _, Kind, Wrap as _, bail};
 use serde::{Deserialize, Deserializer, de::Error as _};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::{
-    now, recovery,
+    now,
     users::{self, NewUser},
 };
 use crate::{
@@ -92,7 +91,7 @@ pub(crate) async fn bootstrap(db: &Db, config: Option<&str>) -> error::Result<bo
     if exists {
         return Ok(true);
     }
-    let Config { root, mut settings } = Config::parse(config)?;
+    let Config { root, settings } = Config::parse(config)?;
     let Some(root) = root else {
         bail!(
             InvalidArgument,
@@ -102,52 +101,24 @@ pub(crate) async fn bootstrap(db: &Db, config: Option<&str>) -> error::Result<bo
     let new = NewUser::new(&root.email, &root.name, Some(root.password.0), None);
     new.validate().context("config root")?;
     let root = users::root_of(new).await.context("config root")?;
-    let passphrase = format!("settings.{}", setting::RECOVERY_PASSPHRASE);
-    let recovery = match settings.remove(setting::RECOVERY_PASSPHRASE) {
-        None => None,
-        Some(Value::String(words)) => {
-            let mnemonic = Mnemonic::parse(&words)
-                .wrap(Kind::InvalidArgument)
-                .context(format_args!("config {passphrase}"))?;
-            Some(
-                recovery::hashed(&mnemonic)
-                    .await
-                    .context(format_args!("config {passphrase}"))?,
-            )
-        }
-        Some(_) => bail!(
-            InvalidArgument,
-            "config {passphrase}: must be a string of 12 BIP39 words"
-        ),
-    };
-    let mut keys: Vec<String> = settings.keys().cloned().collect();
-    if recovery.is_some() {
-        keys.push(setting::RECOVERY_PASSPHRASE.to_owned());
+    let keys: Vec<String> = settings.keys().cloned().collect();
+    let mut written = Vec::with_capacity(settings.len());
+    for (key, value) in settings {
+        let context = || format!("config settings.{key}");
+        let setting = setting::writable(&key, value).with_context(context)?;
+        setting.validate().with_context(context)?;
+        written.push(setting.stored().await.with_context(context)?);
     }
-    let settings = settings
-        .into_iter()
-        .map(|(key, value)| {
-            let context = || format!("config settings.{key}");
-            let written = setting::writable(&key, value).with_context(context)?;
-            written.validate().with_context(context)?;
-            Ok(written)
-        })
-        .collect::<error::Result<Vec<_>>>()?;
     let (email, at) = (root.email.clone(), now());
     let mut conn = db.conn().await?;
     dsql::begin(&mut conn, async |tx| {
-        users::insert_root(tx, &root)
+        users::insert(tx, &root, true)
             .await?
             .context("config root")?;
-        for written in &settings {
+        for written in &written {
             setting::write(tx, written, at)
                 .await
                 .with_context(|| format!("config settings.{}", written.key))?;
-        }
-        if let Some(hash) = recovery {
-            setting::put(tx, setting::RECOVERY_PASSPHRASE, json!(hash), at)
-                .await
-                .context(format_args!("config {passphrase}"))?;
         }
         Ok::<_, error::Error>(())
     })

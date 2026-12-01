@@ -6,8 +6,6 @@
 use std::{
     collections::HashMap,
     fmt,
-    future::Future,
-    pin::Pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
@@ -17,9 +15,6 @@ use crate::{
     job::{Id, Job, Status},
     worker::OnLock,
 };
-
-/// A store operation in flight.
-pub type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, StoreError>> + Send + 'a>>;
 
 /// Why a store operation failed.
 #[derive(Debug)]
@@ -103,10 +98,11 @@ pub enum Admission {
 ///
 /// A store retries its own transient failures; an error it returns is
 /// final for that call.
+#[async_trait::async_trait]
 pub trait Store: Send + Sync {
     /// Stores `job` as the next [`Id`]; when `unique`, refuses it while an
     /// unfinished job of its kind has its topic. Atomic.
-    fn enqueue(&self, job: Job, unique: bool) -> StoreFuture<'_, Admission>;
+    async fn enqueue(&self, job: Job, unique: bool) -> Result<Admission, StoreError>;
 
     /// Marks the jobs of `claim.kind` past their deadline failed `expired`
     /// ([`Job::is_expired`]); then marks up to `claim.limit` of its jobs
@@ -115,16 +111,16 @@ pub trait Store: Send + Sync {
     /// conflicting job ahead of it holds its place. With [`OnLock::Skip`], a
     /// due job such a job blocks is marked skipped instead (`skipped: {id}`,
     /// the holder). Atomic: no job is claimed twice.
-    fn claim(&self, claim: Claim<'_>) -> StoreFuture<'_, Vec<Job>>;
+    async fn claim(&self, claim: Claim<'_>) -> Result<Vec<Job>, StoreError>;
 
     /// Stores `job` (a run's saved state, or how it ended) only while the
     /// stored job runs the claim of `attempt` (its `attempts` when
     /// claimed); [`StoreError::Stale`] otherwise, so a write of a run that
     /// already ended never undoes how it ended.
-    fn update(&self, job: Job, attempt: u32) -> StoreFuture<'_, ()>;
+    async fn update(&self, job: Job, attempt: u32) -> Result<(), StoreError>;
 
     /// The job `id`; `None` when unknown.
-    fn get(&self, id: Id) -> StoreFuture<'_, Option<Job>>;
+    async fn get(&self, id: Id) -> Result<Option<Job>, StoreError>;
 }
 
 /// What [`Store::claim`] claims.
@@ -190,36 +186,33 @@ impl<S> Notifying<S> {
     }
 }
 
+#[async_trait::async_trait]
 impl<S: Store> Store for Notifying<S> {
-    fn enqueue(&self, job: Job, unique: bool) -> StoreFuture<'_, Admission> {
-        Box::pin(async move {
-            let kind = job.kind.clone();
-            let admission = self.inner.enqueue(job, unique).await?;
-            if matches!(admission, Admission::Queued(_)) {
-                self.notify_kind(&kind);
-            }
-            Ok(admission)
-        })
+    async fn enqueue(&self, job: Job, unique: bool) -> Result<Admission, StoreError> {
+        let kind = job.kind.clone();
+        let admission = self.inner.enqueue(job, unique).await?;
+        if matches!(admission, Admission::Queued(_)) {
+            self.notify_kind(&kind);
+        }
+        Ok(admission)
     }
 
-    fn claim(&self, claim: Claim<'_>) -> StoreFuture<'_, Vec<Job>> {
-        self.inner.claim(claim)
+    async fn claim(&self, claim: Claim<'_>) -> Result<Vec<Job>, StoreError> {
+        self.inner.claim(claim).await
     }
 
-    fn update(&self, job: Job, attempt: u32) -> StoreFuture<'_, ()> {
-        Box::pin(async move {
-            let ended = job.status != Status::Running;
-            self.inner.update(job, attempt).await?;
-            // A run that ended frees its topic, for any kind, and its slot.
-            if ended {
-                self.notify();
-            }
-            Ok(())
-        })
+    async fn update(&self, job: Job, attempt: u32) -> Result<(), StoreError> {
+        let ended = job.status != Status::Running;
+        self.inner.update(job, attempt).await?;
+        // A run that ended frees its topic, for any kind, and its slot.
+        if ended {
+            self.notify();
+        }
+        Ok(())
     }
 
-    fn get(&self, id: Id) -> StoreFuture<'_, Option<Job>> {
-        self.inner.get(id)
+    async fn get(&self, id: Id) -> Result<Option<Job>, StoreError> {
+        self.inner.get(id).await
     }
 }
 

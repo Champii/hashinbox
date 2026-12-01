@@ -5,7 +5,7 @@
 //! types into it, so nothing here names a wallet, a chain or a store.
 
 use axum::Router;
-use http_server::{Cache, Embedded, Mount, Root};
+use httpio::{Cache, Embedded, Mount, Root};
 use serde::Serialize;
 
 /// Every file the server serves, by URL path: `ui/dist/` (written by

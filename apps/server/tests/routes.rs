@@ -5,6 +5,7 @@
 //! enqueued and read back as a job; assets, networks and health; the network
 //! asset icons.
 
+use error::ResultExt as _;
 use std::sync::Arc;
 
 use axum::{
@@ -144,15 +145,9 @@ async fn wallets_balance_legs_and_sends() {
         candles: Default::default(),
         chains: Default::default(),
         root_exists: Default::default(),
-        stream_window: http_server::sse::SSE_WINDOW,
+        stream: Default::default(),
     });
-    let config = http_server::Config::new(
-        "127.0.0.1:0".parse().expect("an address"),
-        http_server::TransportSecurity::PlaintextLoopback,
-        None,
-        http_server::RequestLimits::default(),
-    );
-    let router = as_root(api::router(state, &config).expect("a router")).await;
+    let router = as_root(api::router(state)).await;
     let create = |kind: Value| {
         let mut body = json!({ "chain": "bitcoin", "network": "regtest" });
         if let (Some(body), Value::Object(kind)) = (body.as_object_mut(), kind) {
@@ -385,7 +380,7 @@ async fn wallets_balance_legs_and_sends() {
     let nodes = crate::models::RpcEndpoints::new(nodes);
     nodes.validate().unwrap();
     let network = base::Network::new(base::Chain::new("bitcoin"), "regtest");
-    crate::models::endpoint::db::replace(&mut db.conn().await.unwrap(), &network, &nodes)
+    crate::models::endpoint::db::upsert(&mut db.conn().await.unwrap(), &network, &nodes)
         .await
         .unwrap();
     let urls = |nodes: &Value| -> Value {
@@ -432,15 +427,9 @@ async fn a_routed_method_alternates_its_nodes_and_routes_follow_their_nodes() {
         candles: Default::default(),
         chains: Default::default(),
         root_exists: Default::default(),
-        stream_window: http_server::sse::SSE_WINDOW,
+        stream: Default::default(),
     });
-    let config = http_server::Config::new(
-        "127.0.0.1:0".parse().expect("an address"),
-        http_server::TransportSecurity::PlaintextLoopback,
-        None,
-        http_server::RequestLimits::default(),
-    );
-    let router = as_root(api::router(state, &config).expect("a router")).await;
+    let router = as_root(api::router(state)).await;
     let ask = |method: &'static str| {
         let container = container.clone();
         async move {
@@ -562,15 +551,9 @@ async fn a_start_past_the_depth_limit_is_refused_and_an_index_pauses_resumes_and
         candles: Default::default(),
         chains: Default::default(),
         root_exists: Default::default(),
-        stream_window: http_server::sse::SSE_WINDOW,
+        stream: Default::default(),
     });
-    let config = http_server::Config::new(
-        "127.0.0.1:0".parse().expect("an address"),
-        http_server::TransportSecurity::PlaintextLoopback,
-        None,
-        http_server::RequestLimits::default(),
-    );
-    let router = as_root(api::router(state, &config).expect("a router")).await;
+    let router = as_root(api::router(state)).await;
     let (status, _) = call(
         &router,
         Method::POST,
@@ -656,15 +639,9 @@ async fn a_wallet_is_generated_imported_or_watched_then_indexed() {
         candles: Default::default(),
         chains: Default::default(),
         root_exists: Default::default(),
-        stream_window: http_server::sse::SSE_WINDOW,
+        stream: Default::default(),
     });
-    let config = http_server::Config::new(
-        "127.0.0.1:0".parse().expect("an address"),
-        http_server::TransportSecurity::PlaintextLoopback,
-        None,
-        http_server::RequestLimits::default(),
-    );
-    let router = as_root(api::router(state, &config).expect("a router")).await;
+    let router = as_root(api::router(state)).await;
     let create = |kind: Value| {
         let mut body = json!({ "chain": "bitcoin", "network": "regtest" });
         if let (Some(body), Value::Object(kind)) = (body.as_object_mut(), kind) {
@@ -885,15 +862,9 @@ async fn a_failing_index_step_leaves_its_reason_on_the_job_and_health_not_ready(
         candles: Default::default(),
         chains: Default::default(),
         root_exists: Default::default(),
-        stream_window: http_server::sse::SSE_WINDOW,
+        stream: Default::default(),
     });
-    let config = http_server::Config::new(
-        "127.0.0.1:0".parse().expect("an address"),
-        http_server::TransportSecurity::PlaintextLoopback,
-        None,
-        http_server::RequestLimits::default(),
-    );
-    let router = as_root(api::router(state, &config).expect("a router")).await;
+    let router = as_root(api::router(state)).await;
     let (status, health) = call(&router, Method::GET, "/health", None).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{health}");
     assert_eq!(health["ready"], json!(false));
@@ -941,15 +912,9 @@ async fn a_trigger_run_shows_its_jobs_and_how_they_ended() {
         candles: Default::default(),
         chains: Default::default(),
         root_exists: Default::default(),
-        stream_window: http_server::sse::SSE_WINDOW,
+        stream: Default::default(),
     });
-    let config = http_server::Config::new(
-        "127.0.0.1:0".parse().expect("an address"),
-        http_server::TransportSecurity::PlaintextLoopback,
-        None,
-        http_server::RequestLimits::default(),
-    );
-    let router = as_root(api::router(state, &config).expect("a router")).await;
+    let router = as_root(api::router(state)).await;
     let (status, page) = call(&router, Method::GET, "/v1/triggers/t/runs", None).await;
     assert_eq!(status, StatusCode::OK, "{page}");
     let run = &page["runs"][0];
@@ -972,6 +937,7 @@ async fn a_trigger_run_shows_its_jobs_and_how_they_ended() {
 async fn a_count_compares_with_a_whole_number_and_a_put_keeps_enabled() {
     let (_, db, _directory) = seeded().await;
     let container = container(&db, Arc::new(Script::default()));
+    let other = db.clone();
     let state = Arc::new(AppState {
         container,
         db: db.clone(),
@@ -981,15 +947,9 @@ async fn a_count_compares_with_a_whole_number_and_a_put_keeps_enabled() {
         candles: Default::default(),
         chains: Default::default(),
         root_exists: Default::default(),
-        stream_window: http_server::sse::SSE_WINDOW,
+        stream: Default::default(),
     });
-    let config = http_server::Config::new(
-        "127.0.0.1:0".parse().expect("an address"),
-        http_server::TransportSecurity::PlaintextLoopback,
-        None,
-        http_server::RequestLimits::default(),
-    );
-    let router = as_root(api::router(state, &config).expect("a router")).await;
+    let router = as_root(api::router(state)).await;
     // A sweep of regtest's native indexes (8 decimals), gated by `check`.
     let create = |id: &str, check: Value| {
         json!({"triggers": [{
@@ -1031,7 +991,34 @@ async fn a_count_compares_with_a_whole_number_and_a_put_keeps_enabled() {
     paused["enabled"] = json!(false);
     let (status, body) = call(&router, Method::PUT, "/v1/triggers/fine", Some(paused)).await;
     assert_eq!((status, &body["enabled"]), (StatusCode::OK, &json!(false)));
-    let (status, body) = call(&router, Method::PUT, "/v1/triggers/fine", Some(definition)).await;
+    let (status, body) = call(
+        &router,
+        Method::PUT,
+        "/v1/triggers/fine",
+        Some(definition.clone()),
+    )
+    .await;
+    assert_eq!((status, &body["enabled"]), (StatusCode::OK, &json!(false)));
+    let (_, body) = call(&router, Method::GET, "/v1/triggers/fine", None).await;
+    assert_eq!(body["enabled"], json!(false), "{body}");
+
+    // A pause that lands while a PUT without `enabled` is in flight stays:
+    // the PUT reads and writes in one transaction, after the pause.
+    let mut on = definition.clone();
+    on["enabled"] = json!(true);
+    let (status, _) = call(&router, Method::PUT, "/v1/triggers/fine", Some(on)).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut conn = other.conn().await.unwrap();
+    conn.batch_execute("BEGIN IMMEDIATE").await.unwrap();
+    let put = tokio::spawn({
+        let router = router.clone();
+        async move { call(&router, Method::PUT, "/v1/triggers/fine", Some(definition)).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    conn.batch_execute(r#"UPDATE "trigger" SET enabled = 0 WHERE id = 'fine'; COMMIT"#)
+        .await
+        .unwrap();
+    let (status, body) = put.await.unwrap();
     assert_eq!((status, &body["enabled"]), (StatusCode::OK, &json!(false)));
     let (_, body) = call(&router, Method::GET, "/v1/triggers/fine", None).await;
     assert_eq!(body["enabled"], json!(false), "{body}");
@@ -1078,15 +1065,9 @@ async fn a_reconciled_index_reads_null_skips_triggers_and_settles_again() {
         candles: Default::default(),
         chains: Default::default(),
         root_exists: Default::default(),
-        stream_window: http_server::sse::SSE_WINDOW,
+        stream: Default::default(),
     });
-    let config = http_server::Config::new(
-        "127.0.0.1:0".parse().expect("an address"),
-        http_server::TransportSecurity::PlaintextLoopback,
-        None,
-        http_server::RequestLimits::default(),
-    );
-    let router = as_root(api::router(state, &config).expect("a router")).await;
+    let router = as_root(api::router(state)).await;
     let alice = json!({ "chain": "bitcoin", "network": "regtest", "secret": "alice" });
     let (status, _) = call(&router, Method::POST, "/v1/wallets", Some(alice)).await;
     assert_eq!(status, StatusCode::CREATED);
@@ -1206,15 +1187,9 @@ async fn the_legs_route_shows_when_a_jump_archived_a_coin() {
         candles: Default::default(),
         chains: Default::default(),
         root_exists: Default::default(),
-        stream_window: http_server::sse::SSE_WINDOW,
+        stream: Default::default(),
     });
-    let config = http_server::Config::new(
-        "127.0.0.1:0".parse().expect("an address"),
-        http_server::TransportSecurity::PlaintextLoopback,
-        None,
-        http_server::RequestLimits::default(),
-    );
-    let router = as_root(api::router(state, &config).expect("a router")).await;
+    let router = as_root(api::router(state)).await;
     super::storage::jumped(&crate::usecase::sdk::Stores::new(
         db.clone(),
         Default::default(),
@@ -1266,15 +1241,9 @@ async fn app(
         candles: Default::default(),
         chains: Default::default(),
         root_exists: Default::default(),
-        stream_window: http_server::sse::SSE_WINDOW,
+        stream: Default::default(),
     });
-    let config = http_server::Config::new(
-        "127.0.0.1:0".parse().expect("an address"),
-        http_server::TransportSecurity::PlaintextLoopback,
-        None,
-        http_server::RequestLimits::default(),
-    );
-    as_root(api::router(state, &config).expect("a router")).await
+    as_root(api::router(state)).await
 }
 
 /// `worker`'s job of `input` enqueued, claimed, run once and settled: the
@@ -1311,11 +1280,11 @@ async fn stored(
     let nodes = crate::models::RpcEndpoints::new(nodes);
     nodes.validate().unwrap();
     let mut conn = db.conn().await.unwrap();
-    crate::models::endpoint::db::replace(&mut conn, &network(), &nodes)
+    crate::models::endpoint::db::upsert(&mut conn, &network(), &nodes)
         .await
         .unwrap();
-    let stored = crate::models::network::db::find(&mut conn, &network()).await;
-    let stored = stored.unwrap().expect("the network");
+    let stored = crate::models::network::db::get(&mut conn, &network()).await;
+    let stored = stored.expect("the network");
     crate::usecase::networks::load(container, &network(), Some(&stored)).unwrap();
     stored.endpoints.ids()
 }
@@ -1648,8 +1617,9 @@ async fn the_last_node_disabled_by_its_guard_idles_the_index_job() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{health}");
 
     let mut conn = db.conn().await.unwrap();
-    let stored = crate::models::network::db::find(&mut conn, &network()).await;
-    crate::usecase::networks::load(&container, &network(), stored.unwrap().as_ref()).unwrap();
+    let stored = crate::models::network::db::get(&mut conn, &network()).await;
+    crate::usecase::networks::load(&container, &network(), stored.optional().unwrap().as_ref())
+        .unwrap();
     assert!(transport.has_no_node(), "the next load leaves it out");
     let (_, networks) = call(&router, Method::GET, "/v1/networks", None).await;
     assert_eq!(enabled(&networks["networks"][0]), 0, "{networks}");
@@ -2265,15 +2235,9 @@ async fn the_log_stream_sends_each_new_entry_its_filters_read() {
         candles: Default::default(),
         chains: Default::default(),
         root_exists: Default::default(),
-        stream_window: http_server::sse::SSE_WINDOW,
+        stream: Default::default(),
     });
-    let config = http_server::Config::new(
-        "127.0.0.1:0".parse().expect("an address"),
-        http_server::TransportSecurity::PlaintextLoopback,
-        None,
-        http_server::RequestLimits::default(),
-    );
-    let router = as_root(api::router(state, &config).expect("a router")).await;
+    let router = as_root(api::router(state)).await;
     let (status, _) = text(&router, "/v1/logs/stream?network=regtest").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
@@ -2351,15 +2315,10 @@ async fn the_log_stream_ends_each_window_and_resumes_after_the_last_id() {
             candles: Default::default(),
             chains: Default::default(),
             root_exists: Default::default(),
-            stream_window: std::time::Duration::from_millis(300),
+            stream: httpio::sse::SseStream::default()
+                .lifetime(std::time::Duration::from_millis(300)),
         });
-        let config = http_server::Config::new(
-            "127.0.0.1:0".parse().expect("an address"),
-            http_server::TransportSecurity::PlaintextLoopback,
-            None,
-            http_server::RequestLimits::default(),
-        );
-        api::router(state, &config).expect("a router")
+        api::router(state)
     };
     let feed = crate::usecase::logs::feed();
     let router = as_root(build(&feed)).await;
@@ -2491,15 +2450,9 @@ async fn markets_list_set_read_candles_and_log() {
         candles: candles.clone(),
         chains: Default::default(),
         root_exists: Default::default(),
-        stream_window: http_server::sse::SSE_WINDOW,
+        stream: Default::default(),
     });
-    let config = http_server::Config::new(
-        "127.0.0.1:0".parse().expect("an address"),
-        http_server::TransportSecurity::PlaintextLoopback,
-        None,
-        http_server::RequestLimits::default(),
-    );
-    let router = as_root(api::router(state, &config).expect("a router")).await;
+    let router = as_root(api::router(state)).await;
     let markets: Vec<Box<dyn crate::usecase::market::Market>> = vec![
         Box::new(Fixed::new("binance", Some("100"))),
         Box::new(Fixed::new("kraken", None)),
@@ -2635,15 +2588,9 @@ async fn a_network_is_created_live_its_node_tested_and_added() {
                 .with::<chain_ethereum::Info, chain_ethereum::Factory>(),
         ),
         root_exists: Default::default(),
-        stream_window: http_server::sse::SSE_WINDOW,
+        stream: Default::default(),
     });
-    let config = http_server::Config::new(
-        "127.0.0.1:0".parse().expect("an address"),
-        http_server::TransportSecurity::PlaintextLoopback,
-        None,
-        http_server::RequestLimits::default(),
-    );
-    let router = as_root(api::router(state, &config).expect("a router")).await;
+    let router = as_root(api::router(state)).await;
     let new = |chain: &str, name: &str, chain_id: Value| {
         json!({
             "chain": chain, "network": name, "chain_id": chain_id, "testnet": true,

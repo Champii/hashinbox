@@ -15,18 +15,22 @@ use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use crate::models::Caller;
 use crate::models::Session;
 
 use crate::{
     api::AppState,
+    events,
     models::{
-        market::{Market, Quoted},
-        market_candle_1h::MarketCandle1h,
+        market,
+        market_candle_1h::{self, MarketCandle1h},
+        market_quote::{self, MarketQuote},
     },
-    usecase::markets,
+    usecase::now,
 };
-use error::Error;
+use error::{Error, ResultExt as _, ensure};
+
+/// How far back candles are read, Unix seconds.
+const WEEK_S: i64 = 7 * 24 * 60 * 60;
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
     OpenApiRouter::new()
@@ -35,33 +39,12 @@ pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
         .routes(routes!(list_candles))
 }
 
-/// A market and when it last answered.
-#[derive(Debug, Serialize, utoipa::ToSchema)]
-#[schema(as = MarketListing)]
-struct MarketResponse {
-    #[serde(flatten)]
-    market: Market,
-    /// When its last quote answered, Unix ms; always present, null: no
-    /// candle kept.
-    #[schema(required)]
-    last_at: Option<i64>,
-}
-
-impl From<Quoted> for MarketResponse {
-    fn from(quoted: Quoted) -> Self {
-        Self {
-            market: quoted.market,
-            last_at: quoted.last_at,
-        }
-    }
-}
-
 /// `GET /v1/markets`.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[schema(as = MarketList)]
 struct ListResponse {
     /// Every market, by name.
-    markets: Vec<MarketResponse>,
+    markets: Vec<MarketQuote>,
     /// Each asset's latest USD price, exact decimal, by ticker: the median
     /// close of the markets' candles of the current hour; empty until the
     /// market job's first tick after a start.
@@ -89,10 +72,11 @@ async fn list(
     _session: Session,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<ListResponse>, Error> {
-    let markets = dsql::with_conn(&state.db, markets::list).await?.into_iter();
+    // Every market, by name, each with its last quote.
+    let markets = dsql::with_conn(&state.db, market_quote::db::find_all).await?;
     let prices = state.candles.prices().into_iter();
     Ok(Json(ListResponse {
-        markets: markets.map(MarketResponse::from).collect(),
+        markets,
         prices: prices
             .map(|(ticker, usd)| (ticker, usd.to_string()))
             .collect(),
@@ -126,7 +110,7 @@ struct SetRequest {
     params(MarketPath),
     request_body = SetRequest,
     responses(
-        (status = 200, description = "Stored", body = MarketResponse),
+        (status = 200, description = "Stored", body = MarketQuote),
         (status = 400, description = "Malformed body", body = Error),
         (status = 401, description = "Missing or invalid bearer token", body = Error),
         (status = 403, description = "Missing scope", body = Error),
@@ -136,18 +120,26 @@ struct SetRequest {
     tag = "markets"
 )]
 async fn set_feed(
-    caller: Caller,
+    session: Session,
     State(state): State<Arc<AppState>>,
     Path(path): Path<MarketPath>,
     request: Result<Json<SetRequest>, JsonRejection>,
-) -> Result<Json<MarketResponse>, Error> {
-    scope::require!(caller, "com.hashinbox.markets");
+) -> Result<Json<MarketQuote>, Error> {
+    scope::require!(session, "com.hashinbox.markets");
     let Json(request) = request?;
+    let name = path.name.as_str();
+    let feed = request.feed;
     let quoted = dsql::with_conn(&state.db, async |c| {
-        markets::set_feed(c, &path.name, request.feed).await
+        dsql::begin(c, async |tx| {
+            let changed = market::db::update_feed(tx, name, feed, now()).await?;
+            ensure!(changed > 0, NotFound, "no such market");
+            Ok::<_, Error>(market_quote::db::get(tx, name).await?)
+        })
+        .await
     })
     .await?;
-    Ok(Json(quoted.into()))
+    tracing::info!(target: events::MARKET_FEED_SET, market = name, feed);
+    Ok(Json(quoted))
 }
 
 /// Which candles `GET /v1/markets/{name}/candles` reads.
@@ -195,10 +187,21 @@ async fn list_candles(
     query: Result<Query<CandlesQuery>, QueryRejection>,
 ) -> Result<Json<CandlesResponse>, Error> {
     let Query(query) = query?;
+    let (name, asset) = (path.name.as_str(), query.asset.as_str());
+    let from = query.after.unwrap_or(0).max(now() / 1000 - WEEK_S);
     let candles = dsql::with_conn(&state.db, async |c| {
-        markets::candles(c, &path.name, &query.asset, query.after).await
+        dsql::read(c, async |tx| {
+            if market::db::get(tx, name).await.optional()?.is_none() {
+                return Ok::<_, Error>(None);
+            }
+            Ok(Some(
+                market_candle_1h::db::find_of_market(tx, name, asset, from).await?,
+            ))
+        })
+        .await
     })
     .await?;
+    let candles = candles.ok_or_else(|| Error::not_found("no such market"))?;
     Ok(Json(CandlesResponse {
         candles: candles.into_iter().collect(),
     }))

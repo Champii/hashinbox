@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use base::{Address, Asset, AssetInfo, Assets, Chain, Decimal, Future, Network, testing::Fees};
+use base::{Address, Asset, AssetInfo, Assets, Chain, Decimal, Network, testing::Fees};
 use error::{Error, Wrap as _, bail, ensure};
 use futures_executor::block_on;
 use serde::{Deserialize, Serialize};
@@ -57,16 +57,13 @@ enum Check {
     Compare(Compare),
 }
 
+#[async_trait::async_trait]
 impl amounts::Amount for Term {
-    fn atomic<'a>(
-        &'a self,
-        on: &'a mut Context<'_>,
-        asset: &'a Asset,
-    ) -> Future<'a, error::Result<Option<Decimal>>> {
+    async fn atomic(&self, on: &mut Context<'_>, asset: &Asset) -> error::Result<Option<Decimal>> {
         match self {
-            Self::Value(one) => one.atomic(on, asset),
-            Self::Balance(one) => one.atomic(on, asset),
-            Self::Fee(one) => one.atomic(on, asset),
+            Self::Value(one) => one.atomic(on, asset).await,
+            Self::Balance(one) => one.atomic(on, asset).await,
+            Self::Fee(one) => one.atomic(on, asset).await,
         }
     }
 
@@ -95,10 +92,11 @@ impl amounts::Amount for Term {
     }
 }
 
+#[async_trait::async_trait]
 impl Condition for Filter {
-    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, error::Result<bool>> {
+    async fn holds(&self, on: &mut Context<'_>) -> error::Result<bool> {
         match self {
-            Self::Compare(one) => one.holds(on),
+            Self::Compare(one) => one.holds(on).await,
         }
     }
 
@@ -115,11 +113,12 @@ impl Condition for Filter {
     }
 }
 
+#[async_trait::async_trait]
 impl Condition for Check {
-    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, error::Result<bool>> {
+    async fn holds(&self, on: &mut Context<'_>) -> error::Result<bool> {
         match self {
-            Self::Since(one) => one.holds(on),
-            Self::Compare(one) => one.holds(on),
+            Self::Since(one) => one.holds(on).await,
+            Self::Compare(one) => one.holds(on).await,
         }
     }
 
@@ -165,6 +164,7 @@ struct SendInput {
 /// side that is many (one to one: on the side named `This`).
 struct Send;
 
+#[async_trait::async_trait]
 impl Action<Sent> for Send {
     const NAME: &'static str = "send";
     type Input = SendInput;
@@ -188,64 +188,58 @@ impl Action<Sent> for Send {
         Ok(())
     }
 
-    fn run<'a>(
-        &'a self,
-        send: &'a SendInput,
-        on: &'a mut Context<'_>,
-    ) -> Future<'a, error::Result<Vec<Sent>>> {
-        Box::pin(async move {
-            let Some(sources) = on.wallets(&send.source).await? else {
-                bail!(FailedPrecondition, "a source is not fully indexed");
+    async fn run(&self, send: &SendInput, on: &mut Context<'_>) -> error::Result<Vec<Sent>> {
+        let Some(sources) = on.wallets(&send.source).await? else {
+            bail!(FailedPrecondition, "a source is not fully indexed");
+        };
+        let Some(destinations) = on.wallets(&send.destination).await? else {
+            bail!(FailedPrecondition, "a destination is not fully indexed");
+        };
+        ensure!(
+            sources.len() <= 1 || destinations.len() <= 1,
+            FailedPrecondition,
+            "a send has many sources and many destinations"
+        );
+        let per_source = match (sources.len(), destinations.len()) {
+            (1, 1) => !send.destination.is_this(),
+            (_, many) => many <= 1,
+        };
+        let (each, other) = match per_source {
+            true => (&sources, &destinations),
+            false => (&destinations, &sources),
+        };
+        let Some(other) = other.values().next().cloned() else {
+            return Ok(Vec::new());
+        };
+        let asset = asset(on.network(), &send.asset);
+        let mut sent = Vec::new();
+        for one in each.values() {
+            let mut alone = on.with(each.only(one)?);
+            let amount = send.amount.atomic(&mut alone, &asset).await?;
+            let Some(amount) = amount.filter(|amount| *amount > Decimal::zero()) else {
+                continue;
             };
-            let Some(destinations) = on.wallets(&send.destination).await? else {
-                bail!(FailedPrecondition, "a destination is not fully indexed");
+            let (from, to) = if per_source {
+                (one, &other)
+            } else {
+                (&other, one)
             };
             ensure!(
-                sources.len() <= 1 || destinations.len() <= 1,
+                from.keyed,
                 FailedPrecondition,
-                "a send has many sources and many destinations"
+                "source {} is not keyed here",
+                from.address
             );
-            let per_source = match (sources.len(), destinations.len()) {
-                (1, 1) => !send.destination.is_this(),
-                (_, many) => many <= 1,
-            };
-            let (each, other) = match per_source {
-                true => (&sources, &destinations),
-                false => (&destinations, &sources),
-            };
-            let Some(other) = other.values().next().cloned() else {
-                return Ok(Vec::new());
-            };
-            let asset = asset(on.network(), &send.asset);
-            let mut sent = Vec::new();
-            for one in each.values() {
-                let mut alone = on.with(each.only(one)?);
-                let amount = send.amount.atomic(&mut alone, &asset).await?;
-                let Some(amount) = amount.filter(|amount| *amount > Decimal::zero()) else {
-                    continue;
-                };
-                let (from, to) = if per_source {
-                    (one, &other)
-                } else {
-                    (&other, one)
-                };
-                ensure!(
-                    from.keyed,
-                    FailedPrecondition,
-                    "source {} is not keyed here",
-                    from.address
-                );
-                let (from, to) = (from.address.clone(), to.address.clone());
-                let asset = send.asset.clone();
-                sent.push(Sent {
-                    from,
-                    to,
-                    asset,
-                    amount,
-                });
-            }
-            Ok(sent)
-        })
+            let (from, to) = (from.address.clone(), to.address.clone());
+            let asset = send.asset.clone();
+            sent.push(Sent {
+                from,
+                to,
+                asset,
+                amount,
+            });
+        }
+        Ok(sent)
     }
 }
 

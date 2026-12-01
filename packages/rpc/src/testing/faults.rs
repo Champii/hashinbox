@@ -7,8 +7,7 @@ use std::{
 };
 
 use crate::{
-    Answer, Batch, BoxFuture, Call, Client, Error, Failure, RawJson, Request,
-    client::answer as entry,
+    Answer, Batch, Call, Client, Error, Failure, RawJson, Request, client::answer as entry,
 };
 
 /// What a [`Faults`] answers instead of its client.
@@ -199,57 +198,52 @@ fn broken() -> RawJson {
     RawJson(br#"{"broken":true}"#.to_vec())
 }
 
+#[async_trait::async_trait]
 impl<C: Client> Client for Faults<C> {
-    fn request<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<RawJson, Error>> {
-        Box::pin(async move {
-            let call = request.clone().into_call();
-            let (delay, whole) = self.switch.begin(&[&call.method]);
-            pause(delay).await;
-            let fault = whole.or_else(|| self.switch.take(&call.method));
-            self.one(call, fault, request).await
-        })
+    async fn request(&self, request: Request) -> Result<RawJson, Error> {
+        let call = request.clone().into_call();
+        let (delay, whole) = self.switch.begin(&[&call.method]);
+        pause(delay).await;
+        let fault = whole.or_else(|| self.switch.take(&call.method));
+        self.one(call, fault, request).await
     }
 
-    fn batch<'a>(&'a self, batch: Batch) -> BoxFuture<'a, Result<Vec<Answer>, Error>> {
-        Box::pin(async move {
-            let calls = batch.clone().into_calls();
-            let methods: Vec<&str> = calls.iter().map(|call| call.method.as_str()).collect();
-            let (delay, whole) = self.switch.begin(&methods);
-            pause(delay).await;
-            if let Some(fault) = whole {
-                return calls
-                    .iter()
-                    .map(|call| entry(answer(call, fault.clone())))
-                    .collect();
+    async fn batch(&self, batch: Batch) -> Result<Vec<Answer>, Error> {
+        let calls = batch.clone().into_calls();
+        let methods: Vec<&str> = calls.iter().map(|call| call.method.as_str()).collect();
+        let (delay, whole) = self.switch.begin(&methods);
+        pause(delay).await;
+        if let Some(fault) = whole {
+            return calls
+                .iter()
+                .map(|call| entry(answer(call, fault.clone())))
+                .collect();
+        }
+        let faults: Vec<_> = calls.iter().map(|c| self.switch.take(&c.method)).collect();
+        let lost = faults.contains(&Some(Fault::Lost));
+        let mut answers = self.client.batch(batch).await?;
+        error::ensure!(!lost, Error::Timeout("the answer was lost (fault)".into()));
+        for ((answer, fault), call) in answers.iter_mut().zip(faults).zip(&calls) {
+            match fault {
+                None => {}
+                Some(Fault::Broken) => *answer = Ok(broken()),
+                Some(fault) => *answer = entry(self::answer(call, fault))?,
             }
-            let faults: Vec<_> = calls.iter().map(|c| self.switch.take(&c.method)).collect();
-            let lost = faults.contains(&Some(Fault::Lost));
-            let mut answers = self.client.batch(batch).await?;
-            error::ensure!(!lost, Error::Timeout("the answer was lost (fault)".into()));
-            for ((answer, fault), call) in answers.iter_mut().zip(faults).zip(&calls) {
-                match fault {
-                    None => {}
-                    Some(Fault::Broken) => *answer = Ok(broken()),
-                    Some(fault) => *answer = entry(self::answer(call, fault))?,
-                }
-            }
-            Ok(answers)
-        })
+        }
+        Ok(answers)
     }
 
-    fn broadcast<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<(), Error>> {
-        Box::pin(async move {
-            let call = request.clone().into_call();
-            let (delay, whole) = self.switch.begin(&[&call.method]);
-            pause(delay).await;
-            match whole.or_else(|| self.switch.take(&call.method)) {
-                None => self.client.broadcast(request).await,
-                Some(Fault::Lost) => {
-                    let _ = self.client.broadcast(request).await;
-                    Err(Error::Timeout("the answer was lost (fault)".into()))
-                }
-                Some(fault) => answer(&call, fault).map(drop),
+    async fn broadcast(&self, request: Request) -> Result<(), Error> {
+        let call = request.clone().into_call();
+        let (delay, whole) = self.switch.begin(&[&call.method]);
+        pause(delay).await;
+        match whole.or_else(|| self.switch.take(&call.method)) {
+            None => self.client.broadcast(request).await,
+            Some(Fault::Lost) => {
+                let _ = self.client.broadcast(request).await;
+                Err(Error::Timeout("the answer was lost (fault)".into()))
             }
-        })
+            Some(fault) => answer(&call, fault).map(drop),
+        }
     }
 }

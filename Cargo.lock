@@ -764,6 +764,7 @@ dependencies = [
 name = "base"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "base",
  "crypto",
  "decimal",
@@ -1087,6 +1088,7 @@ dependencies = [
 name = "chain-bitcoin"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "base",
  "bitcoin",
  "chain-bitcoin",
@@ -1123,6 +1125,7 @@ dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-eth",
  "alloy-sol-types",
+ "async-trait",
  "base",
  "chain-ethereum",
  "crypto",
@@ -1139,6 +1142,7 @@ dependencies = [
 name = "chain-solana"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "base",
  "base64",
  "bincode",
@@ -1167,6 +1171,7 @@ name = "chain-tron"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
+ "async-trait",
  "base",
  "chain-tron",
  "crypto",
@@ -2217,6 +2222,7 @@ dependencies = [
  "alloy-consensus",
  "alloy-eips",
  "alloy-primitives",
+ "async-trait",
  "axum",
  "base",
  "base64",
@@ -2236,7 +2242,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http-body-util",
- "http-server",
+ "httpio",
  "jsonwebtoken",
  "libsqlite3-sys",
  "reqwest",
@@ -2252,7 +2258,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "trigger",
- "url",
  "utoipa",
  "utoipa-axum",
  "uuid",
@@ -2353,17 +2358,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "http-server"
-version = "0.1.0"
-dependencies = [
- "axum",
- "constant_time_eq",
- "futures-util",
- "tokio",
- "tower 0.5.2",
-]
-
-[[package]]
 name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2374,6 +2368,20 @@ name = "httpdate"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
+
+[[package]]
+name = "httpio"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "error",
+ "futures-util",
+ "jsonwebtoken",
+ "serde",
+ "tokio",
+ "tower 0.5.2",
+ "url",
+]
 
 [[package]]
 name = "hybrid-array"
@@ -3749,6 +3757,7 @@ dependencies = [
 name = "rpc"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "error",
  "futures-executor",
  "http",
@@ -4764,6 +4773,7 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 name = "tasks"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "error",
  "futures-util",
  "serde",
@@ -5118,6 +5128,7 @@ dependencies = [
 name = "trigger"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "base",
  "error",
  "futures-executor",

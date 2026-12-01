@@ -1,6 +1,7 @@
 package hashinbox
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -139,6 +140,7 @@ type sessionVectors struct {
 		Iat, Exp int64
 		Scopes   string
 		Sub      *string
+		Jti      string
 		Token    string
 	}
 	User struct {
@@ -168,7 +170,7 @@ func TestSecretSignsTheServersBytes(t *testing.T) {
 	}
 	for _, c := range v.Sessions {
 		at(t, c.Iat)
-		opts := []IssueOption{WithScopes(scopesText(t, c.Scopes)), WithTTL(time.Duration(c.Exp-c.Iat) * time.Second)}
+		opts := []IssueOption{WithScopes(scopesText(t, c.Scopes)), WithTTL(time.Duration(c.Exp-c.Iat) * time.Second), WithJTI(c.Jti)}
 		if c.Sub != nil {
 			opts = append(opts, WithSubject(*c.Sub))
 		}
@@ -191,6 +193,43 @@ func TestSecretSignsTheServersBytes(t *testing.T) {
 	}
 	if secret.String() != v.ID {
 		t.Error("a secret prints more than its id")
+	}
+}
+
+func TestIssueSetsARandomOrGivenJTI(t *testing.T) {
+	var v sessionVectors
+	read(t, "session.json", &v)
+	secret, err := ParseSecret(v.ID, v.Secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jti := func(opts ...IssueOption) string {
+		t.Helper()
+		session, err := secret.Issue(opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := base64.RawURLEncoding.DecodeString(strings.Split(session.Token, ".")[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var c claims
+		if err := json.Unmarshal(raw, &c); err != nil {
+			t.Fatal(err)
+		}
+		return c.Jti
+	}
+	one, other := jti(), jti()
+	if !isSessionID(one) || !isSessionID(other) || one == other {
+		t.Errorf("random: %q %q", one, other)
+	}
+	if got := jti(WithJTI("Ac8Fz2Pq9WxLm4Rt")); got != "Ac8Fz2Pq9WxLm4Rt" {
+		t.Errorf("given: %q", got)
+	}
+	for _, bad := range []string{"Ac8Fz2Pq9WxLm4R", "Ac8Fz2Pq9WxLm4R0"} {
+		if _, err := secret.Issue(WithJTI(bad)); err == nil {
+			t.Errorf("%q: signed", bad)
+		}
 	}
 }
 

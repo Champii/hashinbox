@@ -5,7 +5,7 @@ use std::future::Future;
 
 use tracing::Instrument as _;
 
-use rpc::{Answer, Batch, BoxFuture, Client, Endpoint, Error, Outcome, RawJson, Request};
+use rpc::{Answer, Batch, Client, Endpoint, Error, Outcome, RawJson, Request};
 
 use crate::{db::Db, models::endpoint_stats, usecase::now};
 
@@ -55,17 +55,18 @@ impl<C> Counter<C> {
     }
 }
 
+#[async_trait::async_trait]
 impl<C: Client> Client for Counter<C> {
-    fn request<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<RawJson, Error>> {
-        Box::pin(self.count(self.inner.request(request)))
+    async fn request(&self, request: Request) -> Result<RawJson, Error> {
+        self.count(self.inner.request(request)).await
     }
 
-    fn batch<'a>(&'a self, batch: Batch) -> BoxFuture<'a, Result<Vec<Answer>, Error>> {
-        Box::pin(self.count(self.inner.batch(batch)))
+    async fn batch(&self, batch: Batch) -> Result<Vec<Answer>, Error> {
+        self.count(self.inner.batch(batch)).await
     }
 
-    fn broadcast<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<(), Error>> {
-        Box::pin(self.count(self.inner.broadcast(request)))
+    async fn broadcast(&self, request: Request) -> Result<(), Error> {
+        self.count(self.inner.broadcast(request)).await
     }
 
     fn endpoint(&self) -> Option<&Endpoint> {

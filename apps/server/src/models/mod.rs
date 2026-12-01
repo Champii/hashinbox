@@ -6,7 +6,7 @@
 //!
 //! Each file reads top to bottom: the structs a model embeds, the model and
 //! its constructors, its collection, then `db`, the table's statements, async
-//! (`wallet::db::find(conn, id).await`). A model names no HTTP
+//! (`wallet::db::get(conn, id).await`). A model names no HTTP
 //! framework and no chain. A statement's first parameter is the connection
 //! it runs on; the caller owns the transaction. Rows hold what the file holds (SQLite's
 //! signed integers, exact amount text, raw hash bytes); conversions that can
@@ -52,7 +52,6 @@ macro_rules! collection {
 
 mod asset;
 pub(crate) mod block;
-pub(crate) mod caller;
 pub(crate) mod endpoint;
 pub(crate) mod endpoint_failure;
 pub(crate) mod endpoint_route;
@@ -63,6 +62,7 @@ pub(crate) mod leg;
 pub(crate) mod log;
 pub(crate) mod market;
 pub(crate) mod market_candle_1h;
+pub(crate) mod market_quote;
 pub(crate) mod network;
 pub(crate) mod network_asset;
 pub(crate) mod network_index;
@@ -83,7 +83,6 @@ pub(crate) mod wallet_index;
 
 pub(crate) use asset::Asset;
 pub(crate) use block::Block;
-pub(crate) use caller::Caller;
 pub(crate) use endpoint::{Endpoint, Endpoints, RpcEndpoints};
 pub(crate) use endpoint_failure::{EndpointFailure, EndpointFailures};
 pub(crate) use endpoint_route::{Route, Routes};

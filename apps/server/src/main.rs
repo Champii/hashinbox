@@ -46,7 +46,7 @@ async fn main() -> Result<(), AnyError> {
 
         Some(Command::Serve(serve)) => serve,
     };
-    let server = config.server()?;
+    config.validate()?;
     let face = ui::Settings::from_params(ui::SettingsParams {
         api_base: config::Serve::api_base()?,
     });
@@ -98,7 +98,7 @@ async fn main() -> Result<(), AnyError> {
         candles: candles.clone(),
         chains,
         root_exists: root_exists.into(),
-        stream_window: http_server::sse::SSE_WINDOW,
+        stream: httpio::sse::SseStream::default(),
     });
 
     let (container, db, queue, actions) =
@@ -140,7 +140,7 @@ async fn main() -> Result<(), AnyError> {
         ))
         .run();
     let networks = container.networks().len();
-    let router = api::router(state, &server)?.merge(face.routes()?);
+    let router = api::router(state).merge(face.routes()?);
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
     let bind = config.bind.to_string();
     tracing::info!(target: events::APP_START, version = config::VERSION, networks, bind);

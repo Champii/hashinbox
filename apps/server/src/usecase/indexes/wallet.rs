@@ -14,7 +14,8 @@ use crate::models::{
 /// unspent below it, and writes them off at `at`, the position it is
 /// indexed through, or at its last leg below the line when that is above (a
 /// send kept while it was paused): one adjustment (leg 1) of −Σ them, which
-/// lowers its total only. None: nothing.
+/// lowers its total only. None: nothing. In one transaction (the
+/// caller's, when in one).
 ///
 /// # Errors
 ///
@@ -25,12 +26,15 @@ pub(crate) async fn write_off(
     at: u64,
     birthday: u64,
 ) -> error::Result<()> {
-    let line = int(birthday)?;
-    let Some(archived) = leg::db::archive(conn, id, line).await? else {
-        return Ok(());
-    };
-    let last = leg::db::find_last_position(conn, id, line).await?;
-    let position = int(at)?.max(last.unwrap_or(i64::MIN));
-    let adjustment = Leg::adjustment(position, id, 1, &(Decimal::zero() - archived))?;
-    leg::db::append(conn, &mut Legs::from(vec![adjustment]), position).await
+    dsql::begin(conn, async |conn| {
+        let line = int(birthday)?;
+        let Some(archived) = leg::db::archive(conn, id, line).await? else {
+            return Ok(());
+        };
+        let last = leg::db::get_last_position(conn, id, line).await?;
+        let position = int(at)?.max(last.unwrap_or(i64::MIN));
+        let adjustment = Leg::adjustment(position, id, 1, &(Decimal::zero() - archived))?;
+        leg::db::append(conn, &mut Legs::from(vec![adjustment]), position).await
+    })
+    .await
 }

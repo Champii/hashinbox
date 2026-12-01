@@ -11,9 +11,9 @@ use error::{ResultExt as _, Wrap as _};
 
 use super::lock;
 use crate::{
-    Address, Addressed, Asset, Broadcaster, Builder, Decimal, Fee, FeeEstimator, Future, Leg,
-    Network, Networked, Replace, Signer, Transaction, TransactionError, TransactionErrorKind,
-    TransactionId, TransactionState, Transfer, Wallet, WalletFactory,
+    Address, Addressed, Asset, Broadcaster, Builder, Decimal, Fee, FeeEstimator, Leg, Network,
+    Networked, Replace, Signer, Transaction, TransactionError, TransactionErrorKind, TransactionId,
+    TransactionState, Transfer, Wallet, WalletFactory,
 };
 
 /// How the [`Keyed`] wallets of one network sign, and the
@@ -95,21 +95,22 @@ impl Keys {
     }
 }
 
+#[async_trait::async_trait]
 impl WalletFactory for Keys {
-    fn generate(&self) -> Future<'_, error::Result<SecretBytes>> {
-        Box::pin(async { Ok(SecretBytes::new(b"generated")) })
+    async fn generate(&self) -> error::Result<SecretBytes> {
+        Ok(SecretBytes::new(b"generated"))
     }
 
-    fn from_pk(&self, secret: SecretBytes) -> Future<'_, error::Result<Arc<dyn Wallet>>> {
+    async fn from_pk(&self, secret: SecretBytes) -> error::Result<Arc<dyn Wallet>> {
         let text = String::from_utf8(secret.as_bytes().to_vec())
             .wrap(error::Kind::InvalidArgument)
             .with_reason("invalid_secret");
-        Box::pin(async move { Ok(Arc::new(self.keyed(&text?)) as Arc<dyn Wallet>) })
+        Ok(Arc::new(self.keyed(&text?)) as Arc<dyn Wallet>)
     }
 
     /// The key text is the address text.
-    fn from_pk_text(&self, text: &str) -> Future<'_, error::Result<Arc<dyn Wallet>>> {
-        self.from_pk(SecretBytes::new(text.as_bytes()))
+    async fn from_pk_text(&self, text: &str) -> error::Result<Arc<dyn Wallet>> {
+        self.from_pk(SecretBytes::new(text.as_bytes())).await
     }
 
     fn parse_address(&self, text: &str) -> error::Result<Address> {
@@ -176,6 +177,7 @@ struct Building {
     cancel: bool,
 }
 
+#[async_trait::async_trait]
 impl Builder for Building {
     fn with_default_source(&mut self, source: Signer) {
         self.wallet.address = source.address;
@@ -187,13 +189,11 @@ impl Builder for Building {
 
     fn with_fee(&mut self, _fee: Fee) {}
 
-    fn sign(&mut self) -> Future<'_, Result<Transaction, TransactionError>> {
-        Box::pin(async move {
-            let signed = self.signed()?;
-            self.state = Some(signed.id.id.clone());
-            self.wallet.keys.signed(signed.clone());
-            Ok(signed)
-        })
+    async fn sign(&mut self) -> Result<Transaction, TransactionError> {
+        let signed = self.signed()?;
+        self.state = Some(signed.id.id.clone());
+        self.wallet.keys.signed(signed.clone());
+        Ok(signed)
     }
 
     fn save(&self) -> Result<serde_json::Value, TransactionError> {
@@ -311,13 +311,11 @@ impl Broadcasts {
     }
 }
 
+#[async_trait::async_trait]
 impl Broadcaster for Broadcasts {
-    fn broadcast<'a>(
-        &'a self,
-        transaction: &'a Transaction,
-    ) -> Future<'a, Result<(), TransactionError>> {
+    async fn broadcast(&self, transaction: &Transaction) -> Result<(), TransactionError> {
         lock(&self.sent).push(transaction.bytes.clone());
         let answer = lock(&self.answers).pop_front().unwrap_or(Ok(()));
-        Box::pin(async move { answer.map_err(|kind| TransactionError::new(kind, "scripted")) })
+        answer.map_err(|kind| TransactionError::new(kind, "scripted"))
     }
 }

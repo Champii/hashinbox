@@ -10,7 +10,7 @@ use error::{Error, bail};
 use serde_json::Value;
 
 use super::{
-    BoxFuture, Market,
+    Market,
     http::{decimal_of, get},
     quoted,
 };
@@ -46,30 +46,26 @@ fn pair(ticker: &str) -> Option<&'static str> {
     })
 }
 
+#[async_trait::async_trait]
 impl Market for Kraken {
     fn name(&self) -> &'static str {
         "kraken"
     }
 
-    fn quotes<'a>(
-        &'a self,
-        assets: &'a [NetworkAsset],
-    ) -> BoxFuture<'a, Result<Vec<Quote>, Error>> {
-        Box::pin(async move {
-            let markets: Vec<(&str, &str)> = assets
-                .iter()
-                .filter_map(|asset| Some((pair(&asset.ticker)?, asset.ticker.as_str())))
-                .collect();
-            if markets.is_empty() {
-                return Ok(Vec::new());
-            }
-            let pairs: Vec<&str> = markets.iter().map(|(pair, _)| *pair).collect();
-            let query = [("pair", pairs.join(","))];
-            Ok(quoted(
-                self.name(),
-                parse(&get(&self.client, URL, &query).await?, &markets)?,
-            ))
-        })
+    async fn quotes(&self, assets: &[NetworkAsset]) -> Result<Vec<Quote>, Error> {
+        let markets: Vec<(&str, &str)> = assets
+            .iter()
+            .filter_map(|asset| Some((pair(&asset.ticker)?, asset.ticker.as_str())))
+            .collect();
+        if markets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pairs: Vec<&str> = markets.iter().map(|(pair, _)| *pair).collect();
+        let query = [("pair", pairs.join(","))];
+        Ok(quoted(
+            self.name(),
+            parse(&get(&self.client, URL, &query).await?, &markets)?,
+        ))
     }
 }
 

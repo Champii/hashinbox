@@ -12,7 +12,7 @@ use error::{Error, ensure};
 use serde_json::Value;
 
 use super::{
-    BoxFuture, Market,
+    Market,
     http::{decimal_of, get},
     quoted,
 };
@@ -50,6 +50,7 @@ fn id(ticker: &str) -> Option<&'static str> {
     })
 }
 
+#[async_trait::async_trait]
 impl Market for CoinGecko {
     fn name(&self) -> &'static str {
         "coingecko"
@@ -59,25 +60,20 @@ impl Market for CoinGecko {
         INTERVAL
     }
 
-    fn quotes<'a>(
-        &'a self,
-        assets: &'a [NetworkAsset],
-    ) -> BoxFuture<'a, Result<Vec<Quote>, Error>> {
-        Box::pin(async move {
-            let coins: Vec<(&str, &str)> = assets
-                .iter()
-                .filter_map(|asset| Some((id(&asset.ticker)?, asset.ticker.as_str())))
-                .collect();
-            if coins.is_empty() {
-                return Ok(Vec::new());
-            }
-            let ids: Vec<&str> = coins.iter().map(|(id, _)| *id).collect();
-            let query = [("ids", ids.join(",")), ("vs_currencies", "usd".to_owned())];
-            Ok(quoted(
-                self.name(),
-                parse(&get(&self.client, URL, &query).await?, &coins)?,
-            ))
-        })
+    async fn quotes(&self, assets: &[NetworkAsset]) -> Result<Vec<Quote>, Error> {
+        let coins: Vec<(&str, &str)> = assets
+            .iter()
+            .filter_map(|asset| Some((id(&asset.ticker)?, asset.ticker.as_str())))
+            .collect();
+        if coins.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<&str> = coins.iter().map(|(id, _)| *id).collect();
+        let query = [("ids", ids.join(",")), ("vs_currencies", "usd".to_owned())];
+        Ok(quoted(
+            self.name(),
+            parse(&get(&self.client, URL, &query).await?, &coins)?,
+        ))
     }
 }
 

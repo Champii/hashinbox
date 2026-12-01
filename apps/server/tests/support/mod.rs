@@ -89,7 +89,7 @@ impl App {
             candles: Default::default(),
             chains: Default::default(),
             root_exists: Default::default(),
-            stream_window: http_server::sse::SSE_WINDOW,
+            stream: Default::default(),
         });
         let (container, queue, actions) = (&state.container, &state.queue, &state.actions);
         let jobs = Executor::new(queue.clone(), TICK)
@@ -110,13 +110,7 @@ impl App {
                 actions.clone(),
             ))
             .run();
-        let config = http_server::Config::new(
-            "127.0.0.1:0".parse().expect("an address"),
-            http_server::TransportSecurity::PlaintextLoopback,
-            None,
-            http_server::RequestLimits::default(),
-        );
-        let router = as_root(crate::api::router(state, &config).expect("a router")).await;
+        let router = as_root(crate::api::router(state)).await;
         Self {
             api: Api::new(router),
             db,

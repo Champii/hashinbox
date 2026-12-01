@@ -174,22 +174,20 @@ pub(crate) mod db {
             .collect()
     }
 
-    /// Index `id` (its transaction's id), if kept.
+    /// Index `id` (its transaction's id).
     ///
     /// # Errors
     ///
-    /// When a read fails or a stored value does not decode.
-    pub(crate) async fn find(
+    /// Not found unless kept; when a read fails or a stored value does not decode.
+    pub(crate) async fn get(
         conn: &mut Conn,
         id: impl AsRef<str>,
-    ) -> error::Result<Option<base::TransactionIndex>> {
+    ) -> error::Result<base::TransactionIndex> {
         read!()
             .filter(transaction_index::id.eq(id.as_ref()))
             .first::<TransactionIndex>(conn)
-            .await
-            .optional()?
-            .map(base::TransactionIndex::try_from)
-            .transpose()
+            .await?
+            .try_into()
     }
 
     /// Moves every index `block` (kept) applies to onto its position, in
@@ -197,7 +195,7 @@ pub(crate) mod db {
     /// indexed through its parent's position (any position from the
     /// parent's up to the block's), or unstarted with that parent below
     /// their start (none: the chain's first). How many.
-    pub(crate) async fn set_indexed_at(conn: &mut Conn, block: &Block) -> QueryResult<usize> {
+    pub(crate) async fn update_indexed_at(conn: &mut Conn, block: &Block) -> QueryResult<usize> {
         diesel::update(
             transaction_index::table
                 .filter(transaction_index::chain.eq(&block.chain))
@@ -221,10 +219,10 @@ pub(crate) mod db {
     }
 
     /// Sets found at `block`'s position the indexes moved onto it
-    /// ([`set_indexed_at`], first) whose transaction is in it (`ids`), in
+    /// ([`update_indexed_at`], first) whose transaction is in it (`ids`), in
     /// one statement; their ids, the answer. Expiry is not judged here: one
     /// not found reads on.
-    pub(crate) async fn set_found_at(
+    pub(crate) async fn update_found_at(
         conn: &mut Conn,
         block: &Block,
         ids: &[&str],
@@ -264,7 +262,7 @@ pub(crate) mod db {
 
     /// Clears every index of `network` found at or above `from` (a
     /// reorg's): it reads on. How many.
-    pub(crate) async fn clear_found_from(
+    pub(crate) async fn update_unfound_from(
         conn: &mut Conn,
         network: &Network,
         from: i64,
@@ -297,7 +295,7 @@ pub(crate) mod db {
     }
 
     /// Sets the state and reason of index `id`.
-    pub(crate) async fn set_state(
+    pub(crate) async fn update_state(
         conn: &mut Conn,
         id: impl AsRef<str>,
         state: IndexState,
@@ -315,7 +313,7 @@ pub(crate) mod db {
     /// Settles index `id` as `confirmed` tells: indexed through its
     /// position, continuing from the one after, and, when mined, found at
     /// its `found` (its outcome is its transaction row's:
-    /// `transaction::db::set_mined`). Not found: its reason is
+    /// `transaction::db::update_mined`). Not found: its reason is
     /// [`Why::Settled`], so its absence is never taken as read.
     ///
     /// # Errors

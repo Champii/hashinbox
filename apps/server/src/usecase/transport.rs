@@ -385,25 +385,22 @@ impl base::Transport for Transport {
     }
 }
 
+#[async_trait::async_trait]
 impl rpc::Client for Transport {
-    fn request<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<RawJson, Error>> {
-        Box::pin(async move {
-            let (method, repetition) = (Some(request.method()), request.repetition());
-            self.walk(method, repetition, |client| client.request(request.clone()))
-                .await
-        })
+    async fn request(&self, request: Request) -> Result<RawJson, Error> {
+        let (method, repetition) = (Some(request.method()), request.repetition());
+        self.walk(method, repetition, |client| client.request(request.clone()))
+            .await
     }
 
-    fn batch<'a>(&'a self, batch: Batch) -> BoxFuture<'a, Result<Vec<Answer>, Error>> {
-        Box::pin(async move {
-            let (method, repetition) = (batch.method(), batch.repetition());
-            self.walk(method, repetition, |client| client.batch(batch.clone()))
-                .await
-        })
+    async fn batch(&self, batch: Batch) -> Result<Vec<Answer>, Error> {
+        let (method, repetition) = (batch.method(), batch.repetition());
+        self.walk(method, repetition, |client| client.batch(batch.clone()))
+            .await
     }
 
-    fn broadcast<'a>(&'a self, request: Request) -> BoxFuture<'a, Result<(), Error>> {
-        Box::pin(self.fan_out(request))
+    async fn broadcast(&self, request: Request) -> Result<(), Error> {
+        self.fan_out(request).await
     }
 }
 

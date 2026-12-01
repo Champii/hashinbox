@@ -4,8 +4,7 @@
 use std::sync::Arc;
 
 use base::{
-    Addressed as _, Asset, Decimal, Fee, FeeRule as _, Future, Output, Signer, TransactionError,
-    Transfer,
+    Addressed as _, Asset, Decimal, Fee, FeeRule as _, Output, Signer, TransactionError, Transfer,
 };
 use error::{bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -56,6 +55,7 @@ pub(crate) struct State {
     rate: base::FeeRate,
 }
 
+#[async_trait::async_trait]
 impl base::Builder for Builder {
     fn with_default_source(&mut self, source: Signer) {
         self.default = Some(source);
@@ -99,60 +99,58 @@ impl base::Builder for Builder {
 
     /// Refuses the sender as its own recipient. Above `max_priority_fee`:
     /// `FeeCap`.
-    fn sign(&mut self) -> Future<'_, Result<base::Transaction, TransactionError>> {
-        Box::pin(async move {
-            let Some((output, from)) = &self.payment else {
-                bail!(TransactionError::failed("no transfer to sign"));
-            };
-            let Some(signer) = from.as_ref().or(self.default.as_ref()) else {
-                bail!(TransactionError::failed("the transfer has no source"));
-            };
-            ensure!(
-                signer.address != *output.address.address(),
-                TransactionError::failed(
-                    "Solana recipient must be an on-curve address other than the sender"
-                )
-            );
-            let network = self.rpc.network();
-            let key = KeyPair::from_signer(signer, network)?;
-            let sender = key.native_address();
-            let old = self.state.as_ref();
-            ensure!(
-                old.is_none_or(|old| old.source == key.address().value),
-                TransactionError::failed("the payment continued is not the source's")
-            );
-            let units = old.map_or_else(|| limit(self.token.is_some()), |old| old.limit);
-            let (blockhash, expires_height) = self.fees.blockhash().await?;
-            let per_signature = self.fees.per_signature(Some(blockhash.clone())).await?;
-            let now = self.fees.rates.rate().await?;
-            let rate = self.fee.rate(now, old.map(|old| old.rate));
-            let rate = old.map_or(rate, |old| rate.higher(old.rate.times(1.1)));
-            let priority = self.fees.priority(rate, units)?;
-            let token = self.token.as_ref();
-            let message = message(sender, token, output, &blockhash, priority)
-                .map_err(TransactionError::failed)?;
-            let fee = fee(
-                per_signature,
-                message.header.num_required_signatures,
-                priority,
-            )?;
-            let mut transaction = Transaction::pending(message, sender, output, fee);
-            transaction.sign(&key).map_err(TransactionError::failed)?;
-            let state = State {
-                to: output.address.address().value.clone(),
-                amount: output
-                    .amount
-                    .to_atomic_u64(0)
-                    .map_err(|error| TransactionError::failed(error.message))?,
-                source: key.address().value.clone(),
-                limit: units,
-                rate,
-            };
-            self.state = Some(state);
-            let mut signed = base::Transaction::from(transaction);
-            signed.expires_height = Some(expires_height);
-            Ok(signed)
-        })
+    async fn sign(&mut self) -> Result<base::Transaction, TransactionError> {
+        let Some((output, from)) = &self.payment else {
+            bail!(TransactionError::failed("no transfer to sign"));
+        };
+        let Some(signer) = from.as_ref().or(self.default.as_ref()) else {
+            bail!(TransactionError::failed("the transfer has no source"));
+        };
+        ensure!(
+            signer.address != *output.address.address(),
+            TransactionError::failed(
+                "Solana recipient must be an on-curve address other than the sender"
+            )
+        );
+        let network = self.rpc.network();
+        let key = KeyPair::from_signer(signer, network)?;
+        let sender = key.native_address();
+        let old = self.state.as_ref();
+        ensure!(
+            old.is_none_or(|old| old.source == key.address().value),
+            TransactionError::failed("the payment continued is not the source's")
+        );
+        let units = old.map_or_else(|| limit(self.token.is_some()), |old| old.limit);
+        let (blockhash, expires_height) = self.fees.blockhash().await?;
+        let per_signature = self.fees.per_signature(Some(blockhash.clone())).await?;
+        let now = self.fees.rates.rate().await?;
+        let rate = self.fee.rate(now, old.map(|old| old.rate));
+        let rate = old.map_or(rate, |old| rate.higher(old.rate.times(1.1)));
+        let priority = self.fees.priority(rate, units)?;
+        let token = self.token.as_ref();
+        let message = message(sender, token, output, &blockhash, priority)
+            .map_err(TransactionError::failed)?;
+        let fee = fee(
+            per_signature,
+            message.header.num_required_signatures,
+            priority,
+        )?;
+        let mut transaction = Transaction::pending(message, sender, output, fee);
+        transaction.sign(&key).map_err(TransactionError::failed)?;
+        let state = State {
+            to: output.address.address().value.clone(),
+            amount: output
+                .amount
+                .to_atomic_u64(0)
+                .map_err(|error| TransactionError::failed(error.message))?,
+            source: key.address().value.clone(),
+            limit: units,
+            rate,
+        };
+        self.state = Some(state);
+        let mut signed = base::Transaction::from(transaction);
+        signed.expires_height = Some(expires_height);
+        Ok(signed)
     }
 
     fn save(&self) -> Result<serde_json::Value, TransactionError> {

@@ -1,11 +1,12 @@
 //! Users, keys, sessions and scopes (design 096) through the router: the
 //! root bootstrap, a login with two-factor, a key and the sessions it
-//! signs (offline and here), the pay form's token reading one wallet,
+//! signs (its raw secret never a credential), the pay form's token reading one wallet,
 //! revocation and invalidation; every non-public route's guard (401 with
 //! no credential, 403 to a session with no scopes); a bad token refused on
 //! a public route too; every OpenAPI scope
 //! known to `HASHINBOX`; the settings written, checked and public in
-//! `/v1/version`, the secret one never; the recovery passphrase created, replaced and removed,
+//! `/v1/version`, the secret one never; the recovery passphrase written as
+//! words through `/v1/settings` (kept hashed), replaced and removed,
 //! signing in as any user (two-factor still asked); a new password ending
 //! every other session.
 
@@ -17,7 +18,7 @@ use axum::{
     http::{HeaderMap, Method, Request, StatusCode, header::AUTHORIZATION},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use crypto::totp;
+use crypto::{mnemonic::Mnemonic, totp};
 use http_body_util::BodyExt as _;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::{Value, json};
@@ -32,7 +33,11 @@ use crate::{
     api::{self, AppState},
     auth::HASHINBOX,
     models::user_key::KeySecret,
-    models::{Client, Session, session::Amr, user_2fa},
+    models::{
+        Client,
+        session::{Amr, Claimed, SessionId},
+        setting, user_2fa,
+    },
     usecase::sessions,
 };
 
@@ -49,19 +54,9 @@ async fn app() -> (Router, crate::db::Db, tempfile::TempDir) {
         candles: Default::default(),
         chains: Default::default(),
         root_exists: Default::default(),
-        stream_window: http_server::sse::SSE_WINDOW,
+        stream: Default::default(),
     });
-    let config = http_server::Config::new(
-        "127.0.0.1:0".parse().expect("an address"),
-        http_server::TransportSecurity::PlaintextLoopback,
-        None,
-        http_server::RequestLimits::default(),
-    );
-    (
-        api::router(state, &config).expect("a router"),
-        db,
-        directory,
-    )
+    (api::router(state), db, directory)
 }
 
 /// `method uri` with `token` as the bearer and `body`: its status and JSON
@@ -129,6 +124,18 @@ fn login(extra: Value) -> Value {
 fn packed(scopes: &str) -> Value {
     let scopes: scope::Scopes = scopes.parse().expect("scopes");
     json!(scopes.pack())
+}
+
+/// A new session id.
+fn session_id() -> SessionId {
+    SessionId::new().expect("an id")
+}
+
+/// The claims of JWT `token`, unchecked.
+fn claims(token: &str) -> Value {
+    let payload = token.split('.').nth(1).expect("a payload");
+    let bytes = URL_SAFE_NO_PAD.decode(payload).expect("base64url");
+    serde_json::from_slice(&bytes).expect("JSON")
 }
 
 /// Now, Unix seconds.
@@ -213,8 +220,8 @@ async fn root_login_keys_pay_form_revocation_and_two_factor() {
         "never the secret: {listed}"
     );
 
-    // The key's secret as the bearer: its scopes.
-    let (status, page) = call(
+    // The key's raw secret is no credential: only a JWT is.
+    let (status, error) = call(
         &router,
         Method::GET,
         "/v1/wallets",
@@ -222,18 +229,19 @@ async fn root_login_keys_pay_form_revocation_and_two_factor() {
         None,
     )
     .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{error}");
+
+    // A session the key signs with its scopes: they hold.
+    let secret = secret_text.as_bytes();
+    let client = Client::Key(key_id.clone());
+    let all = "com.hashinbox.wallets".parse().unwrap();
+    let full = Claimed::new(client.clone(), session_id(), None, all, now(), 600).to_jwt(secret);
+    let (status, page) = call(&router, Method::GET, "/v1/wallets", Some(&full), None).await;
     assert_eq!(
         (status, page["wallets"].as_array().map(Vec::len)),
         (StatusCode::OK, Some(2))
     );
-    let (status, denied) = call(
-        &router,
-        Method::GET,
-        "/v1/networks",
-        Some(&secret_text),
-        None,
-    )
-    .await;
+    let (status, denied) = call(&router, Method::GET, "/v1/networks", Some(&full), None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(denied["kind"], "permission_denied");
     assert_eq!(denied["reason"], "missing_scope");
@@ -244,11 +252,10 @@ async fn root_login_keys_pay_form_revocation_and_two_factor() {
 
     // The pay form's token, signed offline by the key's secret (HS256, the
     // `his/…` text as the key): one wallet, read.
-    let secret = secret_text.as_bytes();
     let read_one = format!("com.hashinbox.wallets[{one}]:read");
-    let client = Client::Key(key_id.clone());
-    let session = Session::new(
+    let session = Claimed::new(
         client.clone(),
+        session_id(),
         Some("customer-1".into()),
         read_one.parse().unwrap(),
         now(),
@@ -278,7 +285,7 @@ async fn root_login_keys_pay_form_revocation_and_two_factor() {
 
     // A third party's token, signed as the Node.js example does:
     // `jwt.sign({ sub, scopes }, "his/…", { algorithm: "HS256", keyid:
-    // "hip/…", issuer: "hip/…", expiresIn: "15m" })`.
+    // "hip/…", issuer: "hip/…", expiresIn: "15m", jwtid })`.
     let header = Header {
         kid: Some(key_id.clone()),
         ..Header::new(Algorithm::HS256)
@@ -289,13 +296,15 @@ async fn root_login_keys_pay_form_revocation_and_two_factor() {
         "iat": now(),
         "exp": now() + 900,
         "iss": key_id,
+        "jti": "3rdPartyJwt9Abcd",
     });
     let third_party =
         jsonwebtoken::encode(&header, &claims, &EncodingKey::from_secret(secret)).unwrap();
     let (status, _) = call(&router, Method::GET, &read(one), Some(&third_party), None).await;
     assert_eq!(status, StatusCode::OK, "a third party's HS256");
 
-    // Refused: `alg: none`, an `EdDSA` header, another key's secret.
+    // Refused: `alg: none`, an `EdDSA` header, another key's secret, no
+    // `jti` or a malformed one.
     let part = |value: Value| URL_SAFE_NO_PAD.encode(value.to_string());
     let claims_part = part(claims.clone());
     let none = part(json!({"alg": "none", "typ": "JWT", "kid": key_id}));
@@ -303,6 +312,15 @@ async fn root_login_keys_pay_form_revocation_and_two_factor() {
     let signature = third_party.rsplit_once('.').expect("a signature").1;
     let other_secret = KeySecret::generate().unwrap();
     let other_key = EncodingKey::from_secret(other_secret.reveal().as_bytes());
+    let with_jti = |jti: Option<&str>| {
+        let mut claims = claims.clone();
+        let fields = claims.as_object_mut().expect("an object");
+        fields.remove("jti");
+        if let Some(jti) = jti {
+            fields.insert("jti".to_owned(), json!(jti));
+        }
+        jsonwebtoken::encode(&header, &claims, &EncodingKey::from_secret(secret)).unwrap()
+    };
     for (refused, what) in [
         (format!("{none}.{claims_part}."), "alg: none"),
         (format!("{eddsa}.{claims_part}.{signature}"), "EdDSA"),
@@ -310,6 +328,9 @@ async fn root_login_keys_pay_form_revocation_and_two_factor() {
             jsonwebtoken::encode(&header, &claims, &other_key).unwrap(),
             "another key's secret",
         ),
+        (with_jti(None), "no jti"),
+        (with_jti(Some("3rdPartyJwt9Abc")), "a 15-character jti"),
+        (with_jti(Some("3rdPartyJwt0Abcd")), "a jti not base 58"),
     ] {
         let (status, error) = call(&router, Method::GET, &read(one), Some(&refused), None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{what}");
@@ -319,9 +340,9 @@ async fn root_login_keys_pay_form_revocation_and_two_factor() {
         );
     }
 
-    // The same token signed here, for a caller that cannot sign.
+    // `POST /v1/session` signs no key's session: a key bearer is refused.
     let body = json!({"sub": "customer-2", "scopes": packed(&read_one), "ttl": 600});
-    let (status, minted) = call(
+    let (status, refused) = call(
         &router,
         Method::POST,
         "/v1/session",
@@ -329,29 +350,18 @@ async fn root_login_keys_pay_form_revocation_and_two_factor() {
         Some(body),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{minted}");
-    let online = minted["token"].as_str().expect("a token").to_owned();
-    let (status, _) = call(&router, Method::GET, &read(one), Some(&online), None).await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, decoded) = call(&router, Method::GET, "/v1/session", Some(&online), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{refused}");
+    assert!(refused.get("token").is_none(), "{refused}");
+    let (status, decoded) = call(&router, Method::GET, "/v1/session", Some(&pay_form), None).await;
     assert_eq!(
         (status, &decoded["kind"], &decoded["sub"]),
-        (StatusCode::OK, &json!("key"), &json!("customer-2"))
+        (StatusCode::OK, &json!("key"), &json!("customer-1"))
     );
 
-    // Narrowing only: wider than the key is refused, issued or forged.
-    let wider = json!({"scopes": packed("com.hashinbox.networks:read")});
-    let (status, _) = call(
-        &router,
-        Method::POST,
-        "/v1/session",
-        Some(&secret_text),
-        Some(wider),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    let forged = Session::new(
+    // Narrowing only: wider than the key is refused.
+    let forged = Claimed::new(
         client.clone(),
+        session_id(),
         None,
         "com.hashinbox".parse().unwrap(),
         now(),
@@ -363,8 +373,9 @@ async fn root_login_keys_pay_form_revocation_and_two_factor() {
     let unsigned = session.to_jwt(other_secret.reveal().as_bytes());
     let (status, _) = call(&router, Method::GET, &read(one), Some(&unsigned), None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "not its key's signature");
-    let expired = Session::new(
+    let expired = Claimed::new(
         client.clone(),
+        session_id(),
         None,
         read_one.parse().unwrap(),
         now() - 120,
@@ -388,14 +399,23 @@ async fn root_login_keys_pay_form_revocation_and_two_factor() {
         (StatusCode::UNAUTHORIZED, &json!("session_expired")),
         "invalidated"
     );
-    let (status, _) = call(&router, Method::GET, &read(one), Some(&secret_text), None).await;
-    assert_eq!(status, StatusCode::OK);
+    let after = Claimed::new(
+        client.clone(),
+        session_id(),
+        None,
+        read_one.parse().unwrap(),
+        now() + 1,
+        600,
+    );
+    let after = after.to_jwt(secret);
+    let (status, _) = call(&router, Method::GET, &read(one), Some(&after), None).await;
+    assert_eq!(status, StatusCode::OK, "signed after the rotation");
 
     // Revoking it refuses the key itself.
     let revoke = format!("/v1/user/keys/{}", key_id.trim_start_matches("hip/"));
     let (status, _) = call(&router, Method::DELETE, &revoke, Some(&root_session), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let (status, _) = call(&router, Method::GET, &read(one), Some(&secret_text), None).await;
+    let (status, _) = call(&router, Method::GET, &read(one), Some(&after), None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "revoked");
 
     // Logging out everywhere refuses every session the user issued.
@@ -437,9 +457,8 @@ async fn root_login_keys_pay_form_revocation_and_two_factor() {
             .is_some_and(|uri| uri.starts_with("otpauth://totp/"))
     );
     let id = user["user"]["id"].as_str().expect("an id").to_owned();
-    let row = user_2fa::db::find(&mut db.conn().await.unwrap(), &id)
+    let row = user_2fa::db::get(&mut db.conn().await.unwrap(), &id)
         .await
-        .unwrap()
         .expect("a two-factor row");
     let step = now() / totp::STEP;
     let confirm = totp::code(&row.secret, step);
@@ -520,83 +539,109 @@ async fn the_recovery_passphrase_its_logins_and_a_new_password() {
     let version = (Method::GET, "/v1/version");
     let setup = expect(&router, version, None, None, StatusCode::OK).await;
     assert!(setup.get("missing_recovery").is_none(), "{setup}");
-    let status = (Method::GET, "/v1/recovery");
-    let unset = expect(&router, status.clone(), root, None, StatusCode::OK).await;
-    assert_eq!(unset, json!({"set": false, "created_at": null}));
 
-    // The secret setting: listed as set or not, never its value; never
-    // written through the API.
+    // The secret setting: listed as set or not, never its value.
     let settings = (Method::GET, "/v1/settings");
     let secret_of = |listed: &Value| listed["settings"][1].clone();
     let listed = expect(&router, settings.clone(), root, None, StatusCode::OK).await;
     let secret = secret_of(&listed);
     assert_eq!(
-        (&secret["key"], &secret["set"]),
-        (&json!("recovery_passphrase"), &json!(false))
+        (&secret["key"], &secret["set"], &secret["updated_at"]),
+        (&json!("recovery_passphrase"), &json!(false), &json!(null))
     );
     assert!(
         secret.get("value").is_none() && secret.get("default").is_none(),
         "{secret}"
     );
 
-    // Created, then replaced: the old words and their sessions end.
-    let recovery = (Method::POST, "/v1/recovery");
-    let created = expect(&router, recovery.clone(), root, None, StatusCode::CREATED).await;
-    let old = created["passphrase"].as_str().expect("words").to_owned();
-    assert_eq!(old.split(' ').count(), 12, "{old}");
+    // Written as 12 BIP39 words: anything else refused on `value`.
+    let put = (Method::PUT, "/v1/settings/recovery_passphrase");
+    let abandon = ["abandon"; 12].join(" ");
+    for value in [
+        json!("$argon2id$v=19$forged"),
+        json!(abandon),
+        json!("not twelve words"),
+        json!(5),
+    ] {
+        let body = Some(json!({"value": value}));
+        let bad = StatusCode::BAD_REQUEST;
+        let refused = expect(&router, put.clone(), root, body, bad).await;
+        let field = &refused["details"]["fields"][0]["field"];
+        assert_eq!(field, &json!("value"), "{value}: {refused}");
+    }
+
+    // Created, then replaced: the old words end (their sessions do not).
+    let words_of = |at: &Value| json!({"value": at});
+    let old = Mnemonic::generate().expect("words").to_string();
+    let ok = StatusCode::OK;
+    let written = expect(&router, put.clone(), root, Some(words_of(&json!(old))), ok).await;
+    assert_eq!(written["set"], json!(true), "{written}");
+    assert!(
+        written.get("value").is_none() && !written.to_string().contains(&old),
+        "never the words: {written}"
+    );
     let by_old = json!({"email": ROOT_EMAIL, "passphrase": old});
-    let (old_session, _) = session_of(&router, by_old.clone()).await;
-    let replaced = expect(&router, recovery.clone(), root, None, StatusCode::CREATED).await;
-    let words = replaced["passphrase"].as_str().expect("words").to_owned();
-    assert_ne!(words, old);
-    let read = (Method::GET, "/v1/user");
-    let unauthorized = StatusCode::UNAUTHORIZED;
-    let ended = expect(
+    let words = Mnemonic::generate().expect("words").to_string();
+    expect(
         &router,
-        read.clone(),
-        Some(&old_session),
-        None,
-        unauthorized,
+        put.clone(),
+        root,
+        Some(words_of(&json!(words))),
+        ok,
     )
     .await;
-    assert_eq!(ended["reason"], json!("session_expired"));
+    let kept = setting::recovery_passphrase(&mut db.conn().await.unwrap())
+        .await
+        .expect("a read")
+        .expect("kept");
+    assert!(
+        kept.starts_with("$argon2id$") && !kept.contains(&words),
+        "hashed"
+    );
+    let read = (Method::GET, "/v1/user");
+    let unauthorized = StatusCode::UNAUTHORIZED;
     let login_at = (Method::POST, "/v1/session");
     let refused = expect(&router, login_at.clone(), None, Some(by_old), unauthorized).await;
     assert_eq!(refused["reason"], json!("wrong_credentials"));
-    expect(&router, read.clone(), root, None, StatusCode::OK).await;
-    let shown = expect(&router, status.clone(), root, None, StatusCode::OK).await;
+    expect(&router, read, root, None, StatusCode::OK).await;
+    let listed = expect(&router, settings.clone(), root, None, StatusCode::OK).await;
+    let shown = secret_of(&listed);
     assert_eq!(shown["set"], json!(true));
     assert!(
-        shown["created_at"].as_i64().is_some_and(|at| at > 0),
+        shown["updated_at"].as_i64().is_some_and(|at| at > 0),
         "{shown}"
     );
-    let keys: Vec<&String> = shown.as_object().expect("an object").keys().collect();
-    assert_eq!(keys, ["created_at", "set"], "never the words: {shown}");
 
-    // Removed: passphrase logins refused like wrong words, their sessions
-    // ended; then created again.
+    // Removed by `null`: passphrase logins refused like wrong words; then
+    // written again.
     let by_new = json!({"email": ROOT_EMAIL, "passphrase": words});
-    let (new_session, _) = session_of(&router, by_new.clone()).await;
-    let remove = (Method::DELETE, "/v1/recovery");
-    expect(&router, remove, root, None, StatusCode::NO_CONTENT).await;
-    let ended = expect(&router, read, Some(&new_session), None, unauthorized).await;
-    assert_eq!(ended["reason"], json!("session_expired"));
+    let removed = expect(&router, put.clone(), root, Some(words_of(&json!(null))), ok).await;
+    assert_eq!(removed["set"], json!(false), "{removed}");
     let off = expect(&router, login_at, None, Some(by_new), unauthorized).await;
     assert_eq!(off["reason"], json!("wrong_credentials"));
-    let unset = expect(&router, status, root, None, StatusCode::OK).await;
-    assert_eq!(unset, json!({"set": false, "created_at": null}));
-    let created = expect(&router, recovery, root, None, StatusCode::CREATED).await;
-    let words = created["passphrase"].as_str().expect("words").to_owned();
+    let listed = expect(&router, settings.clone(), root, None, StatusCode::OK).await;
+    assert_eq!(
+        (
+            &secret_of(&listed)["set"],
+            &secret_of(&listed)["updated_at"]
+        ),
+        (&json!(false), &json!(null))
+    );
+    let words = Mnemonic::generate().expect("words").to_string();
+    expect(
+        &router,
+        put.clone(),
+        root,
+        Some(words_of(&json!(words))),
+        ok,
+    )
+    .await;
     let listed = expect(&router, settings, root, None, StatusCode::OK).await;
     assert_eq!(secret_of(&listed)["set"], json!(true));
     assert!(
-        !listed.to_string().contains("$argon2id$"),
-        "never the hash: {listed}"
+        !listed.to_string().contains("$argon2id$") && !listed.to_string().contains(&words),
+        "never the hash or the words: {listed}"
     );
-    let put = (Method::PUT, "/v1/settings/recovery_passphrase");
-    let value = Some(json!({"value": "$argon2id$v=19$forged"}));
-    let refused = expect(&router, put, root, value, StatusCode::FORBIDDEN).await;
-    assert_eq!(refused["kind"], json!("permission_denied"));
 
     // It signs in as any user, typed any case and spacing.
     let other = json!({"email": "b@example.com", "name": "b", "password": "password b"});
@@ -610,18 +655,9 @@ async fn the_recovery_passphrase_its_logins_and_a_new_password() {
     .await;
     let b = json!({"email": "b@example.com", "password": "password b"});
     let (b_session, _) = session_of(&router, b).await;
-    for method in [Method::GET, Method::POST, Method::DELETE] {
-        let route = (method, "/v1/recovery");
-        let denied = expect(
-            &router,
-            route,
-            Some(&b_session),
-            None,
-            StatusCode::FORBIDDEN,
-        )
-        .await;
-        assert_eq!(denied["reason"], json!("missing_scope"), "not the root");
-    }
+    let body = Some(words_of(&json!(null)));
+    let denied = expect(&router, put, Some(&b_session), body, StatusCode::FORBIDDEN).await;
+    assert_eq!(denied["reason"], json!("missing_scope"), "not the root");
     let typed = format!(
         "  {}  ",
         words.to_uppercase().replace(
@@ -672,9 +708,8 @@ async fn the_recovery_passphrase_its_logins_and_a_new_password() {
     )
     .await;
     let id = user["user"]["id"].as_str().expect("an id").to_owned();
-    let row = user_2fa::db::find(&mut db.conn().await.unwrap(), &id)
+    let row = user_2fa::db::get(&mut db.conn().await.unwrap(), &id)
         .await
-        .unwrap()
         .expect("a two-factor row");
     let step = now() / totp::STEP;
     let confirm = totp::code(&row.secret, step);
@@ -812,19 +847,11 @@ async fn every_route_but_the_public_ones_is_guarded() {
         .into_iter()
         .map(|(method, path, _)| (method, path))
         .collect();
-    for new in [
-        ("get", "/v1/recovery"),
-        ("post", "/v1/recovery"),
-        ("delete", "/v1/recovery"),
-        ("put", "/v1/user"),
-    ] {
-        let new = (new.0.to_owned(), new.1.to_owned());
-        assert!(paths.contains(&new), "{new:?} is guarded");
+    let new = ("put".to_owned(), "/v1/user".to_owned());
+    assert!(paths.contains(&new), "{new:?} is guarded");
+    for removed in ["/v1/user/password", "/v1/recovery"] {
+        assert!(!paths.iter().any(|(_, path)| path == removed), "{removed}");
     }
-    assert!(
-        !paths.iter().any(|(_, path)| path == "/v1/user/password"),
-        "removed"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1022,9 +1049,8 @@ async fn two_factor_codes_travel_in_x_totp() {
     )
     .await;
     let id = user["user"]["id"].as_str().expect("an id").to_owned();
-    let row = user_2fa::db::find(&mut db.conn().await.unwrap(), &id)
+    let row = user_2fa::db::get(&mut db.conn().await.unwrap(), &id)
         .await
-        .unwrap()
         .expect("a two-factor row");
     let step = now() / totp::STEP;
     let code = |step: i64| totp::code(&row.secret, step);
@@ -1080,13 +1106,12 @@ async fn a_login_session_past_half_its_ttl_is_renewed_in_x_session() {
     )
     .await;
     let id = user["user"]["id"].as_str().expect("an id");
-    let user = crate::models::user::db::find(&mut db.conn().await.unwrap(), id)
+    let user = crate::models::user::db::get(&mut db.conn().await.unwrap(), id)
         .await
-        .unwrap()
         .expect("the user");
     let issued = |age: i64, amr: Vec<Amr>| {
         let scopes = user.scopes.clone();
-        sessions::issue_for_user(&user, scopes, 100, amr, now() - age).token
+        sessions::issue(&user, session_id(), scopes, 100, amr, now() - age).0
     };
     let app = &router;
     let read = |token: String| async move {
@@ -1099,6 +1124,7 @@ async fn a_login_session_past_half_its_ttl_is_renewed_in_x_session() {
     let (status, headers, before) = read(old.clone()).await;
     assert_eq!(status, StatusCode::OK, "{before}");
     let renewed = headers["x-session"].to_str().expect("text").to_owned();
+    assert_eq!(claims(&renewed)["jti"], claims(&old)["jti"], "same id");
     let (status, headers, after) = read(renewed).await;
     assert_eq!(status, StatusCode::OK, "{after}");
     assert!(headers.get("x-session").is_none(), "fresh");
@@ -1134,8 +1160,44 @@ async fn a_login_session_past_half_its_ttl_is_renewed_in_x_session() {
     let secret = created["secret"].as_str().expect("a secret");
     let key_id = created["key"]["id"].as_str().expect("an id");
     let scopes = "com.hashinbox.wallets".parse().unwrap();
-    let key_session = Session::new(Client::Key(key_id.into()), None, scopes, now() - 90, 100);
+    let key_session = Claimed::new(
+        Client::Key(key_id.into()),
+        session_id(),
+        None,
+        scopes,
+        now() - 90,
+        100,
+    );
     let (status, headers, body) = read(key_session.to_jwt(secret.as_bytes())).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(headers.get("x-session").is_none(), "a key's");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sessions_log_rows_carry_its_id_user_method_and_path() {
+    use tracing::instrument::WithSubscriber as _;
+
+    let (router, db, _directory) = app().await;
+    let token = root(&router).await;
+    let put = Some(json!({"value": "acme"}));
+    let uri = "/v1/settings/instance";
+    let dispatch = super::routes::subscriber(&db, crate::usecase::logs::feed());
+    let (status, written) = call(&router, Method::PUT, uri, Some(&token), put)
+        .with_subscriber(dispatch)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{written}");
+    let at = "/v1/logs?target=setting.changed";
+    let logs = super::support::until("the row stored", || async {
+        let (_, listed) = call(&router, Method::GET, at, Some(&token), None).await;
+        let logs = listed["logs"].as_array().cloned().unwrap_or_default();
+        (!logs.is_empty()).then_some(logs).ok_or(listed.to_string())
+    })
+    .await;
+    let (fields, session) = (&logs[0]["fields"], claims(&token));
+    assert_eq!(fields["session"], session["jti"], "{fields}");
+    assert_eq!(fields["user"], session["sub"], "{fields}");
+    assert_eq!(fields["sub"], session["sub"], "{fields}");
+    assert_eq!(fields["method"], "PUT", "{fields}");
+    assert_eq!(fields["path"], "/v1/settings/{key}", "{fields}");
+    assert_eq!(fields["key"], "instance", "the event's own field first");
 }

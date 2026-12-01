@@ -436,8 +436,7 @@ final readonly class CreateKeyRequest
 
 /**
  * `POST /v1/session` body: `email` and `password` or `passphrase` (and
- * the `X-Totp` header) log in; with `Authorization: Bearer his/…`, the key's session,
- * for `sub`.
+ * the `X-Totp` header) log in.
  */
 final readonly class CreateSessionRequest
 {
@@ -446,11 +445,9 @@ final readonly class CreateSessionRequest
      * @param ?string $passphrase A login: the recovery passphrase (12 words, any spacing or case),
      *     for any user; or `password`, not both.
      * @param ?string $password A login: the user's password; or `passphrase`, not both.
-     * @param array<string, string|list<string>>|null $scopes Fewer scopes than the issuer's, packed
-     *     (`{"com.hashinbox": ["wallets[x]:read"]}`); the issuer's when
+     * @param array<string, string|list<string>>|null $scopes Fewer scopes than the user's, packed
+     *     (`{"com.hashinbox": ["wallets[x]:read"]}`); the user's when
      *     absent.
-     * @param ?string $sub A key's session: who it is for (a customer); logged, grants
-     *     nothing.
      * @param ?int $ttl Seconds it lasts, 1 or more; 43200 when absent.
      */
     public function __construct(
@@ -458,7 +455,6 @@ final readonly class CreateSessionRequest
         public ?string $passphrase = null,
         public ?string $password = null,
         public ?array $scopes = null,
-        public ?string $sub = null,
         public ?int $ttl = null,
     ) {}
 
@@ -472,7 +468,6 @@ final readonly class CreateSessionRequest
             passphrase: isset($data['passphrase']) ? Json::string($data['passphrase']) : null,
             password: isset($data['password']) ? Json::string($data['password']) : null,
             scopes: isset($data['scopes']) ? Json::map($data['scopes'], scopeGroupFromJson(...)) : null,
-            sub: isset($data['sub']) ? Json::string($data['sub']) : null,
             ttl: isset($data['ttl']) ? Json::int($data['ttl']) : null,
         );
     }
@@ -494,9 +489,6 @@ final readonly class CreateSessionRequest
         }
         if ($this->scopes !== null) {
             $data['scopes'] = (object) array_map(static fn(string|array $v): mixed => Json::encode($v), $this->scopes);
-        }
-        if ($this->sub !== null) {
-            $data['sub'] = $this->sub;
         }
         if ($this->ttl !== null) {
             $data['ttl'] = $this->ttl;
@@ -658,9 +650,9 @@ final readonly class CreatedKey
 {
     /**
      * @param UserKey $key The key.
-     * @param string $secret `his/…`: its secret, never shown again. A bearer token as it is, and
-     *     the HS256 key, as it is, of the sessions the key signs (`kid` and
-     *     `iss`: the key's id).
+     * @param string $secret `his/…`: its secret, never shown again. Never a bearer token: the
+     *     HS256 key, as it is, of the sessions the key signs (`kid` and `iss`:
+     *     the key's id).
      */
     public function __construct(public UserKey $key, public string $secret) {}
 
@@ -1655,40 +1647,6 @@ final readonly class LogTargets
 }
 
 /**
- * One `market` row.
- */
-final readonly class Market
-{
-    /**
-     * @param bool $feed Whether it is asked for quotes.
-     * @param string $name Its implementation: `binance`, `kraken`, `coinbase`, `bitstamp` or
-     *     `coingecko`.
-     * @param int $updatedAt Unix ms it was last changed.
-     */
-    public function __construct(public bool $feed, public string $name, public int $updatedAt) {}
-
-    /**
-     * @param array<string, mixed> $data
-     */
-    public static function fromJson(array $data): self
-    {
-        return new self(
-            feed: Json::bool(Json::field($data, 'feed')),
-            name: Json::string(Json::field($data, 'name')),
-            updatedAt: Json::int(Json::field($data, 'updated_at')),
-        );
-    }
-
-    /**
-     * @return array<string, mixed>
-     */
-    public function toJson(): array
-    {
-        return ['feed' => $this->feed, 'name' => $this->name, 'updated_at' => $this->updatedAt];
-    }
-}
-
-/**
  * One `market_candle_1h` row: open, high, low and close are exact decimal
  * USD.
  */
@@ -1818,7 +1776,7 @@ final readonly class MarketList
 }
 
 /**
- * A market and when it last answered.
+ * A market and when its last quote answered.
  */
 final readonly class MarketListing
 {
@@ -2521,69 +2479,6 @@ final readonly class NewNetwork
 }
 
 /**
- * `GET /v1/recovery`: whether a passphrase is set, never its words.
- */
-final readonly class Recovery
-{
-    /**
-     * @param bool $set Whether a passphrase is set.
-     * @param ?int $createdAt When it was created (Unix ms); absent when none is set.
-     */
-    public function __construct(public bool $set, public ?int $createdAt = null) {}
-
-    /**
-     * @param array<string, mixed> $data
-     */
-    public static function fromJson(array $data): self
-    {
-        return new self(
-            createdAt: isset($data['created_at']) ? Json::int($data['created_at']) : null,
-            set: Json::bool(Json::field($data, 'set')),
-        );
-    }
-
-    /**
-     * @return array<string, mixed>
-     */
-    public function toJson(): array
-    {
-        $data = ['set' => $this->set];
-        if ($this->createdAt !== null) {
-            $data['created_at'] = $this->createdAt;
-        }
-        return $data;
-    }
-}
-
-/**
- * `POST /v1/recovery`: the words, shown this once.
- */
-final readonly class RecoveryCreated
-{
-    /**
-     * @param string $passphrase 12 BIP39 English words, space-separated. Only their hash is kept:
-     *     they are never shown again.
-     */
-    public function __construct(public string $passphrase) {}
-
-    /**
-     * @param array<string, mixed> $data
-     */
-    public static function fromJson(array $data): self
-    {
-        return new self(passphrase: Json::string(Json::field($data, 'passphrase')));
-    }
-
-    /**
-     * @return array<string, mixed>
-     */
-    public function toJson(): array
-    {
-        return ['passphrase' => $this->passphrase];
-    }
-}
-
-/**
  * The health of every indexed network.
  */
 final readonly class Report
@@ -3064,8 +2959,14 @@ final readonly class SecretSetting
      * @param string $description What it is for: its declaration's doc comment.
      * @param string $key Its name: `recovery_passphrase`.
      * @param bool $set Whether it has been set.
+     * @param ?int $updatedAt When it was last set (Unix ms); absent when not set.
      */
-    public function __construct(public string $description, public string $key, public bool $set) {}
+    public function __construct(
+        public string $description,
+        public string $key,
+        public bool $set,
+        public ?int $updatedAt = null,
+    ) {}
 
     /**
      * @param array<string, mixed> $data
@@ -3076,6 +2977,7 @@ final readonly class SecretSetting
             description: Json::string(Json::field($data, 'description')),
             key: Json::string(Json::field($data, 'key')),
             set: Json::bool(Json::field($data, 'set')),
+            updatedAt: isset($data['updated_at']) ? Json::int($data['updated_at']) : null,
         );
     }
 
@@ -3084,7 +2986,11 @@ final readonly class SecretSetting
      */
     public function toJson(): array
     {
-        return ['description' => $this->description, 'key' => $this->key, 'set' => $this->set];
+        $data = ['description' => $this->description, 'key' => $this->key, 'set' => $this->set];
+        if ($this->updatedAt !== null) {
+            $data['updated_at'] = $this->updatedAt;
+        }
+        return $data;
     }
 }
 
@@ -3212,7 +3118,7 @@ final readonly class SessionRead
     /**
      * @param list<Amr> $amr How its login proved who it is (`pwd` or `passphrase`, then `otp`);
      *     empty for a key's.
-     * @param int $expiresAt Unix seconds; a key's bearer secret: now.
+     * @param int $expiresAt Unix seconds.
      * @param int $issuedAt Unix seconds.
      * @param Issuer $kind Who issued it.
      * @param array<string, string|list<string>> $scopes What it may do, packed.
@@ -4526,7 +4432,7 @@ final readonly class Version
 /**
  * One wallet, as the API shows it: an address, whether its key is kept,
  * its tags, and its indexes (each with its balances, progress and legs;
- * read by [`db::find`] and [`db::find_page`], empty from the other
+ * read by [`db::get`] and [`db::find_page`], empty from the other
  * reads). The key (`curve`, `secret`) is never serialized, and the API
  * reads leave it out. No `Debug`: it may hold the key.
  */
@@ -4781,7 +4687,8 @@ final readonly class WalletList
 final readonly class WriteSettingRequest
 {
     /**
-     * @param mixed $value Its new value: JSON of the setting's type.
+     * @param mixed $value Its new value: JSON of the setting's type; `null`, where the type
+     *     takes it, back to its default.
      */
     public function __construct(public mixed $value) {}
 

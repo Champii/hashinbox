@@ -14,6 +14,8 @@ export interface Issue {
   ttl?: number;
   /** `iat`, Unix seconds; the clock's by default. */
   issuedAt?: number;
+  /** `jti`, the session's id: 16 base-58 characters; random by default. */
+  jti?: string;
 }
 
 /**
@@ -50,8 +52,11 @@ export class Secret {
     subject,
     ttl = 600,
     issuedAt = Math.floor(Date.now() / 1000),
+    jti = sessionId(),
   }: Issue): Promise<Session> {
     if (!(ttl > 0)) throw new RangeError("ttl is 1 second at least");
+    if (!/^[1-9A-HJ-NP-Za-km-z]{16}$/.test(jti))
+      throw new TypeError("a jti is 16 base-58 characters");
     const held = scopes instanceof Scopes ? scopes : Scopes.parse(scopes);
     const header = `{"typ":"JWT","alg":"HS256","kid":${JSON.stringify(this.id)}}`;
     const packed = packEntries(held)
@@ -62,7 +67,8 @@ export class Secret {
     const claims =
       `{"iss":${JSON.stringify(this.id)}` +
       (subject === undefined ? "" : `,"sub":${JSON.stringify(subject)}`) +
-      `,"iat":${issuedAt},"exp":${issuedAt + ttl},"scopes":{${packed}}}`;
+      `,"iat":${issuedAt},"exp":${issuedAt + ttl},"jti":"${jti}"` +
+      `,"scopes":{${packed}}}`;
     const body = `${base64url(utf8(header))}.${base64url(utf8(claims))}`;
     const key = await crypto.subtle.importKey(
       "raw",
@@ -89,6 +95,16 @@ function base64url(bytes: Uint8Array): string {
 }
 
 const ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/** A new session id: 16 base-58 characters, from WebCrypto's random. */
+function sessionId(): string {
+  let id = "";
+  while (id.length < 16)
+    for (const byte of crypto.getRandomValues(new Uint8Array(32)))
+      // Under 232 (4 × 58), a byte picks a character unbiased.
+      if (byte < 232 && id.length < 16) id += ALPHABET[byte % 58];
+  return id;
+}
 
 /** Base 58 (Bitcoin's alphabet) `text`'s bytes; `undefined` for a foreign character. */
 function base58Decode(text: string): Uint8Array | undefined {

@@ -13,7 +13,7 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
     job::Job,
-    storage::{Admission, Store, StoreError, StoreFuture},
+    storage::{Admission, Store, StoreError},
     topic::Topic,
 };
 
@@ -174,11 +174,12 @@ pub trait Worker: Send + Sync + 'static {
 
     /// Enqueues a job of `input` in `store`, under the kind's
     /// [`Policy::unique`].
-    fn enqueue<'a>(store: &'a dyn Store, input: &Self::Input) -> StoreFuture<'a, Admission> {
-        match Self::job(input) {
-            Ok(job) => store.enqueue(job, Self::POLICY.unique),
-            Err(error) => Box::pin(std::future::ready(Err(error))),
-        }
+    fn enqueue<'a>(
+        store: &'a dyn Store,
+        input: &Self::Input,
+    ) -> impl Future<Output = Result<Admission, StoreError>> + Send + use<'a, Self> {
+        let job = Self::job(input);
+        async move { store.enqueue(job?, Self::POLICY.unique).await }
     }
 }
 

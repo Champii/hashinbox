@@ -300,20 +300,10 @@ pub(crate) mod db {
             .map(MarketCandles1h::from)
     }
 
-    /// When market `market`'s last quote answered, Unix ms; `None`: no candle
-    /// kept.
-    pub(crate) async fn find_last_at(conn: &mut Conn, market: &str) -> QueryResult<Option<i64>> {
-        market_candle_1h::table
-            .filter(market_candle_1h::market.eq(market))
-            .select(diesel::dsl::max(market_candle_1h::updated_at))
-            .first(conn)
-            .await
-    }
-
     /// Keeps `rows`, each replacing the one of its market, asset and hour
     /// (SQLite takes no batch upsert from diesel: one statement each, in the
     /// caller's transaction).
-    pub(crate) async fn save(conn: &mut Conn, rows: &[MarketCandle1h]) -> QueryResult<()> {
+    pub(crate) async fn upsert(conn: &mut Conn, rows: &[MarketCandle1h]) -> QueryResult<()> {
         for row in rows {
             diesel::insert_into(market_candle_1h::table)
                 .values(row)

@@ -185,7 +185,6 @@ fn login() -> SessionCreateRequest {
         password: Some("pw".into()),
         passphrase: None,
         scopes: None,
-        sub: None,
         ttl: None,
     };
     SessionCreateRequest { body }

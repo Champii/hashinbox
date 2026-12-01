@@ -5,7 +5,8 @@
 // there: a login's (`store.session = Session.parse(issued.token)`), or one a
 // key signs (`store.session = await secret.issue({ scopes, ttl })`).
 
-import { ApiError, Reason, type Middleware, type Sent } from "./client";
+import type { Middleware, Sent } from "./client";
+import { ApiError, Reason } from "./error";
 import { sessionCreateOperation } from "./operations";
 import { Session } from "./session";
 

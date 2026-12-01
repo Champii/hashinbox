@@ -9,9 +9,10 @@ use serde::Serialize;
 use error::{Error, ensure};
 
 use super::{
-    Session, UserKey,
+    UserKey,
     json::{PackedScopes, serialize_is_some, serialize_packed},
     schema::users,
+    session::Claimed,
 };
 use crate::auth;
 
@@ -113,21 +114,14 @@ impl User {
     }
 
     /// Whether it lets `session` (its own, or one of `key`'s) call: not
-    /// disabled, not invalidated since the session was issued, not ended by
-    /// the recovery passphrase (set at `recovery_set_at`, Unix ms), and its
+    /// disabled, not invalidated since the session was issued, and its
     /// scopes covering the session's and the key's, each expanded
     /// (`auth::DEPENDS`).
-    pub(crate) fn accepts(
-        &self,
-        session: &Session,
-        key: Option<&UserKey>,
-        recovery_set_at: Option<i64>,
-    ) -> bool {
+    pub(crate) fn accepts(&self, session: &Claimed, key: Option<&UserKey>) -> bool {
         let held = auth::expanded(&self.scopes);
         let covers = |scopes: &Scopes| held.first_uncovered(&auth::expanded(scopes)).is_none();
         self.disabled_at.is_none()
             && !session.is_invalidated_by(self.invalidated_at)
-            && !session.is_ended_by_recovery(recovery_set_at)
             && covers(&session.scopes)
             && key.is_none_or(|key| covers(&key.scopes))
     }
@@ -155,24 +149,22 @@ pub(crate) mod db {
             .await
     }
 
-    /// User `id`, if kept.
-    pub(crate) async fn find(conn: &mut Conn, id: &str) -> QueryResult<Option<User>> {
+    /// User `id`; not found unless kept.
+    pub(crate) async fn get(conn: &mut Conn, id: &str) -> QueryResult<User> {
         users::table
             .find(id)
             .select(User::as_select())
             .first(conn)
             .await
-            .optional()
     }
 
-    /// The user whose login is `email`, if kept.
-    pub(crate) async fn find_by_email(conn: &mut Conn, email: &str) -> QueryResult<Option<User>> {
+    /// The user whose login is `email`; not found unless kept.
+    pub(crate) async fn get_by_email(conn: &mut Conn, email: &str) -> QueryResult<User> {
         users::table
             .filter(users::email.eq(email))
             .select(User::as_select())
             .first(conn)
             .await
-            .optional()
     }
 
     /// Keeps the new `user`.
@@ -208,7 +200,7 @@ pub(crate) mod db {
     }
 
     /// Sets user `id`'s scopes; how many (0: no such user).
-    pub(crate) async fn set_scopes(
+    pub(crate) async fn update_scopes(
         conn: &mut Conn,
         id: &str,
         scopes: &Scopes,
@@ -220,7 +212,7 @@ pub(crate) mod db {
     }
 
     /// Sets user `id`'s `disabled_at` (`None`: enabled); how many.
-    pub(crate) async fn set_disabled_at(
+    pub(crate) async fn update_disabled_at(
         conn: &mut Conn,
         id: &str,
         at: Option<i64>,
@@ -233,7 +225,7 @@ pub(crate) mod db {
 
     /// Sets user `id`'s password hash, invalidating its sessions at `at`;
     /// how many.
-    pub(crate) async fn set_password_hash(
+    pub(crate) async fn update_password_hash(
         conn: &mut Conn,
         id: &str,
         hash: &str,

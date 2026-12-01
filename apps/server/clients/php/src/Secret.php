@@ -49,22 +49,32 @@ final class Secret
      * A session of the key, HS256-signed here (`iss` = `kid` = its id, the
      * `his/…` text the key): `$scopes` (none when null; the server refuses any
      * the key does not cover), for `$subject`, lasting `$ttl` seconds (1 or
-     * more) from `$issuedAt` (the clock's by default). Its header and
-     * claims are written as the server writes them, byte for byte.
+     * more) from `$issuedAt` (the clock's by default), its id `$jti` (16
+     * base-58 characters; random when null). Its header and claims are
+     * written as the server writes them, byte for byte.
      *
-     * @throws InvalidArgumentException a ttl under 1
+     * @throws InvalidArgumentException a ttl under 1, or a malformed jti
      */
-    public function issue(?Scopes $scopes = null, ?string $subject = null, int $ttl = 600, ?int $issuedAt = null): Session
-    {
+    public function issue(
+        ?Scopes $scopes = null,
+        ?string $subject = null,
+        int $ttl = 600,
+        ?int $issuedAt = null,
+        ?string $jti = null,
+    ): Session {
         if ($ttl < 1) {
             throw new InvalidArgumentException('ttl is 1 second at least');
+        }
+        $jti ??= self::sessionId();
+        if (preg_match('/^[1-9A-HJ-NP-Za-km-z]{16}$/D', $jti) !== 1) {
+            throw new InvalidArgumentException('a jti is 16 base-58 characters');
         }
         $iat = $issuedAt ?? time();
         $claims = ['iss' => $this->id];
         if ($subject !== null) {
             $claims['sub'] = $subject;
         }
-        $claims += ['iat' => $iat, 'exp' => $iat + $ttl, 'scopes' => (object) ($scopes ?? new Scopes())->pack()];
+        $claims += ['iat' => $iat, 'exp' => $iat + $ttl, 'jti' => $jti, 'scopes' => (object) ($scopes ?? new Scopes())->pack()];
         $header = ['typ' => 'JWT', 'alg' => 'HS256', 'kid' => $this->id];
         $body = self::base64url(Json::dump($header)) . '.' . self::base64url(Json::dump($claims));
         return Session::parse($body . '.' . self::base64url(hash_hmac('sha256', $body, $this->value, true)));
@@ -76,6 +86,16 @@ final class Secret
     public function __debugInfo(): array
     {
         return ['id' => $this->id];
+    }
+
+    /** A new session id: 16 base-58 characters from the CSPRNG. */
+    private static function sessionId(): string
+    {
+        $id = '';
+        for ($at = 0; $at < 16; $at++) {
+            $id .= self::ALPHABET[random_int(0, 57)];
+        }
+        return $id;
     }
 
     private static function base64url(string $raw): string

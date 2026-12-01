@@ -290,53 +290,57 @@ pub(crate) mod db {
     /// from it); a no-op when its txid is kept, pending or mined. Its
     /// `broadcasted_at` is `at` (Unix ms) unless it has one (a version kept
     /// again). Its outgoing legs count as spent until it is mined or
-    /// forgotten.
+    /// forgotten. In one transaction (the caller's, when in one): the
+    /// insert, the funds check and the legs.
     ///
     /// # Errors
     ///
     /// [`Refused`] when a wallet index it takes from (every leg counts,
     /// kept or not) is not kept, or cannot spend what it takes beyond what
-    /// is in flight (the caller's write must roll back: the row is already
-    /// inserted); when a value does not decode or the write fails.
-    pub(crate) async fn save_pending(
+    /// is in flight (the write rolls back, the row with it); when a value
+    /// does not decode or the write fails.
+    pub(crate) async fn insert_pending(
         conn: &mut Conn,
         transaction: &mut Transaction,
         at: i64,
     ) -> error::Result<()> {
-        transaction.broadcasted_at.get_or_insert(at);
-        let added = diesel::insert_into(transactions::table)
-            .values(&*transaction)
-            .on_conflict_do_nothing()
-            .execute(conn)
-            .await?;
-        if added == 0 {
-            return Ok(());
-        }
-        // Checked before its own legs count, in one read over its indexes;
-        // failing rolls the caller's write back.
-        let mut takes = BTreeMap::<String, Decimal>::new();
-        for leg in &transaction.legs {
-            *takes
-                .entry(leg.wallet_index_id.clone().into())
-                .or_insert_with(Decimal::zero) += leg.signed()?;
-        }
-        let ours: BTreeMap<String, wallet_index::db::Spending> =
-            wallet_index::db::find_spending(conn, takes.keys().collect())
-                .await?
-                .into_iter()
-                .map(|index| (index.id.clone(), index))
-                .collect();
-        for (id, takes) in &takes {
-            if *takes >= Decimal::zero() {
-                continue;
+        dsql::begin(conn, async |conn| {
+            transaction.broadcasted_at.get_or_insert(at);
+            let added = diesel::insert_into(transactions::table)
+                .values(&*transaction)
+                .on_conflict_do_nothing()
+                .execute(conn)
+                .await?;
+            if added == 0 {
+                return Ok(());
             }
-            ensure!(sender(&ours, id)?.can_spend(takes.clone())?, Refused::Short);
-        }
-        // A counterparty this server does not index leaves no leg.
-        let ours = ours.into_keys().collect();
-        transaction.keep(&ours);
-        leg::db::insert(conn, transaction.legs.clone()).await?;
-        Ok(())
+            // Checked before its own legs count, in one read over its indexes;
+            // failing rolls the write back.
+            let mut takes = BTreeMap::<String, Decimal>::new();
+            for leg in &transaction.legs {
+                *takes
+                    .entry(leg.wallet_index_id.clone().into())
+                    .or_insert_with(Decimal::zero) += leg.signed()?;
+            }
+            let ours: BTreeMap<String, wallet_index::db::Spending> =
+                wallet_index::db::find_spending(conn, takes.keys().collect())
+                    .await?
+                    .into_iter()
+                    .map(|index| (index.id.clone(), index))
+                    .collect();
+            for (id, takes) in &takes {
+                if *takes >= Decimal::zero() {
+                    continue;
+                }
+                ensure!(sender(&ours, id)?.can_spend(takes.clone())?, Refused::Short);
+            }
+            // A counterparty this server does not index leaves no leg.
+            let ours = ours.into_keys().collect();
+            transaction.keep(&ours);
+            leg::db::insert(conn, transaction.legs.clone()).await?;
+            Ok(())
+        })
+        .await
     }
 
     /// Index `id` of `kept`, which a send takes from.
@@ -357,12 +361,12 @@ pub(crate) mod db {
     /// Marks transaction `id`, kept pending, mined at `position` with its
     /// outcome (state succeeded, or reverted without a reason), as the
     /// chain's `Confirmer` judged it: no block is kept for it. A reorg's
-    /// [`set_pending_from`] sets it pending again.
+    /// [`update_pending_from`] sets it pending again.
     ///
     /// # Errors
     ///
     /// When a value is out of range or the write fails.
-    pub(crate) async fn set_mined(
+    pub(crate) async fn update_mined(
         conn: &mut Conn,
         id: impl AsRef<str>,
         position: u64,
@@ -433,7 +437,7 @@ pub(crate) mod db {
     /// block, position or order, state pending): a reorg's, once only this
     /// server's sends are left there, so their spend stays counted while
     /// they may land in the new fork. How many.
-    pub(crate) async fn set_pending_from(
+    pub(crate) async fn update_pending_from(
         conn: &mut Conn,
         network: &Network,
         from: i64,
@@ -450,16 +454,12 @@ pub(crate) mod db {
             .await
     }
 
-    /// Transaction `id` with its kept legs, if kept.
-    pub(crate) async fn get(
-        conn: &mut Conn,
-        id: impl AsRef<str>,
-    ) -> QueryResult<Option<Transaction>> {
+    /// Transaction `id` with its kept legs; not found unless kept.
+    pub(crate) async fn get(conn: &mut Conn, id: impl AsRef<str>) -> QueryResult<Transaction> {
         transaction_with_legs::table
             .find(id.as_ref())
             .get_result(conn)
             .await
-            .optional()
     }
 
     /// Of every network: how many transactions are kept mined, how many

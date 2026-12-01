@@ -122,7 +122,7 @@ impl TryFrom<&Block> for BlockHeader {
 
 /// `block` as kept, with every transaction (sorted by order) and
 /// reward (sorted by index), all mined in it; its parent not linked yet
-/// ([`db::save`] links it).
+/// ([`db::insert`] links it).
 impl TryFrom<&base::Block> for Block {
     type Error = error::Error;
 
@@ -302,7 +302,7 @@ pub(crate) mod db {
     ///
     /// When another block of its network is kept at its position, a value
     /// does not decode or a write fails.
-    pub(crate) async fn save(conn: &mut Conn, block: &mut Block) -> error::Result<()> {
+    pub(crate) async fn insert(conn: &mut Conn, block: &mut Block) -> error::Result<()> {
         let parent = block
             .parent_hash
             .clone()
@@ -371,19 +371,18 @@ pub(crate) mod db {
         Ok(rows.into_iter().map(Block::from).collect())
     }
 
-    /// The block of `network` at `position`.
-    pub(crate) async fn find_by_position(
+    /// The block of `network` at `position`; not found unless kept.
+    pub(crate) async fn get_by_position(
         conn: &mut Conn,
         network: &Network,
         position: i64,
-    ) -> QueryResult<Option<Block>> {
+    ) -> QueryResult<Block> {
         let row = of!(network)
             .filter(block::position.eq(position))
             .select(Row::as_select())
             .first(conn)
-            .await
-            .optional()?;
-        Ok(row.map(Block::from))
+            .await?;
+        Ok(Block::from(row))
     }
 
     /// How many blocks of every network are kept.
@@ -392,7 +391,7 @@ pub(crate) mod db {
     }
 
     /// The stamp (Unix seconds) of the newest block of any network.
-    pub(crate) async fn find_newest_stamp(conn: &mut Conn) -> QueryResult<Option<i64>> {
+    pub(crate) async fn get_newest_stamp(conn: &mut Conn) -> QueryResult<Option<i64>> {
         block::table
             .select(diesel::dsl::max(block::timestamp))
             .first(conn)
@@ -415,36 +414,35 @@ pub(crate) mod db {
             .await
     }
 
-    /// The block of `network` right below `position`.
-    pub(crate) async fn find_below(
+    /// The block of `network` right below `position`; not found when none is
+    /// kept.
+    pub(crate) async fn get_below(
         conn: &mut Conn,
         network: &Network,
         position: i64,
-    ) -> QueryResult<Option<Block>> {
+    ) -> QueryResult<Block> {
         let row = of!(network)
             .filter(block::position.lt(position))
             .order(block::position.desc())
             .select(Row::as_select())
             .first(conn)
-            .await
-            .optional()?;
-        Ok(row.map(Block::from))
+            .await?;
+        Ok(Block::from(row))
     }
 
     /// The height of `network`'s newest kept block at or below `position`;
-    /// `None`: none kept.
-    pub(crate) async fn find_height_at_or_below(
+    /// not found when none is kept.
+    pub(crate) async fn get_height_at_or_below(
         conn: &mut Conn,
         network: &Network,
         position: i64,
-    ) -> QueryResult<Option<i64>> {
+    ) -> QueryResult<i64> {
         of!(network)
             .filter(block::position.le(position))
             .order(block::position.desc())
             .select(block::height)
             .first(conn)
             .await
-            .optional()
     }
 
     /// Deletes every block of `network` at or above `from` (a reorg's: the
@@ -464,7 +462,7 @@ pub(crate) mod db {
     /// needs: no leg, no transaction; the newest block always stays (the
     /// indexer checks it is still on the chain). Never a block with history:
     /// nothing cascades. How many.
-    pub(crate) async fn prune(
+    pub(crate) async fn delete_unused_below(
         conn: &mut Conn,
         network: &Network,
         below: i64,
@@ -478,7 +476,7 @@ pub(crate) mod db {
     }
 
     /// Deletes the blocks of a network (`?1`, `?2`) below position `?3` that
-    /// nothing needs, the newest kept ([`prune`]).
+    /// nothing needs, the newest kept ([`delete_unused_below`]).
     const PRUNE: &str = r#"
         DELETE FROM block
         WHERE chain = ?1

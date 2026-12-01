@@ -11,7 +11,7 @@ use serde_json::json;
 
 use super::lock;
 use crate::{
-    Address, Asset, Balances, Confirmed, Confirmer, Decimal, Future, Holding, Holdings, InfoClient,
+    Address, Asset, Balances, Confirmed, Confirmer, Decimal, Holding, Holdings, InfoClient,
     Network, Networked, NodeInfo, Spends, TransactionId,
 };
 
@@ -49,15 +49,16 @@ impl Networked for Held {
     }
 }
 
+#[async_trait::async_trait]
 impl Balances for Held {
-    fn balance<'a>(
-        &'a self,
-        address: &'a Address,
-        _asset: &'a Asset,
+    async fn balance(
+        &self,
+        address: &Address,
+        _asset: &Asset,
         _at: u64,
-    ) -> Future<'a, error::Result<Option<Holding>>> {
+    ) -> error::Result<Option<Holding>> {
         let held = lock(&self.held).get(&address.value).cloned();
-        Box::pin(async move { held.context("the node cannot read this balance") })
+        held.context("the node cannot read this balance")
     }
 }
 
@@ -97,14 +98,11 @@ impl Networked for Confirms {
     }
 }
 
+#[async_trait::async_trait]
 impl Confirmer for Confirms {
-    fn confirm<'a>(
-        &'a self,
-        id: &'a TransactionId,
-        _at: u64,
-    ) -> Future<'a, error::Result<Option<Confirmed>>> {
+    async fn confirm(&self, id: &TransactionId, _at: u64) -> error::Result<Option<Confirmed>> {
         let judged = lock(&self.judged).get(&id.id).cloned();
-        Box::pin(async move { judged.context("the node cannot tell") })
+        judged.context("the node cannot tell")
     }
 }
 
@@ -137,41 +135,43 @@ impl Holders {
     }
 }
 
+#[async_trait::async_trait]
 impl Holdings for Holders {
-    fn holds<'a>(&'a self, spends: &'a Spends) -> Future<'a, error::Result<Vec<bool>>> {
+    async fn holds(&self, spends: &Spends) -> error::Result<Vec<bool>> {
         let of = lock(&self.0).clone();
         let holds = |to: &Address| of.as_ref().is_none_or(|of| of.contains(&to.value));
         let held = spends
             .iter()
             .map(|spend| spend.to.as_ref().is_some_and(holds))
             .collect();
-        Box::pin(async move { Ok(held) })
+        Ok(held)
     }
 }
 
 /// Forwards every call of `rpc::Client` to the node `.0`.
 macro_rules! forward {
     ($($info:ty),+) => {$(
+        #[async_trait::async_trait]
         impl rpc::Client for $info {
-            fn request<'a>(
-                &'a self,
+            async fn request(
+                &self,
                 request: rpc::Request,
-            ) -> rpc::BoxFuture<'a, Result<rpc::RawJson, rpc::Error>> {
-                self.0.request(request)
+            ) -> Result<rpc::RawJson, rpc::Error>  {
+                self.0.request(request).await
             }
 
-            fn batch<'a>(
-                &'a self,
+            async fn batch(
+                &self,
                 batch: rpc::Batch,
-            ) -> rpc::BoxFuture<'a, Result<Vec<rpc::Answer>, rpc::Error>> {
-                self.0.batch(batch)
+            ) -> Result<Vec<rpc::Answer>, rpc::Error>  {
+                self.0.batch(batch).await
             }
 
-            fn broadcast<'a>(
-                &'a self,
+            async fn broadcast(
+                &self,
                 request: rpc::Request,
-            ) -> rpc::BoxFuture<'a, Result<(), rpc::Error>> {
-                self.0.broadcast(request)
+            ) -> Result<(), rpc::Error>  {
+                self.0.broadcast(request).await
             }
         }
     )+};
@@ -192,37 +192,37 @@ impl Unasked {
     pub const CHAIN_ID: &str = "unasked";
 }
 
+#[async_trait::async_trait]
 impl InfoClient for Unasked {
     fn new(node: Arc<dyn rpc::Client>) -> Self {
         Self(node)
     }
 
-    fn tip(&self) -> Future<'_, error::Result<u64>> {
-        Box::pin(async { Ok(0) })
+    async fn tip(&self) -> error::Result<u64> {
+        Ok(0)
     }
 
-    fn info(&self) -> Future<'_, error::Result<NodeInfo>> {
+    async fn info(&self) -> error::Result<NodeInfo> {
         let info = NodeInfo {
             chain_id: Self::CHAIN_ID.to_owned(),
             tip: 0,
         };
-        Box::pin(async move { Ok(info) })
+        Ok(info)
     }
 }
 
+#[async_trait::async_trait]
 impl InfoClient for TipInfo {
     fn new(node: Arc<dyn rpc::Client>) -> Self {
         Self(node)
     }
 
-    fn tip(&self) -> Future<'_, error::Result<u64>> {
-        Box::pin(async move {
-            let raw = self.0.request(rpc::Request::new("tip", json!([]))).await?;
-            Ok(raw.deserialize()?)
-        })
+    async fn tip(&self) -> error::Result<u64> {
+        let raw = self.0.request(rpc::Request::new("tip", json!([]))).await?;
+        Ok(raw.deserialize()?)
     }
 
-    fn info(&self) -> Future<'_, error::Result<NodeInfo>> {
-        Box::pin(async { Err(error::Error::unimplemented("TipInfo tells only its tip")) })
+    async fn info(&self) -> error::Result<NodeInfo> {
+        Err(error::Error::unimplemented("TipInfo tells only its tip"))
     }
 }

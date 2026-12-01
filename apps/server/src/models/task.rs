@@ -24,6 +24,16 @@ pub(crate) struct Task {
     pub(crate) state: Option<String>,
 }
 
+/// Which jobs a page reads: each part narrows it when given.
+pub(crate) struct Filter<'a> {
+    /// The network its input names.
+    pub(crate) network: Option<&'a base::Network>,
+    /// Its kind.
+    pub(crate) kind: Option<&'a str>,
+    /// Its stored status; absent: every status but idle.
+    pub(crate) status: Option<i32>,
+}
+
 /// `status` as stored.
 pub(crate) const fn status(status: Status) -> i32 {
     match status {
@@ -106,7 +116,7 @@ pub(crate) mod db {
     };
     use dsql::{Conn, Page, prelude::RunQueryDsl};
 
-    use super::Task;
+    use super::{Filter, Task};
     use crate::models::schema::q;
 
     /// Inserts `task` stamped `now`; its id, the next place in line.
@@ -118,12 +128,12 @@ pub(crate) mod db {
             .await
     }
 
-    /// The unfinished job of `kind` on `topic`, if any.
-    pub(crate) async fn find_unfinished(
+    /// The unfinished job of `kind` on `topic`; not found when none.
+    pub(crate) async fn get_unfinished(
         conn: &mut Conn,
         kind: &str,
         topic: &str,
-    ) -> QueryResult<Option<i64>> {
+    ) -> QueryResult<i64> {
         q::table
             .filter(q::kind.eq(kind))
             .filter(q::topic.eq(topic))
@@ -131,7 +141,6 @@ pub(crate) mod db {
             .select(q::id)
             .first(conn)
             .await
-            .optional()
     }
 
     /// Writes `task` on job `id`, stamped `now`, only while it runs the claim
@@ -258,17 +267,14 @@ pub(crate) mod db {
         Ok(leased)
     }
 
-    /// The job `id`, if any, with its id, `created_at` and `updated_at`.
-    pub(crate) async fn find_by_id(
-        conn: &mut Conn,
-        id: i64,
-    ) -> QueryResult<Option<(i64, Task, i64, i64)>> {
+    /// The job `id` with its id, `created_at` and `updated_at`; not found
+    /// unless kept.
+    pub(crate) async fn get_by_id(conn: &mut Conn, id: i64) -> QueryResult<(i64, Task, i64, i64)> {
         q::table
             .find(id)
             .select((q::id, Task::as_select(), q::created_at, q::updated_at))
             .first(conn)
             .await
-            .optional()
     }
 
     /// Deletes every job of one of `kinds` that succeeded, was idle or was
@@ -318,22 +324,19 @@ pub(crate) mod db {
             .await
     }
 
-    /// At most `page.limit` jobs last written, latest first, of `network`,
-    /// `kind` and `status` when given (absent: every status but idle), each
-    /// with its id, `created_at` and `updated_at`; by (`updated_at`, `id`),
-    /// after `page.after` in that order when given.
+    /// At most `page.limit` jobs last written, latest first, that `filter`
+    /// picks, each with its id, `created_at` and `updated_at`; by
+    /// (`updated_at`, `id`), after `page.after` in that order when given.
     /// A job's network is its input's `chain` and `network`, which every job
     /// kind's input carries.
     pub(crate) async fn find_page(
         conn: &mut Conn,
-        network: Option<&base::Network>,
-        kind: Option<&str>,
-        status: Option<i32>,
+        filter: &Filter<'_>,
         page: Page<(i64, i64)>,
     ) -> QueryResult<Vec<(i64, Task, i64, i64)>> {
         use diesel::dsl::sql;
         let mut query = q::table.into_boxed();
-        if let Some(network) = network {
+        if let Some(network) = filter.network {
             query = query
                 .filter(
                     sql::<Bool>("json_extract(input, '$.chain') = ")
@@ -344,10 +347,10 @@ pub(crate) mod db {
                         .bind::<Text, _>(network.name.clone()),
                 );
         }
-        if let Some(kind) = kind {
+        if let Some(kind) = filter.kind {
             query = query.filter(q::kind.eq(kind));
         }
-        query = match status {
+        query = match filter.status {
             Some(status) => query.filter(q::status.eq(status)),
             None => query.filter(q::status.ne(super::status(tasks::Status::Idle))),
         };
