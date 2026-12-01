@@ -83,12 +83,12 @@ Open <http://localhost:5173/>.
 ## Roadmap
 
 - [ ] Website and docs & improve UX
-- [ ] Decouple API from workers and allow multiple workers 
+- [ ] Decouple API from workers and allow multiple workers
+- [ ] Introduce hashpay and payment forms 
 - [ ] Build frameworks specific extensions (Shopify, WooCommernce, Next.js)
 - [ ] Introduce postgres
 - [ ] Introduce organizations
 - [ ] Introduce high-performance node proxy
 - [ ] Cloud version
-- [ ] Introduce hashpay and payment forms
 - [ ] Introduce atomic swaps
 - [ ] Onramp integrations
