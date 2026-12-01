@@ -31,24 +31,21 @@ impl<'c> Sqlite<'c> {
 }
 
 impl Store for Sqlite<'_> {
-    fn select<'a>(&'a mut self, selector: &'a Selector) -> Future<'a, anyhow::Result<Vec<Index>>> {
-        Box::pin(wallet_index::db::select(
-            self.conn,
-            &self.network,
-            selector,
-            self.confirmed,
-        ))
+    fn select<'a>(&'a mut self, selector: &'a Selector) -> Future<'a, ::error::Result<Vec<Index>>> {
+        Box::pin(async move {
+            let selected =
+                wallet_index::db::select(self.conn, &self.network, selector, self.confirmed);
+            selected.await
+        })
     }
 
     fn find<'a>(
         &'a mut self,
         wanted: &'a [(Address, Asset)],
-    ) -> Future<'a, anyhow::Result<Vec<Index>>> {
-        Box::pin(wallet_index::db::find(
-            self.conn,
-            &self.network,
-            wanted,
-            self.confirmed,
-        ))
+    ) -> Future<'a, ::error::Result<Vec<Index>>> {
+        Box::pin(async move {
+            let found = wallet_index::db::find(self.conn, &self.network, wanted, self.confirmed);
+            found.await
+        })
     }
 }

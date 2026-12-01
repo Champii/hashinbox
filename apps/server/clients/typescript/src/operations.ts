@@ -62,7 +62,6 @@ import type {
   TriggerDefinition,
   TriggerList,
   TriggerRunList,
-  TwoFactorCode,
   TwoFactorStarted,
   UpdateOwnUserRequest,
   UpdateUserRequest,
@@ -408,7 +407,7 @@ export type SessionCreateResponse = IssuedSession;
 /**
  * Log in, or sign a key's session. `POST /v1/session`
  *
- * With `email` and `password` or `passphrase` (the recovery passphrase, any user's email; and `totp` once two-factor is on) and no `Authorization`: a session of the user, its scopes or fewer, its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code answers the same 401; the rest right without the code answers 401 `totp_required`. With `Authorization: Bearer his/…`: a session of the key, signed here, for a caller that cannot sign (`sub`, `scopes` covered by the key's).
+ * With `email` and `password` or `passphrase` (the recovery passphrase, any user's email; and the 6-digit code as header `X-Totp` once two-factor is on) and no `Authorization`: a session of the user, its scopes or fewer, its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used already) answers the same 401 `wrong_credentials`; the rest right without `X-Totp` answers 401 `totp_required`. With `Authorization: Bearer his/…`: a session of the key, signed here, for a caller that cannot sign (`sub`, `scopes` covered by the key's).
  */
 export function sessionCreate(
   client: Client,
@@ -496,9 +495,7 @@ export const twoFactorConfirmOperation: Operation = {
 };
 
 /** The input of `twoFactorConfirm`. */
-export interface TwoFactorConfirmRequest {
-  body: TwoFactorCode;
-}
+export type TwoFactorConfirmRequest = Record<string, never>;
 
 /** The output of `twoFactorConfirm`. */
 export type TwoFactorConfirmResponse = void;
@@ -506,11 +503,11 @@ export type TwoFactorConfirmResponse = void;
 /**
  * Confirm two-factor. `POST /v1/user/2fa/confirm`
  *
- * Its first valid code turns two-factor on: a login needs a code from now.
+ * Its first valid code, the 6 digits the authenticator app shows as header `X-Totp`, turns two-factor on: a login needs a code from now. No `X-Totp` answers 401 `totp_required`; a wrong code, or one used already, 401 `wrong_credentials`.
  */
 export function twoFactorConfirm(
   client: Client,
-  request: TwoFactorConfirmRequest,
+  request: TwoFactorConfirmRequest = {},
   signal?: AbortSignal,
 ): Promise<TwoFactorConfirmResponse> {
   return client.send<TwoFactorConfirmResponse>(
@@ -560,9 +557,7 @@ export const twoFactorStopOperation: Operation = {
 };
 
 /** The input of `twoFactorStop`. */
-export interface TwoFactorStopRequest {
-  body: TwoFactorCode;
-}
+export type TwoFactorStopRequest = Record<string, never>;
 
 /** The output of `twoFactorStop`. */
 export type TwoFactorStopResponse = void;
@@ -570,11 +565,11 @@ export type TwoFactorStopResponse = void;
 /**
  * Turn two-factor off. `DELETE /v1/user/2fa`
  *
- * Needs a valid code; logs the user out everywhere.
+ * Needs a valid code as header `X-Totp`; logs the user out everywhere. No `X-Totp` answers 401 `totp_required`; a wrong code, or one used already, 401 `wrong_credentials`.
  */
 export function twoFactorStop(
   client: Client,
-  request: TwoFactorStopRequest,
+  request: TwoFactorStopRequest = {},
   signal?: AbortSignal,
 ): Promise<TwoFactorStopResponse> {
   return client.send<TwoFactorStopResponse>(
@@ -1002,7 +997,7 @@ export function logsStream(
   request: LogsStreamRequest = {},
   signal?: AbortSignal,
 ): EventStream<RawEvent> {
-  return streamer.open<RawEvent>(logsStreamOperation, request, signal);
+  return streamer.stream<RawEvent>(logsStreamOperation, request, signal);
 }
 
 /** `GET /v1/markets/{name}/candles`. */

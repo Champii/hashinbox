@@ -9,9 +9,9 @@ use ::rpc::{Client as _, Endpoint, Node, Request};
 use alloy_consensus::{SignableTransaction as _, TxEip1559, TxEnvelope};
 use alloy_eips::Encodable2718 as _;
 use alloy_primitives::{Bytes, Signature, TxKind, U256, hex, keccak256};
-use anyhow::{Context as _, anyhow};
 use base::testing::Recording;
 use crypto::{PrivateKey as _, SecretBytes};
+use error::{Context as _, Error, Kind, Wrap as _};
 use serde_json::{Value, json};
 
 use super::{PLACEHOLDER, TOKEN, TRANSFER};
@@ -33,21 +33,23 @@ struct Recorder {
 
 impl Recorder {
     /// Asks `method` and returns the whole reply.
-    async fn ask(&self, method: &str, params: Value) -> anyhow::Result<Recording> {
+    async fn ask(&self, method: &str, params: Value) -> error::Result<Recording> {
         let reply = self
             .node
             .request(Request::new(method, params.clone()))
             .await;
         let (result, error) = match reply {
             Ok(raw) => (Some(raw.deserialize::<Value>()?), None),
-            Err(::rpc::Error::Remote(failure)) => {
+            Err(error) => {
+                let ::rpc::Error::Remote(failure) = error else {
+                    return Err(error).with_context(|| method.to_owned());
+                };
                 let mut error = json!({"code": failure.code, "message": failure.message});
-                if let Some(data) = failure.data {
+                if let Some(data) = &failure.data {
                     error["data"] = data.deserialize()?;
                 }
                 (None, Some(error))
             }
-            Err(error) => return Err(error).with_context(|| method.to_owned()),
         };
         Ok(Recording {
             provider: self.provider.clone(),
@@ -61,23 +63,23 @@ impl Recorder {
     }
 
     /// Asks and writes `name`.json.
-    async fn keep(&self, name: &str, method: &str, params: Value) -> anyhow::Result<Recording> {
+    async fn keep(&self, name: &str, method: &str, params: Value) -> error::Result<Recording> {
         let recording = self.ask(method, params).await?;
         self.write(name, &recording)?;
         Ok(recording)
     }
 
-    fn write(&self, name: &str, recording: &Recording) -> anyhow::Result<()> {
-        let text = serde_json::to_string_pretty(recording)? + "\n";
-        std::fs::write(self.directory.join(format!("{name}.json")), text)?;
+    fn write(&self, name: &str, recording: &Recording) -> error::Result<()> {
+        let text = serde_json::to_string_pretty(recording).wrap(Kind::Internal)? + "\n";
+        std::fs::write(self.directory.join(format!("{name}.json")), text).wrap(Kind::Internal)?;
         Ok(())
     }
 
-    async fn result(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+    async fn result(&self, method: &str, params: Value) -> error::Result<Value> {
         let recording = self.ask(method, params).await?;
         recording
             .result
-            .ok_or_else(|| anyhow!("{method}: {:?}", recording.error))
+            .ok_or_else(|| Error::internal(format!("{method}: {:?}", recording.error)))
     }
 }
 
@@ -86,7 +88,7 @@ impl Recorder {
 /// # Errors
 ///
 /// A node failure, or no recent block with an ether and a token transfer.
-pub async fn record(url: &str, directory: &Path) -> anyhow::Result<()> {
+pub async fn record(url: &str, directory: &Path) -> error::Result<()> {
     let endpoint = Endpoint::new(url);
     let provider = endpoint
         .parse()
@@ -110,7 +112,8 @@ pub async fn record(url: &str, directory: &Path) -> anyhow::Result<()> {
             .unwrap_or("0x0")
             .trim_start_matches("0x"),
         16,
-    )?;
+    )
+    .wrap(Kind::Internal)?;
     let (height, native, token, holder) = find(&recorder, tip).await?;
     let hashes = [native["hash"].clone(), token["hash"].clone()];
     let at = format!("{height:#x}");
@@ -290,7 +293,7 @@ pub async fn record(url: &str, directory: &Path) -> anyhow::Result<()> {
 /// A recent block (below `tip`) with an EIP-1559 ether transfer and an
 /// EIP-1559 token transfer: its height, both transaction objects, and the
 /// token's recipient (a holder).
-async fn find(recorder: &Recorder, tip: u64) -> anyhow::Result<(u64, Value, Value, String)> {
+async fn find(recorder: &Recorder, tip: u64) -> error::Result<(u64, Value, Value, String)> {
     let filter = json!([{
         "fromBlock": format!("{:#x}", tip - 400), "toBlock": format!("{:#x}", tip - 20),
         "address": TOKEN, "topics": [TRANSFER],
@@ -298,7 +301,7 @@ async fn find(recorder: &Recorder, tip: u64) -> anyhow::Result<(u64, Value, Valu
     let logs = recorder.result("eth_getLogs", filter).await?;
     let logs = logs.as_array().cloned().unwrap_or_default();
     for log in logs.iter().rev().take(20) {
-        let height = u64::try_from(quantity(&log["blockNumber"])?)?;
+        let height = u64::try_from(quantity(&log["blockNumber"])?).wrap(Kind::Internal)?;
         let block = recorder
             .result(
                 "eth_getBlockByNumber",
@@ -325,7 +328,9 @@ async fn find(recorder: &Recorder, tip: u64) -> anyhow::Result<(u64, Value, Valu
         let holder = format!("0x{}", &log["topics"][2].as_str().unwrap_or_default()[26..]);
         return Ok((height, native.clone(), token.clone(), holder));
     }
-    Err(anyhow!("no recent block has an ether and a token transfer"))
+    Err(Error::not_found(
+        "no recent block has an ether and a token transfer",
+    ))
 }
 
 /// Keeps what `keep` leaves of a block recording's transactions, and two
@@ -342,13 +347,13 @@ fn trim(recording: &mut Recording, keep: impl FnOnce(&mut Vec<Value>)) {
     }
 }
 
-fn quantity(value: &Value) -> anyhow::Result<u128> {
+fn quantity(value: &Value) -> error::Result<u128> {
     let text = value.as_str().context("a quantity")?;
-    Ok(u128::from_str_radix(text.trim_start_matches("0x"), 16)?)
+    u128::from_str_radix(text.trim_start_matches("0x"), 16).wrap(Kind::Internal)
 }
 
 /// The key every refusal is signed with: fixed, and holding nothing.
-fn throwaway() -> anyhow::Result<KeyPair> {
+fn throwaway() -> error::Result<KeyPair> {
     let secret = keccak256(b"payment-sdk recordings: a key that holds nothing");
     KeyPair::import(
         &SecretBytes::new(secret.as_slice()),
@@ -357,7 +362,7 @@ fn throwaway() -> anyhow::Result<KeyPair> {
 }
 
 /// One wei to the placeholder, nonce 0, signed for `chain_id`.
-fn sign(key: &KeyPair, chain_id: u64, max_fee: u128, tip: u128) -> anyhow::Result<Vec<u8>> {
+fn sign(key: &KeyPair, chain_id: u64, max_fee: u128, tip: u128) -> error::Result<Vec<u8>> {
     let native = TxEip1559 {
         chain_id,
         nonce: 0,
@@ -370,7 +375,8 @@ fn sign(key: &KeyPair, chain_id: u64, max_fee: u128, tip: u128) -> anyhow::Resul
         ..TxEip1559::default()
     };
     let signature = key.key.sign(&native.signature_hash().0)?;
-    let signature = Signature::try_from(signature.as_slice()).map_err(|_| anyhow!("signature"))?;
+    let signature =
+        Signature::try_from(signature.as_slice()).map_err(|_| Error::internal("signature"))?;
     Ok(TxEnvelope::from(native.into_signed(signature)).encoded_2718())
 }
 

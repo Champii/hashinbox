@@ -178,7 +178,7 @@ pub struct CreateKeyRequest {
 }
 
 /// `POST /v1/session` body: `email` and `password` or `passphrase` (and
-/// `totp`) log in; with `Authorization: Bearer his/…`, the key's session,
+/// the `X-Totp` header) log in; with `Authorization: Bearer his/…`, the key's session,
 /// for `sub`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CreateSessionRequest {
@@ -201,10 +201,7 @@ pub struct CreateSessionRequest {
     /// nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub: Option<String>,
-    /// A login: the 6-digit two-factor code, when it is on.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub totp: Option<String>,
-    /// Seconds it lasts, 1 to 86400; 43200 when absent.
+    /// Seconds it lasts, 1 or more; 43200 when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl: Option<i64>,
 }
@@ -288,19 +285,29 @@ pub struct CreatedUser {
     pub user: User,
 }
 
-/// A failure: its kind, its message, and what a client acts on. The body of
-/// every error response.
+/// What a client needs past the reason: the fields that failed their check
+/// and string metadata (`{"scope": "…"}`). Each part is absent when empty.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Details {
+    /// The input fields that failed their check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<Field>>,
+    /// Metadata of the reason, as strings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<BTreeMap<String, String>>,
+}
+
+/// A failure: its kind, its message, what a client acts on, and its cause.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Error {
-    /// What kind of failure: the response's status follows from it.
+    /// The fields that failed and the reason's metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Details>,
+    /// What kind of failure.
     pub kind: Kind,
     /// What went wrong, for people.
     pub message: String,
-    /// Details of the reason, as strings: `{"scope": "…"}`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<BTreeMap<String, String>>,
-    /// A fixed machine string a client acts on: `wrong_credentials`,
-    /// `totp_required`, `session_expired`, `missing_scope`.
+    /// A fixed machine string a client acts on: `totp_required`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -339,6 +346,15 @@ impl fmt::Display for FeeLevel {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         out.write_str(self.as_str())
     }
+}
+
+/// One input field that failed its check.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Field {
+    /// The field's path in the input: `email`, `outputs.0.amount`.
+    pub field: String,
+    /// What is wrong with it, for people.
+    pub message: String,
 }
 
 /// Whether an index is scanned.
@@ -521,50 +537,67 @@ pub struct KeyList {
     pub next_cursor: Option<String>,
 }
 
-/// What kind of failure an [`Error`] is: gRPC's status codes, each one
-/// HTTP status.
+/// What kind of failure an [`Error`] is: gRPC's status codes but `OK`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Kind {
+    #[serde(rename = "cancelled")]
+    Cancelled,
+    #[serde(rename = "unknown")]
+    Unknown,
     #[serde(rename = "invalid_argument")]
     InvalidArgument,
-    #[serde(rename = "failed_precondition")]
-    FailedPrecondition,
-    #[serde(rename = "already_exists")]
-    AlreadyExists,
+    #[serde(rename = "deadline_exceeded")]
+    DeadlineExceeded,
     #[serde(rename = "not_found")]
     NotFound,
-    #[serde(rename = "unauthenticated")]
-    Unauthenticated,
+    #[serde(rename = "already_exists")]
+    AlreadyExists,
     #[serde(rename = "permission_denied")]
     PermissionDenied,
     #[serde(rename = "resource_exhausted")]
     ResourceExhausted,
-    #[serde(rename = "deadline_exceeded")]
-    DeadlineExceeded,
-    #[serde(rename = "unavailable")]
-    Unavailable,
+    #[serde(rename = "failed_precondition")]
+    FailedPrecondition,
+    #[serde(rename = "aborted")]
+    Aborted,
+    #[serde(rename = "out_of_range")]
+    OutOfRange,
+    #[serde(rename = "unimplemented")]
+    Unimplemented,
     #[serde(rename = "internal")]
     Internal,
+    #[serde(rename = "unavailable")]
+    Unavailable,
+    #[serde(rename = "data_loss")]
+    DataLoss,
+    #[serde(rename = "unauthenticated")]
+    Unauthenticated,
     /// A value this client does not know.
     #[serde(untagged)]
-    Unknown(String),
+    Other(String),
 }
 
 impl Kind {
     /// Its value on the wire.
     pub fn as_str(&self) -> &str {
         match self {
+            Self::Cancelled => "cancelled",
+            Self::Unknown => "unknown",
             Self::InvalidArgument => "invalid_argument",
-            Self::FailedPrecondition => "failed_precondition",
-            Self::AlreadyExists => "already_exists",
+            Self::DeadlineExceeded => "deadline_exceeded",
             Self::NotFound => "not_found",
-            Self::Unauthenticated => "unauthenticated",
+            Self::AlreadyExists => "already_exists",
             Self::PermissionDenied => "permission_denied",
             Self::ResourceExhausted => "resource_exhausted",
-            Self::DeadlineExceeded => "deadline_exceeded",
-            Self::Unavailable => "unavailable",
+            Self::FailedPrecondition => "failed_precondition",
+            Self::Aborted => "aborted",
+            Self::OutOfRange => "out_of_range",
+            Self::Unimplemented => "unimplemented",
             Self::Internal => "internal",
-            Self::Unknown(value) => value,
+            Self::Unavailable => "unavailable",
+            Self::DataLoss => "data_loss",
+            Self::Unauthenticated => "unauthenticated",
+            Self::Other(value) => value,
         }
     }
 }
@@ -1652,13 +1685,6 @@ pub struct TwoFactor {
     pub confirmed_at: Option<i64>,
     /// Unix ms it was started.
     pub created_at: i64,
-}
-
-/// A two-factor code.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TwoFactorCode {
-    /// The 6 digits the authenticator app shows.
-    pub code: String,
 }
 
 /// `POST /v1/user/2fa`.

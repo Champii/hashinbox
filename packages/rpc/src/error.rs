@@ -1,43 +1,33 @@
-//! Why a call returned no result, and the one retry and rate-limit policy.
+//! Why a call returned no result: an [`Error`], built where it failed; and
+//! the one retry and rate-limit policy, read from it.
 
-use std::{error::Error as StdError, fmt};
+use std::fmt;
+
+use error::Kind;
 
 use crate::RawJson;
 
-/// Why a call returned no result.
+/// Why a call returned no result. Each message is for people and never
+/// names an endpoint's URL.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
+    /// The HTTP execution timed out (retryable).
+    Timeout(String),
+    /// No endpoint could be reached (retryable).
+    Unreachable(String),
+    /// The endpoint answered with a non-success HTTP status (429, 502, 503
+    /// and 504 retryable).
+    HttpStatus(u16, String),
+    /// A response exceeded the endpoint's `rpc.max_response_bytes`.
+    TooLarge(String),
+    /// The response is not valid JSON-RPC, or not the requested type.
+    InvalidResponse(String),
+    /// Refused before sending (params, an empty batch).
+    InvalidRequest(String),
+    /// An [`crate::Endpoint`] (its URL or a setting) or a route is invalid.
+    InvalidConfiguration(String),
     /// The node answered with a JSON-RPC error object.
     Remote(Failure),
-    /// No answer to interpret: configuration, a local request check, a
-    /// timeout, an unreachable node, an HTTP status, an oversized or invalid
-    /// body.
-    Transport {
-        /// What went wrong, for callers to branch on.
-        kind: ErrorKind,
-        /// Human-readable context; never contains endpoint URLs.
-        message: String,
-    },
-}
-
-/// Classification of a [`Error::Transport`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ErrorKind {
-    /// An [`crate::Endpoint`] — its URL or a setting — or a composition (a
-    /// route) is invalid.
-    InvalidConfiguration,
-    /// The request was rejected locally before sending (params, empty batch).
-    InvalidRequest,
-    /// The HTTP execution timed out (retryable).
-    Timeout,
-    /// No endpoint could be reached (retryable).
-    Unavailable,
-    /// The endpoint answered with a non-success HTTP status (429/502/503/504 retryable).
-    HttpStatus(u16),
-    /// A response exceeded the endpoint's `rpc.max_response_bytes`.
-    ResponseTooLarge,
-    /// The response is not valid JSON-RPC or does not decode into the requested type.
-    InvalidResponse,
 }
 
 /// A JSON-RPC error object returned by the server for one call.
@@ -53,36 +43,17 @@ pub struct Failure {
 }
 
 impl Error {
-    pub(crate) fn transport(kind: ErrorKind, message: impl Into<String>) -> Self {
-        Self::Transport {
-            kind,
-            message: message.into(),
-        }
-    }
-
-    /// The transport kind; `None` for an error object.
-    #[must_use]
-    pub const fn kind(&self) -> Option<ErrorKind> {
-        match self {
-            Self::Transport { kind, .. } => Some(*kind),
-            Self::Remote(_) => None,
-        }
-    }
-
     /// Whether repeating the request may succeed: a timeout, an unreachable
-    /// node, HTTP 429/502/503/504, or a rate limit ([`Self::is_rate_limited`]).
-    /// Any other error object is the node's answer, so repeating it repeats
-    /// the answer.
+    /// node, HTTP 429/502/503/504, or a rate limit
+    /// ([`Self::is_rate_limited`]). Any other error object is the node's
+    /// answer, so repeating it repeats the answer.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Transport { kind, .. } => matches!(
-                kind,
-                ErrorKind::Timeout
-                    | ErrorKind::Unavailable
-                    | ErrorKind::HttpStatus(429 | 502 | 503 | 504)
-            ),
+            Self::Timeout(_) | Self::Unreachable(_) => true,
+            Self::HttpStatus(status, _) => matches!(status, 429 | 502 | 503 | 504),
             Self::Remote(failure) => failure.is_rate_limited(),
+            _ => false,
         }
     }
 
@@ -91,8 +62,9 @@ impl Error {
     #[must_use]
     pub fn is_rate_limited(&self) -> bool {
         match self {
-            Self::Transport { kind, .. } => *kind == ErrorKind::HttpStatus(429),
+            Self::HttpStatus(status, _) => *status == 429,
             Self::Remote(failure) => failure.is_rate_limited(),
+            _ => false,
         }
     }
 
@@ -106,96 +78,71 @@ impl Error {
     /// Whether the work was refused before sending, so no node was asked.
     #[must_use]
     pub const fn is_local(&self) -> bool {
-        matches!(
-            self,
-            Self::Transport {
-                kind: ErrorKind::InvalidRequest,
-                ..
-            }
-        )
+        matches!(self, Self::InvalidRequest(_))
     }
 
-    /// A short name for logs: `timeout`, `connect`, `http_429`,
-    /// `too_large`, `invalid_response`, `invalid_request`,
-    /// `invalid_configuration`, or `rpc_{code}` for an error
-    /// object.
+    /// A short name for logs: `timeout`, `connect`, `http_429`, `too_large`,
+    /// `invalid_response`, `invalid_request`, `invalid_configuration`, or
+    /// `rpc_{code}` for an error object.
     #[must_use]
     pub fn label(&self) -> String {
-        let kind = match self {
+        let name = match self {
             Self::Remote(failure) => return format!("rpc_{}", failure.code),
-            Self::Transport { kind, .. } => kind,
-        };
-        let name = match kind {
-            ErrorKind::HttpStatus(status) => return format!("http_{status}"),
-            ErrorKind::InvalidConfiguration => "invalid_configuration",
-            ErrorKind::InvalidRequest => "invalid_request",
-            ErrorKind::Timeout => "timeout",
-            ErrorKind::Unavailable => "connect",
-            ErrorKind::ResponseTooLarge => "too_large",
-            ErrorKind::InvalidResponse => "invalid_response",
+            Self::HttpStatus(status, _) => return format!("http_{status}"),
+            Self::Timeout(_) => "timeout",
+            Self::Unreachable(_) => "connect",
+            Self::TooLarge(_) => "too_large",
+            Self::InvalidResponse(_) => "invalid_response",
+            Self::InvalidRequest(_) => "invalid_request",
+            Self::InvalidConfiguration(_) => "invalid_configuration",
         };
         name.to_owned()
     }
 
-    /// This error as one nonzero number, for lock-free counters: the kind's
-    /// [`ErrorKind::code`], or [`REMOTE`] plus the error object's code.
+    /// This error as one nonzero number, for lock-free counters: [`REMOTE`]
+    /// plus an error object's code, [`HTTP`] plus a status, else its own.
     pub(crate) fn code(&self) -> u64 {
         match self {
-            Self::Transport { kind, .. } => kind.code(),
+            Self::InvalidConfiguration(_) => 1,
+            Self::InvalidRequest(_) => 2,
+            Self::Timeout(_) => 3,
+            Self::Unreachable(_) => 4,
+            Self::TooLarge(_) => 5,
+            Self::InvalidResponse(_) => 6,
+            Self::HttpStatus(status, _) => HTTP | u64::from(*status),
             Self::Remote(failure) => REMOTE | u64::from(failure.code as u32),
         }
     }
 
-    /// What a [`Self::code`] says, with no message from the node; `None` for
-    /// zero or a code no error has.
+    /// What a [`Self::code`] says, with no message from the node; `None`
+    /// for zero or a code no error has.
     pub(crate) fn describe(code: u64) -> Option<String> {
         if code & REMOTE != 0 {
             let code = code as u32 as i32;
             return Some(format!("JSON-RPC call failed with code {code}"));
         }
-        ErrorKind::from_code(code).map(|kind| kind.to_string())
+        if code & !0xFFFF == HTTP {
+            let status = code as u16;
+            return Some(format!("JSON-RPC endpoint returned HTTP {status}"));
+        }
+        let text = match code {
+            1 => "JSON-RPC endpoint configuration is invalid",
+            2 => "JSON-RPC request is invalid",
+            3 => "JSON-RPC request timed out",
+            4 => "JSON-RPC transport is unavailable",
+            5 => "JSON-RPC response exceeded its configured limit",
+            6 => "JSON-RPC endpoint returned an invalid response",
+            _ => return None,
+        };
+        Some(text.to_owned())
     }
 }
 
 /// The bit of an [`Error::code`] that marks an error object's code.
 const REMOTE: u64 = 1 << 32;
 
-/// The bit of an [`ErrorKind::code`] that marks an HTTP status, in its low 16 bits.
+/// The bit of an [`Error::code`] that marks an HTTP status, in its low 16 bits.
 const HTTP: u64 = 1 << 16;
-
-/// Each kind's code but [`ErrorKind::HttpStatus`], which is `HTTP | status`.
-const CODES: [(ErrorKind, u64); 6] = [
-    (ErrorKind::InvalidConfiguration, 1),
-    (ErrorKind::InvalidRequest, 2),
-    (ErrorKind::Timeout, 3),
-    (ErrorKind::Unavailable, 4),
-    (ErrorKind::ResponseTooLarge, 5),
-    (ErrorKind::InvalidResponse, 6),
-];
-
-impl ErrorKind {
-    /// This kind as a number, by [`CODES`].
-    fn code(self) -> u64 {
-        if let Self::HttpStatus(status) = self {
-            return HTTP | u64::from(status);
-        }
-        CODES
-            .iter()
-            .find(|(kind, _)| *kind == self)
-            .map_or(0, |(_, code)| *code)
-    }
-
-    /// The kind a [`Self::code`] was made from.
-    fn from_code(code: u64) -> Option<Self> {
-        if code & !0xFFFF == HTTP {
-            return Some(Self::HttpStatus(code as u16));
-        }
-        CODES
-            .iter()
-            .find(|(_, known)| *known == code)
-            .map(|(kind, _)| *kind)
-    }
-}
 
 impl From<Failure> for Error {
     fn from(failure: Failure) -> Self {
@@ -203,36 +150,67 @@ impl From<Failure> for Error {
     }
 }
 
-/// A transport error shows its message; an error object its code and the
-/// node's message, truncated, never its data.
+/// Its message; an error object's code and the node's message, cut, never
+/// its data.
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Transport { message, .. } => formatter.write_str(message),
+            Self::Timeout(message)
+            | Self::Unreachable(message)
+            | Self::HttpStatus(_, message)
+            | Self::TooLarge(message)
+            | Self::InvalidResponse(message)
+            | Self::InvalidRequest(message)
+            | Self::InvalidConfiguration(message) => formatter.write_str(message),
             Self::Remote(failure) => fmt::Display::fmt(failure, formatter),
         }
     }
 }
 
-impl StdError for Error {}
+impl std::error::Error for Error {}
 
-/// The classification, without detail.
-impl fmt::Display for ErrorKind {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let text = match self {
-            Self::InvalidConfiguration => "JSON-RPC endpoint configuration is invalid",
-            Self::InvalidRequest => "JSON-RPC request is invalid",
-            Self::Timeout => "JSON-RPC request timed out",
-            Self::Unavailable => "JSON-RPC transport is unavailable",
-            Self::HttpStatus(status) => {
-                return write!(formatter, "JSON-RPC endpoint returned HTTP {status}");
-            }
-            Self::ResponseTooLarge => "JSON-RPC response exceeded its configured limit",
-            Self::InvalidResponse => "JSON-RPC endpoint returned an invalid response",
+/// Timeout deadline exceeded; HTTP 429 resource exhausted, any other status
+/// unavailable (metadata `status`); unreachable, too large, an invalid
+/// response and an error object unavailable (metadata `code`); an invalid
+/// configuration a failed precondition; an invalid request an invalid
+/// argument. The reason is the variant's, in snake case.
+impl error::Classify for Error {
+    fn kind(&self) -> Kind {
+        match self {
+            Self::Timeout(_) => Kind::DeadlineExceeded,
+            Self::HttpStatus(429, _) => Kind::ResourceExhausted,
+            Self::InvalidConfiguration(_) => Kind::FailedPrecondition,
+            Self::InvalidRequest(_) => Kind::InvalidArgument,
+            _ => Kind::Unavailable,
+        }
+    }
+
+    fn reason(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::Timeout(_) => "timeout",
+            Self::Unreachable(_) => "unreachable",
+            Self::HttpStatus(..) => "http_status",
+            Self::TooLarge(_) => "response_too_large",
+            Self::InvalidResponse(_) => "invalid_response",
+            Self::InvalidRequest(_) => "invalid_request",
+            Self::InvalidConfiguration(_) => "invalid_configuration",
+            Self::Remote(_) => "remote",
+        })
+    }
+
+    fn details(&self) -> error::Details {
+        let mut details = error::Details::default();
+        let (key, value) = match self {
+            Self::HttpStatus(status, _) => ("status", status.to_string()),
+            Self::Remote(failure) => ("code", failure.code.to_string()),
+            _ => return details,
         };
-        formatter.write_str(text)
+        details.metadata.insert(key.to_owned(), value);
+        details
     }
 }
+
+impl std::error::Error for Failure {}
 
 /// The most characters of a node's message a [`Failure`] shows.
 const SHOWN: usize = 200;
@@ -298,14 +276,21 @@ impl fmt::Display for Failure {
 
 #[cfg(test)]
 mod tests {
-    use super::{Error, ErrorKind, Failure};
+    use error::Kind;
+
+    use super::{Error, Failure};
 
     fn failure(code: i64, message: &str) -> Error {
-        Error::Remote(Failure {
+        Failure {
             code,
             message: message.to_owned(),
             data: None,
-        })
+        }
+        .into()
+    }
+
+    fn rejected(status: u16) -> Error {
+        Error::HttpStatus(status, "rejected".to_owned())
     }
 
     #[test]
@@ -317,7 +302,6 @@ mod tests {
         ] {
             let error = failure(code, message);
             assert!(error.is_rate_limited() && error.is_retryable(), "{message}");
-            assert_eq!(error.kind(), None);
         }
         for (code, message) in [
             (-32_003, "transaction rejected"),
@@ -331,17 +315,21 @@ mod tests {
                 "{message}"
             );
         }
-        let slow = Error::transport(ErrorKind::HttpStatus(429), "slow down");
+        let slow = rejected(429);
         assert!(slow.is_retryable() && slow.is_rate_limited());
-        let busy = Error::transport(ErrorKind::HttpStatus(503), "busy");
+        let busy = rejected(503);
         assert!(busy.is_retryable() && !busy.is_rate_limited());
     }
 
     #[test]
     fn a_method_the_node_does_not_serve_is_unserved() {
-        let unserved = |code, message| match failure(code, message) {
-            Error::Remote(failure) => failure.is_unserved(),
-            Error::Transport { .. } => unreachable!(),
+        let unserved = |code, message: &str| {
+            Failure {
+                code,
+                message: message.to_owned(),
+                data: None,
+            }
+            .is_unserved()
         };
         assert!(unserved(-32_601, "Method not found"));
         assert!(unserved(
@@ -356,27 +344,21 @@ mod tests {
     }
 
     #[test]
-    fn every_kind_and_remote_code_round_trips() {
-        for kind in [
-            ErrorKind::InvalidConfiguration,
-            ErrorKind::InvalidRequest,
-            ErrorKind::Timeout,
-            ErrorKind::Unavailable,
-            ErrorKind::HttpStatus(429),
-            ErrorKind::HttpStatus(u16::MAX),
-            ErrorKind::ResponseTooLarge,
-            ErrorKind::InvalidResponse,
-        ] {
-            let code = Error::transport(kind, "detail").code();
-            assert_ne!(code, 0);
-            assert_eq!(ErrorKind::from_code(code), Some(kind));
-            assert_eq!(Error::describe(code), Some(kind.to_string()));
-        }
-        for code in [-32_000, -32_601, 0, 1, i64::from(i32::MIN)] {
-            let shown = Error::describe(failure(code, "secret").code());
+    fn every_reason_and_remote_code_round_trips() {
+        let timeout = Error::Timeout("slow".to_owned());
+        assert_eq!(
+            Error::describe(timeout.code()).as_deref(),
+            Some("JSON-RPC request timed out")
+        );
+        assert_eq!(
+            Error::describe(rejected(429).code()).as_deref(),
+            Some("JSON-RPC endpoint returned HTTP 429")
+        );
+        for code_ in [-32_000, -32_601, 0, 1, i64::from(i32::MIN)] {
+            let shown = Error::describe(failure(code_, "secret").code());
             assert_eq!(
                 shown,
-                Some(format!("JSON-RPC call failed with code {code}"))
+                Some(format!("JSON-RPC call failed with code {code_}"))
             );
         }
         assert_eq!(Error::describe(0), None);
@@ -391,5 +373,17 @@ mod tests {
         );
         let long = failure(-32_000, &"x".repeat(500)).to_string();
         assert!(long.ends_with(&format!("{}…", "x".repeat(200))), "{long}");
+    }
+
+    #[test]
+    fn a_remote_failure_is_unavailable_with_its_code() {
+        let remote = error::Error::from(failure(-32_000, "reverted"));
+        assert_eq!(remote.kind, Kind::Unavailable);
+        assert_eq!(remote.reason.as_deref(), Some("remote"));
+        assert_eq!(remote.details.metadata["code"], "-32000");
+        assert!(matches!(remote.find::<Error>(), Some(Error::Remote(_))));
+        let limited = error::Error::from(rejected(429));
+        assert_eq!(limited.kind, Kind::ResourceExhausted);
+        assert_eq!(limited.details.metadata["status"], "429");
     }
 }

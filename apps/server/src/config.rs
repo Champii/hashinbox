@@ -9,7 +9,8 @@ use std::{
     path::{self, PathBuf},
 };
 
-use anyhow::{Context as _, ensure};
+use error::{Context as _, Kind, Wrap as _, bail, ensure};
+
 use tracing::{Level, Metadata, Subscriber, level_filters::LevelFilter};
 use tracing_subscriber::{
     EnvFilter, Layer,
@@ -90,13 +91,14 @@ pub(crate) struct Serve {
 }
 
 /// Parses `TARGET=LEVEL` the way `--log` and `--log-db` take it.
-fn target_level(text: &str) -> Result<(String, LevelFilter), String> {
-    let (target, level) = text
-        .split_once('=')
-        .ok_or_else(|| format!("`{text}` is not TARGET=LEVEL"))?;
+fn target_level(text: &str) -> error::Result<(String, LevelFilter)> {
+    let Some((target, level)) = text.split_once('=') else {
+        bail!(InvalidArgument, "`{text}` is not TARGET=LEVEL");
+    };
     let level = level
         .parse()
-        .map_err(|_| format!("`{level}` is not a log level"))?;
+        .wrap(Kind::InvalidArgument)
+        .context(format_args!("`{level}` is not a log level"))?;
     Ok((target.to_owned(), level))
 }
 
@@ -120,12 +122,14 @@ impl Storage {
     /// # Errors
     ///
     /// When the path is empty or does not resolve.
-    pub(crate) fn path(&self) -> anyhow::Result<PathBuf> {
-        ensure!(
+    pub(crate) fn path(&self) -> error::Result<PathBuf> {
+        error::ensure!(
             !self.db.as_os_str().is_empty(),
+            InvalidArgument,
             "storage path must not be empty"
         );
         path::absolute(&self.db)
+            .wrap(error::Kind::InvalidArgument)
             .context("storage path is not resolvable against the working directory")
     }
 }
@@ -139,11 +143,10 @@ impl Serve {
         let base = env::var("HASHINBOX_UI_API_BASE").unwrap_or_default();
         let base = base.trim().trim_end_matches('/');
         let absolute = base.starts_with("https://") || base.starts_with("http://");
-        if !(base.is_empty() || absolute || base.starts_with('/')) {
-            return Err(
-                "HASHINBOX_UI_API_BASE must be an http(s) URL or a path starting with /".into(),
-            );
-        }
+        ensure!(
+            base.is_empty() || absolute || base.starts_with('/'),
+            "HASHINBOX_UI_API_BASE must be an http(s) URL or a path starting with /"
+        );
         Ok(base.to_owned())
     }
 

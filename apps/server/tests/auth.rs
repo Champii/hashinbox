@@ -14,7 +14,7 @@ use std::sync::Arc;
 use axum::{
     Router,
     body::Body,
-    http::{Method, Request, StatusCode, header::AUTHORIZATION},
+    http::{HeaderMap, Method, Request, StatusCode, header::AUTHORIZATION},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use crypto::totp;
@@ -32,7 +32,8 @@ use crate::{
     api::{self, AppState},
     auth::HASHINBOX,
     models::user_key::KeySecret,
-    models::{Client, Session, user_2fa},
+    models::{Client, Session, session::Amr, user_2fa},
+    usecase::sessions,
 };
 
 /// The routes over the scripted network on a fresh file, no user yet; the
@@ -72,6 +73,19 @@ async fn call(
     token: Option<&str>,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
+    let (status, _, body) = call_totp(router, (method, uri), token, None, body).await;
+    (status, body)
+}
+
+/// `method uri` as [`call`], and `totp` as `X-Totp`: its status, headers
+/// and JSON body.
+async fn call_totp(
+    router: &Router,
+    (method, uri): (Method, &str),
+    token: Option<&str>,
+    totp: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, HeaderMap, Value) {
     let mut request = Request::builder()
         .method(method)
         .uri(uri)
@@ -79,16 +93,19 @@ async fn call(
     if let Some(token) = token {
         request = request.header(AUTHORIZATION, format!("Bearer {token}"));
     }
+    if let Some(totp) = totp {
+        request = request.header("x-totp", totp);
+    }
     let body = body.map_or_else(Body::empty, |body| Body::from(body.to_string()));
     let response = router
         .clone()
         .oneshot(request.body(body).expect("a request"))
         .await
         .expect("a response");
-    let status = response.status();
+    let (status, headers) = (response.status(), response.headers().clone());
     let bytes = response.into_body().collect().await.expect("a body");
     let body = serde_json::from_slice(&bytes.to_bytes()).unwrap_or(Value::Null);
-    (status, body)
+    (status, headers, body)
 }
 
 /// The root user created on `router` (no user yet): its session.
@@ -220,7 +237,10 @@ async fn root_login_keys_pay_form_revocation_and_two_factor() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(denied["kind"], "permission_denied");
     assert_eq!(denied["reason"], "missing_scope");
-    assert_eq!(denied["metadata"]["scope"], "com.hashinbox.networks:read");
+    assert_eq!(
+        denied["details"]["metadata"]["scope"],
+        "com.hashinbox.networks:read"
+    );
 
     // The pay form's token, signed offline by the key's secret (HS256, the
     // `his/…` text as the key): one wallet, read.
@@ -422,15 +442,9 @@ async fn root_login_keys_pay_form_revocation_and_two_factor() {
         .unwrap()
         .expect("a two-factor row");
     let step = now() / totp::STEP;
-    let confirm = json!({"code": totp::code(&row.secret, step)});
-    let (status, _) = call(
-        &router,
-        Method::POST,
-        "/v1/user/2fa/confirm",
-        Some(&session),
-        Some(confirm.clone()),
-    )
-    .await;
+    let confirm = totp::code(&row.secret, step);
+    let confirmed = (Method::POST, "/v1/user/2fa/confirm");
+    let (status, _, _) = call_totp(&router, confirmed, Some(&session), Some(&confirm), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (status, required) = call(
         &router,
@@ -448,15 +462,18 @@ async fn root_login_keys_pay_form_revocation_and_two_factor() {
             &json!("totp_required")
         )
     );
-    let replayed = login(json!({"totp": confirm["code"]}));
-    let (status, replayed) = call(&router, Method::POST, "/v1/session", None, Some(replayed)).await;
+    let at = (Method::POST, "/v1/session");
+    let replayed = Some(login(json!({})));
+    let (status, _, replayed) =
+        call_totp(&router, at.clone(), None, Some(&confirm), replayed).await;
     assert_eq!(
         (status, &replayed),
         (StatusCode::UNAUTHORIZED, &wrong),
         "a code once"
     );
-    let fresh = login(json!({"totp": totp::code(&row.secret, step + 1)}));
-    let (status, _) = call(&router, Method::POST, "/v1/session", None, Some(fresh)).await;
+    let fresh = totp::code(&row.secret, step + 1);
+    let body = Some(login(json!({})));
+    let (status, _, _) = call_totp(&router, at, None, Some(&fresh), body).await;
     assert_eq!(status, StatusCode::CREATED);
 }
 
@@ -660,16 +677,21 @@ async fn the_recovery_passphrase_its_logins_and_a_new_password() {
         .unwrap()
         .expect("a two-factor row");
     let step = now() / totp::STEP;
-    let confirm = Some(json!({"code": totp::code(&row.secret, step)}));
+    let confirm = totp::code(&row.secret, step);
     let confirmed = (Method::POST, "/v1/user/2fa/confirm");
-    expect(&router, confirmed, root, confirm, StatusCode::NO_CONTENT).await;
+    let (status, _, _) = call_totp(&router, confirmed, root, Some(&confirm), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
     let by_words = json!({"email": ROOT_EMAIL, "passphrase": words});
     let required = expect(&router, session, None, Some(by_words.clone()), unauthorized).await;
     assert_eq!(required["reason"], json!("totp_required"));
-    let mut coded = by_words;
-    coded["totp"] = json!(totp::code(&row.secret, step + 1));
-    let (recovered, amr) = session_of(&router, coded).await;
-    assert_eq!(amr, json!(["passphrase", "otp"]));
+    let code = totp::code(&row.secret, step + 1);
+    let at = (Method::POST, "/v1/session");
+    let (status, _, coded) = call_totp(&router, at, None, Some(&code), Some(by_words)).await;
+    assert_eq!(status, StatusCode::CREATED, "{coded}");
+    let recovered = coded["token"].as_str().expect("a token").to_owned();
+    let read = (Method::GET, "/v1/session");
+    let amr = expect(&router, read, Some(&recovered), None, StatusCode::OK).await;
+    assert_eq!(amr["amr"], json!(["passphrase", "otp"]));
 
     // A new password, the current one not asked: every other session ends,
     // the answer is a fresh one.
@@ -770,8 +792,10 @@ async fn every_route_but_the_public_ones_is_guarded() {
         );
         let (status, body) = call(&router, method_of, &uri, Some(&none), None).await;
         if security.is_empty() {
+            // A two-factor change without `X-Totp`: 401 `totp_required`.
+            let coded = body["reason"] == json!("totp_required");
             assert!(
-                ![StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN].contains(&status),
+                coded || ![StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN].contains(&status),
                 "{method} {path}: any session: {status} {body}"
             );
         } else {
@@ -920,7 +944,10 @@ async fn a_network_is_created_with_the_full_networks_scope_only() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["reason"], "missing_scope", "{body}");
-    assert_eq!(body["metadata"]["scope"], "com.hashinbox.networks");
+    assert_eq!(
+        body["details"]["metadata"]["scope"],
+        "com.hashinbox.networks"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -949,5 +976,166 @@ async fn a_session_holds_what_its_scopes_depend_on() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["metadata"]["scope"], "com.hashinbox.wallets");
+    assert_eq!(
+        body["details"]["metadata"]["scope"],
+        "com.hashinbox.wallets"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_is_validated_before_its_user_is_read() {
+    let (router, _db, _directory) = app().await;
+    // No such user and a wrong password: read, it answers 401. An unknown
+    // scope is refused first, by the request's `validate`.
+    let body = json!({
+        "email": "nobody@example.com",
+        "password": "not it",
+        "scopes": {"com.hashinbox": ["nothing:read"]},
+    });
+    let (status, refused) = call(&router, Method::POST, "/v1/session", None, Some(body)).await;
+    assert_eq!(
+        (status, &refused["details"]["fields"][0]["field"]),
+        (StatusCode::BAD_REQUEST, &json!("scopes")),
+        "{refused}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_factor_codes_travel_in_x_totp() {
+    let (router, db, _directory) = app().await;
+    let root_session = root(&router).await;
+    let root = Some(root_session.as_str());
+    expect(
+        &router,
+        (Method::POST, "/v1/user/2fa"),
+        root,
+        None,
+        StatusCode::CREATED,
+    )
+    .await;
+    let user = expect(
+        &router,
+        (Method::GET, "/v1/user"),
+        root,
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    let id = user["user"]["id"].as_str().expect("an id").to_owned();
+    let row = user_2fa::db::find(&mut db.conn().await.unwrap(), &id)
+        .await
+        .unwrap()
+        .expect("a two-factor row");
+    let step = now() / totp::STEP;
+    let code = |step: i64| totp::code(&row.secret, step);
+    let reason = |body: &Value| body["reason"].as_str().unwrap_or_default().to_owned();
+    let unauthorized = StatusCode::UNAUTHORIZED;
+
+    // Each route: no code, a wrong one, the right one.
+    let confirm = (Method::POST, "/v1/user/2fa/confirm");
+    let login_at = (Method::POST, "/v1/session");
+    let stop = (Method::DELETE, "/v1/user/2fa");
+    let cases = [
+        (confirm, root, None, code(step - 1), StatusCode::NO_CONTENT),
+        (
+            login_at,
+            None,
+            Some(login(json!({}))),
+            code(step),
+            StatusCode::CREATED,
+        ),
+        (stop, root, None, code(step + 1), StatusCode::NO_CONTENT),
+    ];
+    for (at, token, body, right, status) in cases {
+        let what = format!("{} {}", at.0, at.1);
+        let (got, _, refused) = call_totp(&router, at.clone(), token, None, body.clone()).await;
+        assert_eq!(
+            (got, reason(&refused)),
+            (unauthorized, "totp_required".into()),
+            "{what}"
+        );
+        let wrong = Some("abcdef");
+        let (got, _, refused) = call_totp(&router, at.clone(), token, wrong, body.clone()).await;
+        let wrong_credentials = "wrong_credentials".into();
+        assert_eq!(
+            (got, reason(&refused)),
+            (unauthorized, wrong_credentials),
+            "{what}"
+        );
+        let (got, _, done) = call_totp(&router, at, token, Some(&right), body).await;
+        assert_eq!(got, status, "{what}: {done}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_session_past_half_its_ttl_is_renewed_in_x_session() {
+    let (router, db, _directory) = app().await;
+    let root_session = root(&router).await;
+    let user = expect(
+        &router,
+        (Method::GET, "/v1/user"),
+        Some(&root_session),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    let id = user["user"]["id"].as_str().expect("an id");
+    let user = crate::models::user::db::find(&mut db.conn().await.unwrap(), id)
+        .await
+        .unwrap()
+        .expect("the user");
+    let issued = |age: i64, amr: Vec<Amr>| {
+        let scopes = user.scopes.clone();
+        sessions::issue_for_user(&user, scopes, 100, amr, now() - age).token
+    };
+    let app = &router;
+    let read = |token: String| async move {
+        let at = (Method::GET, "/v1/session");
+        call_totp(app, at, Some(&token), None, None).await
+    };
+
+    // Past half: renewed, same user, scopes and `amr`, the same length.
+    let old = issued(60, vec![Amr::Pwd, Amr::Otp]);
+    let (status, headers, before) = read(old.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    let renewed = headers["x-session"].to_str().expect("text").to_owned();
+    let (status, headers, after) = read(renewed).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert!(headers.get("x-session").is_none(), "fresh");
+    for field in ["user", "scopes", "amr", "kind"] {
+        assert_eq!(after[field], before[field], "{field}");
+    }
+    let (issued_at, expires_at) = (after["issued_at"].as_i64(), after["expires_at"].as_i64());
+    assert!(issued_at.is_some_and(|at| at >= now() - 1), "{after}");
+    assert_eq!(
+        expires_at.zip(issued_at).map(|(exp, iat)| exp - iat),
+        Some(100)
+    );
+
+    // Not before half, not on a 401.
+    let (_, headers, _) = read(issued(40, vec![Amr::Pwd])).await;
+    assert!(headers.get("x-session").is_none(), "before half");
+    let confirm = (Method::POST, "/v1/user/2fa/confirm");
+    let (status, headers, _) = call_totp(&router, confirm, Some(&old), None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(headers.get("x-session").is_none(), "a 401");
+
+    // Never a key's session, however old.
+    let new_key = json!({"name": "shop", "scopes": packed("com.hashinbox.wallets")});
+    let at = (Method::POST, "/v1/user/keys");
+    let created = expect(
+        &router,
+        at,
+        Some(&root_session),
+        Some(new_key),
+        StatusCode::CREATED,
+    );
+    let created = created.await;
+    let secret = created["secret"].as_str().expect("a secret");
+    let key_id = created["key"]["id"].as_str().expect("an id");
+    let scopes = "com.hashinbox.wallets".parse().unwrap();
+    let key_session = Session::new(Client::Key(key_id.into()), None, scopes, now() - 90, 100);
+    let (status, headers, body) = read(key_session.to_jwt(secret.as_bytes())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(headers.get("x-session").is_none(), "a key's");
 }

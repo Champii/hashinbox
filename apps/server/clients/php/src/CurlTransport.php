@@ -26,6 +26,7 @@ final class CurlTransport implements Transport
         }
         $chunks = [];
         $headed = false;
+        $received = [];
         $lines = ['Expect:'];
         foreach ($headers as $name => $value) {
             $lines[] = "{$name}: {$value}";
@@ -36,8 +37,14 @@ final class CurlTransport implements Transport
             CURLOPT_HTTPHEADER => $lines,
             CURLOPT_CONNECTTIMEOUT_MS => $ms,
             CURLOPT_TIMEOUT_MS => $stream ? 0 : $ms,
-            CURLOPT_HEADERFUNCTION => static function (CurlHandle $curl, string $line) use (&$headed): int {
+            CURLOPT_HEADERFUNCTION => static function (CurlHandle $curl, string $line) use (&$headed, &$received): int {
                 $headed = $headed || trim($line) === '';
+                $pair = explode(':', $line, 2);
+                if (str_starts_with($line, 'HTTP/')) {
+                    $received = [];
+                } elseif (count($pair) === 2) {
+                    $received[strtolower(trim($pair[0]))] = trim($pair[1]);
+                }
                 return strlen($line);
             },
             CURLOPT_WRITEFUNCTION => static function (CurlHandle $curl, string $data) use (&$chunks): int {
@@ -71,14 +78,14 @@ final class CurlTransport implements Transport
                 curl_multi_close($multi);
             }
         };
-        return new Reply($status, $read());
+        return new Reply($status, $read(), $received);
     }
 
     /**
      * Drives the transfer once, waiting up to a second for data: whether it is
      * over.
      *
-     * @throws RuntimeException it failed
+     * @throws RuntimeException it failed: its code curl's
      */
     private static function step(CurlMultiHandle $multi, CurlHandle $curl): bool
     {
@@ -96,8 +103,9 @@ final class CurlTransport implements Transport
             return false;
         }
         $info = curl_multi_info_read($multi);
-        if (is_array($info) && $info['result'] !== CURLE_OK) {
-            throw new RuntimeException('curl: ' . curl_error($curl));
+        $result = is_array($info) ? $info['result'] : CURLE_OK;
+        if ($result !== CURLE_OK) {
+            throw new RuntimeException('curl: ' . curl_error($curl), is_int($result) ? $result : 0);
         }
         return true;
     }

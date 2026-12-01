@@ -4,6 +4,8 @@
 
 use std::collections::BTreeSet;
 
+use error::{bail, ensure};
+
 use super::{Endpoints, schema::network_endpoint_route};
 use diesel::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -19,42 +21,92 @@ pub(crate) struct Route {
     pub(crate) endpoint_ids: Vec<i64>,
 }
 
-/// A network's routes, checked against its endpoints.
+impl Route {
+    /// Checks it, reading nothing: a non-empty method, over one or more
+    /// nodes, each named once.
+    ///
+    /// # Errors
+    ///
+    /// Invalid argument, field `routes`, saying what does not check.
+    pub(crate) fn validate(&self) -> error::Result<()> {
+        let method = &self.method;
+        ensure!(
+            !method.trim().is_empty(),
+            InvalidArgument,
+            field = "routes",
+            "a route's method is empty"
+        );
+        ensure!(
+            !self.endpoint_ids.is_empty(),
+            InvalidArgument,
+            field = "routes",
+            "{method} is routed to no node"
+        );
+        let ids: BTreeSet<_> = self.endpoint_ids.iter().collect();
+        ensure!(
+            ids.len() == self.endpoint_ids.len(),
+            InvalidArgument,
+            field = "routes",
+            "{method} names a node twice"
+        );
+        Ok(())
+    }
+}
+
+/// A network's routes: each valid, each method routed once ([`Routes::validate`]).
 #[derive(Clone, Debug)]
 pub(crate) struct Routes(Vec<Route>);
 
 impl Routes {
-    /// Every route checked: a non-empty method, routed once, over one or
-    /// more of `endpoints`, each named once.
+    /// `routes`, unchecked ([`Self::validate`]).
+    pub(crate) const fn new(routes: Vec<Route>) -> Self {
+        Self(routes)
+    }
+
+    /// Checks each route ([`Route::validate`]) and that each method is
+    /// routed once.
     ///
     /// # Errors
     ///
-    /// A message naming the first route that does not check.
-    pub(crate) fn new(routes: Vec<Route>, endpoints: &Endpoints) -> Result<Self, String> {
+    /// Invalid argument, field `routes`, naming the first route that does
+    /// not check.
+    pub(crate) fn validate(&self) -> error::Result<()> {
         let mut methods = BTreeSet::new();
-        for route in &routes {
+        for route in &self.0 {
+            route.validate()?;
             let method = &route.method;
-            if method.trim().is_empty() {
-                return Err("a route's method is empty".to_owned());
-            }
-            if !methods.insert(method) {
-                return Err(format!("{method} is routed twice"));
-            }
-            if route.endpoint_ids.is_empty() {
-                return Err(format!("{method} is routed to no node"));
-            }
-            let ids: BTreeSet<_> = route.endpoint_ids.iter().collect();
-            if ids.len() != route.endpoint_ids.len() {
-                return Err(format!("{method} names a node twice"));
-            }
-            if let Some(id) = ids
+            ensure!(
+                methods.insert(method),
+                InvalidArgument,
+                field = "routes",
+                "{method} is routed twice"
+            );
+        }
+        Ok(())
+    }
+
+    /// Checks that every node it names is one of `endpoints`.
+    ///
+    /// # Errors
+    ///
+    /// Invalid argument, field `routes`, naming the first route over a node
+    /// of no `endpoints`.
+    pub(crate) fn within(&self, endpoints: &Endpoints) -> error::Result<()> {
+        for route in &self.0 {
+            let foreign = route
+                .endpoint_ids
                 .iter()
-                .find(|id| !endpoints.iter().any(|e| e.id == ***id))
-            {
-                return Err(format!("{method}: no node {id} in this network"));
+                .filter(|id| !endpoints.iter().any(|e| e.id == **id));
+            if let Some(id) = foreign.min() {
+                bail!(
+                    InvalidArgument,
+                    field = "routes",
+                    "{}: no node {id} in this network",
+                    route.method
+                );
             }
         }
-        Ok(Self(routes))
+        Ok(())
     }
 }
 
@@ -74,7 +126,7 @@ pub(crate) mod db {
         conn: &mut Conn,
         endpoint_ids: &[i64],
         routes: &Routes,
-    ) -> anyhow::Result<()> {
+    ) -> error::Result<()> {
         diesel::delete(network_endpoint_route::table)
             .filter(network_endpoint_route::endpoint_id.eq_any(endpoint_ids))
             .execute(conn)

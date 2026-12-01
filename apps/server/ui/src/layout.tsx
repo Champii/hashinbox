@@ -36,6 +36,7 @@ import {
   ownUserGet,
   recoveryCreateOperation,
   Session,
+  sessionDelete,
   triggersListOperation,
   usersListOperation,
   versionGet,
@@ -46,6 +47,7 @@ import {
 } from '@hashinbox/client';
 import { api } from '@/api/client';
 import { Toast } from '@/_components/toast';
+import { TotpDialog } from '@/_components/totp';
 import { LogsDrawer } from '@/_components/logs/drawer';
 import { logSource } from '@/api/logs';
 import { Docs } from '@/pages/docs/page';
@@ -99,9 +101,9 @@ const VIEWS: View[] = [
  * The view a state may show: setup on a fresh install, login without a
  * session, never login or setup after.
  */
-function allowed(view: View, root: Root, token: string | null): View {
+function allowed(view: View, root: Root, issuer: string | null): View {
   if (root === 'missing') return 'setup';
-  if (token === null) return 'login';
+  if (issuer === null) return 'login';
   return view === 'login' || view === 'setup' ? 'dashboard' : view;
 }
 
@@ -142,7 +144,8 @@ async function allWallets(): Promise<Wallet[]> {
 }
 
 export function Layout() {
-  const token = useSession((s) => s.session?.token ?? null);
+  // Who is logged in: a renewed session (`X-Session`) is the same one.
+  const issuer = useSession((s) => s.session?.issuer ?? null);
   const me = useSession((s) => s.me);
   const ended = useSession((s) => s.ended);
   const root = useApp((s) => s.root);
@@ -162,8 +165,7 @@ export function Layout() {
   /** Logs out: this session, or (`everywhere`) every one the user issued. */
   const logout = useCallback(
     (everywhere: boolean) => {
-      api
-        .logout({ all: everywhere })
+      sessionDelete(api, { all: everywhere })
         .catch((error: unknown) => {
           if (everywhere) fail(error);
         })
@@ -194,7 +196,7 @@ export function Layout() {
 
   // The logged-in user, read with this tab's session.
   useEffect(() => {
-    if (token === null || root !== 'present') return;
+    if (issuer === null || root !== 'present') return;
     let live = true;
     ownUserGet(api)
       .then((read) => {
@@ -206,9 +208,9 @@ export function Layout() {
     return () => {
       live = false;
     };
-  }, [token, root, meRead]);
+  }, [issuer, root, meRead]);
 
-  const open = root === 'present' && token !== null && me !== null;
+  const open = root === 'present' && issuer !== null && me !== null;
   const may: Record<View, boolean> = {
     dashboard: true,
     wallets: useCan(READS.wallets),
@@ -265,7 +267,7 @@ export function Layout() {
     return () => {
       live = false;
     };
-  }, [open, token, view, tagged, listsWallets, networks]);
+  }, [open, issuer, view, tagged, listsWallets, networks]);
 
   useEffect(() => {
     const navigate = () => setView(linked());
@@ -278,10 +280,10 @@ export function Layout() {
   const permitted = may[view];
   useEffect(() => {
     if (root === 'unknown') return;
-    const allowedView = allowed(view, root, token);
+    const allowedView = allowed(view, root, issuer);
     const want = allowedView === view && !permitted ? 'dashboard' : allowedView;
     if (want !== view) go([want], true);
-  }, [root, token, view, permitted]);
+  }, [root, issuer, view, permitted]);
 
   /** A new session for this tab: kept, and used from the next call on. */
   const keep = useCallback((value: string) => {
@@ -334,10 +336,10 @@ export function Layout() {
       : []),
   ];
   const known = root !== 'unknown';
-  const shown = allowed(view, root, token);
+  const shown = allowed(view, root, issuer);
 
   // Logged out: no bar and no menu, only the login or setup page.
-  const chrome = root === 'present' && token !== null;
+  const chrome = root === 'present' && issuer !== null;
 
   if (!known) return null;
 
@@ -489,6 +491,7 @@ export function Layout() {
         />
       )}
       {shown === 'login' && <Login instance={name} onSession={signIn} />}
+      {shown !== 'login' && <TotpDialog />}
 
       <Toast message={toast} onClose={() => useApp.setState({ toast: null })} />
     </Box>

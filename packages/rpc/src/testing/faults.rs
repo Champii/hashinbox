@@ -7,15 +7,19 @@ use std::{
 };
 
 use crate::{
-    Answer, Batch, BoxFuture, Call, Client, Error, ErrorKind, Failure, RawJson, Request,
+    Answer, Batch, BoxFuture, Call, Client, Error, Failure, RawJson, Request,
     client::answer as entry,
 };
 
 /// What a [`Faults`] answers instead of its client.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fault {
-    /// A transport failure of this kind; the client is not asked.
-    Transport(ErrorKind),
+    /// A timeout; the client is not asked.
+    Timeout,
+    /// An unreachable node; the client is not asked.
+    Unreachable,
+    /// An HTTP status; the client is not asked.
+    HttpStatus(u16),
     /// A JSON-RPC error object (a node's recorded `(code, message)`); the
     /// client is not asked.
     Remote(i64, String),
@@ -95,7 +99,7 @@ impl Switch {
         plan.asked.extend(methods.iter().map(|m| (*m).to_owned()));
         plan.requests += 1;
         if plan.down {
-            return (plan.delay, Some(Fault::Transport(ErrorKind::Unavailable)));
+            return (plan.delay, Some(Fault::Unreachable));
         }
         let limited = plan
             .limit
@@ -149,10 +153,10 @@ impl<C: Client> Faults<C> {
             None => self.client.request(request).await,
             Some(Fault::Lost) => {
                 let _ = self.client.request(request).await;
-                Err(lost())
+                Err(Error::Timeout("the answer was lost (fault)".into()))
             }
             Some(Fault::Broken) => match self.client.request(request).await {
-                Err(error @ Error::Transport { .. }) => Err(error),
+                Err(error) if !matches!(error, Error::Remote(_)) => Err(error),
                 _ => Ok(broken()),
             },
             Some(fault) => answer(&call, fault),
@@ -163,16 +167,22 @@ impl<C: Client> Faults<C> {
 /// `fault` as an answer that never reached a node.
 fn answer(call: &Call, fault: Fault) -> Result<RawJson, Error> {
     match fault {
-        Fault::Transport(kind) => Err(Error::transport(
-            kind,
+        Fault::Timeout => Err(Error::Timeout(format!("{} failed (fault)", call.method))),
+        Fault::Unreachable => Err(Error::Unreachable(format!(
+            "{} failed (fault)",
+            call.method
+        ))),
+        Fault::HttpStatus(status) => Err(Error::HttpStatus(
+            status,
             format!("{} failed (fault)", call.method),
         )),
-        Fault::Remote(code, message) => Err(Error::Remote(Failure {
+        Fault::Remote(code, message) => Err(Failure {
             code,
             message,
             data: None,
-        })),
-        Fault::Lost => Err(lost()),
+        }
+        .into()),
+        Fault::Lost => Err(Error::Timeout("the answer was lost (fault)".into())),
         Fault::Broken => Ok(broken()),
     }
 }
@@ -183,10 +193,6 @@ async fn pause(delay: Duration) {
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
     }
-}
-
-fn lost() -> Error {
-    Error::transport(ErrorKind::Timeout, "the answer was lost (fault)")
 }
 
 fn broken() -> RawJson {
@@ -219,9 +225,7 @@ impl<C: Client> Client for Faults<C> {
             let faults: Vec<_> = calls.iter().map(|c| self.switch.take(&c.method)).collect();
             let lost = faults.contains(&Some(Fault::Lost));
             let mut answers = self.client.batch(batch).await?;
-            if lost {
-                return Err(self::lost());
-            }
+            error::ensure!(!lost, Error::Timeout("the answer was lost (fault)".into()));
             for ((answer, fault), call) in answers.iter_mut().zip(faults).zip(&calls) {
                 match fault {
                     None => {}
@@ -242,7 +246,7 @@ impl<C: Client> Client for Faults<C> {
                 None => self.client.broadcast(request).await,
                 Some(Fault::Lost) => {
                     let _ = self.client.broadcast(request).await;
-                    Err(lost())
+                    Err(Error::Timeout("the answer was lost (fault)".into()))
                 }
                 Some(fault) => answer(&call, fault).map(drop),
             }

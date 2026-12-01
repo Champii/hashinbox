@@ -3,8 +3,14 @@
 // user back to the login.
 import {
   ApiError,
-  HashinboxClient,
+  renew,
+  session,
+  totp,
+  HttpClient,
   Session,
+  sessionCreate,
+  sessionDelete,
+  SessionStore,
   walletsList,
   walletsListOperation,
 } from "../src/index";
@@ -16,37 +22,49 @@ function stored(): Session | undefined {
   return token === null ? undefined : Session.parse(token);
 }
 
-export const api = new HashinboxClient("", {
+const store = new SessionStore({
   session: stored(),
   onSession: (session) => {
-    if (session) sessionStorage.setItem(KEY, session.token);
-    else sessionStorage.removeItem(KEY);
-  },
-  onUnauthorized: () => {
-    api.session = undefined;
+    if (session) return sessionStorage.setItem(KEY, session.token);
+    // Logged out, or a 401 for the session sent.
+    sessionStorage.removeItem(KEY);
     location.assign("/login");
   },
 });
 
-/** Logs in; `"code"` when the user's two-factor code is needed, `"wrong"` for bad details. */
+export const api = new HttpClient("")
+  .use(totp(store))
+  .use(session(store))
+  .use(renew(store));
+
+/** Logs in (the store's `totp` asks for a code when needed); `"code"` when it was not given, `"wrong"` for bad details. */
 export async function login(
   email: string,
   password: string,
-  totp?: string,
 ): Promise<"ok" | "code" | "wrong"> {
-  try {
-    await api.login({ email, password, totp });
+  const [issued, error] = await ApiError.tryAsync(() =>
+    sessionCreate(api, { body: { email, password } }),
+  );
+  if (issued) {
+    store.session = Session.parse(issued.token);
     return "ok";
-  } catch (error) {
-    if (!(error instanceof ApiError)) throw error;
-    if (error.reason === "totp_required") return "code";
-    if (error.reason === "wrong_credentials") return "wrong";
-    throw error;
+  }
+  if (error.reason === "totp_required") return "code";
+  if (error.reason === "wrong_credentials") return "wrong";
+  throw error;
+}
+
+/** Logs out: the session is dropped even if the call fails. */
+export async function logout(): Promise<void> {
+  try {
+    await sessionDelete(api, {});
+  } finally {
+    store.session = undefined;
   }
 }
 
 /** The wallet ids, when the session may list them. */
 export async function walletIds(): Promise<string[]> {
-  if (!api.session?.can(walletsListOperation)) return [];
+  if (!store.session?.can(walletsListOperation)) return [];
   return (await walletsList(api)).wallets.map((wallet) => wallet.id);
 }

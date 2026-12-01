@@ -29,9 +29,9 @@ function generated(): string {
 
 /** What the create answer's failure means to the admin. */
 function problemOf(error: unknown): string {
-  const failure = ApiError.from(error);
+  const failure = ApiError.wrap(error);
   if (failure.kind === 'already_exists') return 'A user with this email already exists.';
-  const scope = failure.metadata.scope;
+  const scope = failure.details.metadata?.scope;
   if (failure.reason === Reason.MissingScope && scope) return `You can't grant ${short(scope)}.`;
   return failure.message;
 }

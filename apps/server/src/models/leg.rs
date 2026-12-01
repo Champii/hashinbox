@@ -6,15 +6,16 @@
 //! the index's running balance (`total`, design 072) and what the chain
 //! showed it receive and send so far, in (`position`, `seq`) order.
 
+use error::Wrap as _;
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::Context as _;
 use base::{Address, Addressed as _, Asset, Coin, Decimal, Input, Network, Networked, Reward};
 use diesel::{
     prelude::*,
     sql_types::{BigInt, Integer, Nullable, Text},
     sqlite::Sqlite,
 };
+use error::Context as _;
 
 use super::{
     Id, IdError, Json, NetworkAsset, block::BlockId, int,
@@ -144,11 +145,11 @@ impl From<Json<Vec<Leg>>> for Vec<Leg> {
 ///
 /// [`Block`]: super::Block
 impl TryFrom<(&TransactionId, u32, &base::Leg)> for Leg {
-    type Error = anyhow::Error;
+    type Error = error::Error;
 
     fn try_from(
         (transaction, index, leg): (&TransactionId, u32, &base::Leg),
-    ) -> anyhow::Result<Self> {
+    ) -> error::Result<Self> {
         let (kind, coin) = match leg {
             base::Leg::Received { coin, .. } => (0, coin.as_ref()),
             base::Leg::Spent { coin, .. } => (1, coin.as_ref()),
@@ -184,9 +185,9 @@ impl TryFrom<(&TransactionId, u32, &base::Leg)> for Leg {
 /// `reward` of block `block`: id `"{block}.reward.{index}"`, no position,
 /// seq or total yet.
 impl TryFrom<(&BlockId, &Reward)> for Leg {
-    type Error = anyhow::Error;
+    type Error = error::Error;
 
-    fn try_from((block, reward): (&BlockId, &Reward)) -> anyhow::Result<Self> {
+    fn try_from((block, reward): (&BlockId, &Reward)) -> error::Result<Self> {
         let index = int(reward.index)?;
         Ok(Self {
             id: LegId::Reward(block.as_ref(), index).id()?.into(),
@@ -284,7 +285,7 @@ impl Leg {
     /// # Errors
     ///
     /// When its amount, kind or `amount_usd` does not decode.
-    pub(crate) fn follow(&mut self, running: &mut Running) -> anyhow::Result<()> {
+    pub(crate) fn follow(&mut self, running: &mut Running) -> error::Result<()> {
         let signed = self.signed()?;
         let counted = match &self.amount_usd {
             Some(usd) => usd.parse().context("a stored USD value does not decode")?,
@@ -319,7 +320,7 @@ impl Leg {
     /// # Errors
     ///
     /// When its amount or kind does not decode.
-    pub(crate) fn price(&mut self, asset: &NetworkAsset, usd: &Decimal) -> anyhow::Result<()> {
+    pub(crate) fn price(&mut self, asset: &NetworkAsset, usd: &Decimal) -> error::Result<()> {
         let unit =
             (0..asset.decimals).fold(Decimal::from(1_u64), |unit, _| unit * Decimal::from(10_u64));
         let value = (self.signed()? * usd.clone()).checked_div(&unit);
@@ -334,7 +335,7 @@ impl Leg {
     /// # Errors
     ///
     /// When the stored amount or kind does not decode.
-    pub(crate) fn signed(&self) -> anyhow::Result<Decimal> {
+    pub(crate) fn signed(&self) -> error::Result<Decimal> {
         let amount: Decimal = self
             .amount
             .parse()
@@ -342,7 +343,7 @@ impl Leg {
         Ok(match self.kind {
             0 | 3 | REWARD | ADJUSTMENT => amount,
             1 | 2 | 4 => Decimal::zero() - amount,
-            _ => anyhow::bail!("a stored leg kind is unknown"),
+            _ => error::bail!(Internal, "a stored leg kind is unknown"),
         })
     }
 }
@@ -354,7 +355,7 @@ impl Leg {
     ///
     /// When a stored value does not decode, or it is a reward or an
     /// adjustment.
-    pub(crate) fn leg(self) -> anyhow::Result<base::Leg> {
+    pub(crate) fn leg(self) -> error::Result<base::Leg> {
         let network = self.wallet_index_id.network();
         let address = Address::new(network.clone(), self.address);
         let asset = Asset {
@@ -369,6 +370,7 @@ impl Leg {
             (Some(txid), Some(index)) => Some(Coin {
                 transaction: base::TransactionId::new(network.clone(), txid),
                 index: u32::try_from(uint(index)?)
+                    .wrap(error::Kind::Internal)
                     .context("a stored coin index is out of range")?,
             }),
             _ => None,
@@ -401,7 +403,7 @@ impl Leg {
                 asset,
                 amount,
             },
-            _ => anyhow::bail!("a stored leg kind is not a transaction leg"),
+            _ => error::bail!(Internal, "a stored leg kind is not a transaction leg"),
         })
     }
 }
@@ -442,7 +444,7 @@ impl Legs {
         &mut self,
         assets: &[NetworkAsset],
         candles: &MarketCandles1hExchangeAssetMapCached,
-    ) -> anyhow::Result<()> {
+    ) -> error::Result<()> {
         for leg in &mut self.0 {
             let Some(asset) = assets.iter().find(|asset| asset.asset == leg.asset) else {
                 continue;
@@ -579,7 +581,7 @@ pub(crate) mod db {
         conn: &mut Conn,
         indexes: &BTreeSet<String>,
         position: i64,
-    ) -> anyhow::Result<BTreeMap<String, Running>> {
+    ) -> error::Result<BTreeMap<String, Running>> {
         #[derive(QueryableByName)]
         struct Row {
             #[diesel(sql_type = Text)]
@@ -625,11 +627,11 @@ pub(crate) mod db {
                 LIMIT 1
             )",
         )
-        .bind::<Text, _>(serde_json::to_string(indexes)?)
+        .bind::<Text, _>(serde_json::to_string(indexes).wrap(error::Kind::Internal)?)
         .bind::<BigInt, _>(position)
         .load(conn)
         .await?;
-        let parse = |text: &str| -> anyhow::Result<Decimal> {
+        let parse = |text: &str| -> error::Result<Decimal> {
             text.parse().context("a stored total does not decode")
         };
         rows.into_iter()
@@ -661,7 +663,7 @@ pub(crate) mod db {
         conn: &mut Conn,
         legs: &mut Legs,
         position: i64,
-    ) -> anyhow::Result<()> {
+    ) -> error::Result<()> {
         let indexes = legs.indexes();
         let mut running = find_running(conn, &indexes, position).await?;
         for leg in &mut legs.0 {
@@ -684,7 +686,7 @@ pub(crate) mod db {
         conn: &mut Conn,
         index: &WalletIndexId,
         position: i64,
-    ) -> anyhow::Result<Decimal> {
+    ) -> error::Result<Decimal> {
         let indexes = BTreeSet::from([String::from(index.clone())]);
         find_running(conn, &indexes, position)
             .await?
@@ -742,7 +744,7 @@ pub(crate) mod db {
         conn: &mut Conn,
         index: impl AsRef<str>,
         at: i64,
-    ) -> anyhow::Result<Option<Decimal>> {
+    ) -> error::Result<Option<Decimal>> {
         #[derive(QueryableByName)]
         struct Archived {
             #[diesel(sql_type = Text)]
@@ -781,7 +783,7 @@ pub(crate) mod db {
                     .parse()
                     .context("a stored amount does not decode")
             })
-            .collect::<anyhow::Result<Vec<Decimal>>>()?;
+            .collect::<error::Result<Vec<Decimal>>>()?;
         Ok((!amounts.is_empty()).then(|| Decimal::total(&amounts)))
     }
 
@@ -880,7 +882,7 @@ pub(crate) mod db {
         conn: &mut Conn,
         network: &Network,
         addresses: &[&str],
-    ) -> anyhow::Result<Vec<Input>> {
+    ) -> error::Result<Vec<Input>> {
         // The `Received` legs of an address with a coin, in blocks, not
         // archived, that no `Spent` leg of the same network consumes, in a
         // block or in a pending transaction (spent from broadcast on).
@@ -924,7 +926,7 @@ pub(crate) mod db {
         )
         .bind::<Text, _>(network.chain.as_str())
         .bind::<Text, _>(&network.name)
-        .bind::<Text, _>(serde_json::to_string(addresses)?)
+        .bind::<Text, _>(serde_json::to_string(addresses).wrap(error::Kind::Internal)?)
         .load(conn)
         .await?;
         rows.into_iter()
@@ -943,7 +945,7 @@ pub(crate) mod db {
                         amount,
                         height,
                     }),
-                    _ => anyhow::bail!("a stored coin is not a received leg"),
+                    _ => error::bail!(Internal, "a stored coin is not a received leg"),
                 }
             })
             .collect()

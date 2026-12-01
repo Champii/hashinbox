@@ -47,7 +47,7 @@ function name(n: ConfiguredNetwork): string {
 /** What the server said, shown in the dialog; anything else is the shell's. */
 function failed(setProblem: (problem: string) => void) {
   return (error: unknown) => {
-    const failure = ApiError.from(error);
+    const failure = ApiError.wrap(error);
     if (failure.kind !== 'unauthenticated') setProblem(failure.message);
     else fail(error);
   };

@@ -1,9 +1,9 @@
 //! [`RateProvider`]: Ethereum's fee rate now, the latest base fee and the
 //! node's tip.
 
-use base::{FeeRateProvider, TransactionError};
+use base::{FeeRateProvider, TransactionError, TransactionErrorKind};
 
-use crate::{Client, fee::fee_cap};
+use crate::Client;
 
 /// Ethereum's `base::FeeRateProvider`: the latest base fee and the node's
 /// tip. Two calls.
@@ -27,7 +27,12 @@ impl FeeRateProvider for RateProvider {
                 .fees()
                 .await
                 .map_err(TransactionError::unavailable)?;
-            let wide = || fee_cap(anyhow::anyhow!("Ethereum fee per gas exceeds 128 bits"));
+            let wide = || {
+                TransactionError::new(
+                    TransactionErrorKind::FeeCap,
+                    "Ethereum fee per gas exceeds 128 bits",
+                )
+            };
             Ok(base::FeeRate {
                 base: u128::try_from(base).map_err(|_| wide())?,
                 tip: u128::try_from(tip).map_err(|_| wide())?,

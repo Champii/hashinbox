@@ -66,7 +66,6 @@ use crate::models::TriggerBatchCreated;
 use crate::models::TriggerDefinition;
 use crate::models::TriggerList;
 use crate::models::TriggerRunList;
-use crate::models::TwoFactorCode;
 use crate::models::TwoFactorStarted;
 use crate::models::UpdateOwnUserRequest;
 use crate::models::UpdateUserRequest;
@@ -507,7 +506,7 @@ impl Request for SessionCreateRequest {
 
 /// Log in, or sign a key's session: `POST /v1/session`.
 ///
-/// With `email` and `password` or `passphrase` (the recovery passphrase, any user's email; and `totp` once two-factor is on) and no `Authorization`: a session of the user, its scopes or fewer, its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code answers the same 401; the rest right without the code answers 401 `totp_required`. With `Authorization: Bearer his/…`: a session of the key, signed here, for a caller that cannot sign (`sub`, `scopes` covered by the key's).
+/// With `email` and `password` or `passphrase` (the recovery passphrase, any user's email; and the 6-digit code as header `X-Totp` once two-factor is on) and no `Authorization`: a session of the user, its scopes or fewer, its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used already) answers the same 401 `wrong_credentials`; the rest right without `X-Totp` answers 401 `totp_required`. With `Authorization: Bearer his/…`: a session of the key, signed here, for a caller that cannot sign (`sub`, `scopes` covered by the key's).
 pub async fn session_create<C: Client>(
     client: &C,
     request: SessionCreateRequest,
@@ -600,10 +599,8 @@ pub const TWO_FACTOR_CONFIRM: Operation = Operation {
 };
 
 /// The input of [`two_factor_confirm`].
-#[derive(Clone, Debug)]
-pub struct TwoFactorConfirmRequest {
-    pub body: TwoFactorCode,
-}
+#[derive(Clone, Debug, Default)]
+pub struct TwoFactorConfirmRequest;
 
 /// The output of [`two_factor_confirm`].
 pub type TwoFactorConfirmResponse = ();
@@ -614,15 +611,11 @@ impl Request for TwoFactorConfirmRequest {
     fn operation(&self) -> &'static Operation {
         &TWO_FACTOR_CONFIRM
     }
-
-    fn body(&self) -> Option<String> {
-        Some(json(&self.body))
-    }
 }
 
 /// Confirm two-factor: `POST /v1/user/2fa/confirm`.
 ///
-/// Its first valid code turns two-factor on: a login needs a code from now.
+/// Its first valid code, the 6 digits the authenticator app shows as header `X-Totp`, turns two-factor on: a login needs a code from now. No `X-Totp` answers 401 `totp_required`; a wrong code, or one used already, 401 `wrong_credentials`.
 pub async fn two_factor_confirm<C: Client>(
     client: &C,
     request: TwoFactorConfirmRequest,
@@ -672,10 +665,8 @@ pub const TWO_FACTOR_STOP: Operation = Operation {
 };
 
 /// The input of [`two_factor_stop`].
-#[derive(Clone, Debug)]
-pub struct TwoFactorStopRequest {
-    pub body: TwoFactorCode,
-}
+#[derive(Clone, Debug, Default)]
+pub struct TwoFactorStopRequest;
 
 /// The output of [`two_factor_stop`].
 pub type TwoFactorStopResponse = ();
@@ -686,15 +677,11 @@ impl Request for TwoFactorStopRequest {
     fn operation(&self) -> &'static Operation {
         &TWO_FACTOR_STOP
     }
-
-    fn body(&self) -> Option<String> {
-        Some(json(&self.body))
-    }
 }
 
 /// Turn two-factor off: `DELETE /v1/user/2fa`.
 ///
-/// Needs a valid code; logs the user out everywhere.
+/// Needs a valid code as header `X-Totp`; logs the user out everywhere. No `X-Totp` answers 401 `totp_required`; a wrong code, or one used already, 401 `wrong_credentials`.
 pub async fn two_factor_stop<C: Client>(
     client: &C,
     request: TwoFactorStopRequest,

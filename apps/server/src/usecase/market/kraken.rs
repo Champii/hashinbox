@@ -4,8 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Error, anyhow};
 use base::Decimal;
+use error::{Error, bail};
+
 use serde_json::Value;
 
 use super::{
@@ -76,7 +77,7 @@ impl Market for Kraken {
 /// by the ticker of each of `markets` (`(pair, ticker)`).
 fn parse(body: &Value, markets: &[(&str, &str)]) -> Result<BTreeMap<String, Decimal>, Error> {
     if let Some(errors) = body["error"].as_array().filter(|errors| !errors.is_empty()) {
-        return Err(anyhow!("{errors:?}"));
+        bail!(Unavailable, "{errors:?}");
     }
     let mut prices = BTreeMap::new();
     for (pair, ticker) in markets {

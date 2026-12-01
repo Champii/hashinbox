@@ -1,9 +1,10 @@
 use std::fmt;
 
 use ed25519_dalek::{Signer as _, SigningKey};
+use error::{bail, ensure};
 use zeroize::Zeroizing;
 
-use crate::{Error, KEY_LENGTH, PrivateKey, SecretBytes, invalid_key};
+use crate::{Error, KEY_LENGTH, PrivateKey, SecretBytes};
 
 /// An Ed25519 seed (Solana). ed25519-dalek zeroizes it on drop; no `Clone`
 /// or Serde, and `Debug` is redacted.
@@ -16,7 +17,13 @@ impl PrivateKey for Ed25519 {
     }
 
     fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
-        let seed = Zeroizing::new(<[u8; KEY_LENGTH]>::try_from(bytes).map_err(|_| invalid_key())?);
+        let Ok(seed) = <[u8; KEY_LENGTH]>::try_from(bytes).map(Zeroizing::new) else {
+            bail!(
+                InvalidArgument,
+                reason = "invalid_key",
+                "secret key must be 32 valid bytes"
+            );
+        };
         Ok(Self(SigningKey::from_bytes(&seed)))
     }
 
@@ -36,20 +43,23 @@ impl Ed25519 {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::InvalidKey`](crate::ErrorKind::InvalidKey) for another
-    /// length, or a public half that is not the secret's.
+    /// An invalid argument for another length, or a public half that is not
+    /// the secret's.
     pub fn from_keypair(bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() != 2 * KEY_LENGTH {
-            return Err(invalid_key());
-        }
+        ensure!(
+            bytes.len() == 2 * KEY_LENGTH,
+            InvalidArgument,
+            reason = "invalid_key",
+            "secret key must be 32 valid bytes"
+        );
         let (secret, public) = bytes.split_at(KEY_LENGTH);
         let key = Self::from_bytes(secret)?;
-        if key.public_key() != public {
-            return Err(Error::new(
-                crate::ErrorKind::InvalidKey,
-                "the keypair's public half is not its secret's",
-            ));
-        }
+        ensure!(
+            key.public_key() == public,
+            InvalidArgument,
+            reason = "invalid_key",
+            "the keypair's public half is not its secret's"
+        );
         Ok(key)
     }
 

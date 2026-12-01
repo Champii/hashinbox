@@ -16,7 +16,7 @@ use crate::models::{
 use crate::usecase::indexes::transaction as indexes;
 
 /// Index `index`'s id: its transaction's.
-fn id(index: &TransactionIndex) -> anyhow::Result<TransactionId> {
+fn id(index: &TransactionIndex) -> error::Result<TransactionId> {
     Ok(TransactionId::new(index.network(), &index.transaction.id)?)
 }
 
@@ -25,7 +25,7 @@ impl TransactionIndexStore for Stores {
     fn insert<'a>(
         &'a self,
         index: &'a dyn IntoIndex<TransactionIndex>,
-    ) -> Future<'a, anyhow::Result<()>> {
+    ) -> Future<'a, ::error::Result<()>> {
         Box::pin(async move {
             let index = index.index().await?;
             dsql::with_conn(&self.db, async |c| {
@@ -38,7 +38,7 @@ impl TransactionIndexStore for Stores {
     fn find_all<'a>(
         &'a self,
         network: &'a Network,
-    ) -> Future<'a, anyhow::Result<Vec<TransactionIndex>>> {
+    ) -> Future<'a, ::error::Result<Vec<TransactionIndex>>> {
         Box::pin(async move {
             dsql::with_conn(&self.db, async |c| {
                 transaction_index::db::find_all(c, network).await
@@ -51,7 +51,7 @@ impl TransactionIndexStore for Stores {
         &'a self,
         index: &'a TransactionIndex,
         start: u64,
-    ) -> Future<'a, anyhow::Result<()>> {
+    ) -> Future<'a, ::error::Result<()>> {
         Box::pin(async move {
             let id = id(index)?;
             dsql::with_conn(&self.db, async |c| {
@@ -66,7 +66,7 @@ impl TransactionIndexStore for Stores {
         index: &'a TransactionIndex,
         state: IndexState,
         reason: Option<&'a str>,
-    ) -> Future<'a, anyhow::Result<()>> {
+    ) -> Future<'a, ::error::Result<()>> {
         Box::pin(async move {
             let id = id(index)?;
             dsql::with_conn(&self.db, async |c| {
@@ -82,7 +82,7 @@ impl TransactionIndexStore for Stores {
         &'a self,
         index: &'a TransactionIndex,
         confirmed: &'a Confirmed,
-    ) -> Future<'a, anyhow::Result<()>> {
+    ) -> Future<'a, ::error::Result<()>> {
         Box::pin(async move {
             let id = id(index)?;
             let mut conn = self.db.conn().await?;
@@ -100,7 +100,7 @@ impl TransactionIndexStore for Stores {
 
     /// One write: `no_data`, and its transaction forgotten while pending
     /// (`jump`).
-    fn give_up<'a>(&'a self, index: &'a TransactionIndex) -> Future<'a, anyhow::Result<()>> {
+    fn give_up<'a>(&'a self, index: &'a TransactionIndex) -> Future<'a, ::error::Result<()>> {
         Box::pin(async move {
             let id = id(index)?;
             let mut conn = self.db.conn().await?;
@@ -108,13 +108,13 @@ impl TransactionIndexStore for Stores {
                 // Given up whether or not its transaction is pending.
                 transaction_index::db::give_up(tx, &[&id], Why::Jump.as_str()).await?;
                 indexes::forget(tx, &[&id], Why::Jump).await?;
-                anyhow::Ok(())
+                Ok::<_, error::Error>(())
             })
             .await
         })
     }
 
-    fn delete<'a>(&'a self, index: &'a TransactionIndex) -> Future<'a, anyhow::Result<()>> {
+    fn delete<'a>(&'a self, index: &'a TransactionIndex) -> Future<'a, ::error::Result<()>> {
         Box::pin(async move {
             let id = id(index)?;
             dsql::with_conn(&self.db, async |c| {
@@ -128,7 +128,7 @@ impl TransactionIndexStore for Stores {
     fn find_sent<'a>(
         &'a self,
         sender: &'a Address,
-    ) -> Future<'a, anyhow::Result<Vec<base::Transaction>>> {
+    ) -> Future<'a, ::error::Result<Vec<base::Transaction>>> {
         Box::pin(async move {
             dsql::with_conn(&self.db, async |c| {
                 transaction::db::find_sent_by(c, sender).await
@@ -136,7 +136,7 @@ impl TransactionIndexStore for Stores {
             .await?
             .into_iter()
             .map(Transaction::transaction)
-            .collect()
+            .collect::<error::Result<_>>()
         })
     }
 }

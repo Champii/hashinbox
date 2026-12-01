@@ -13,7 +13,7 @@ openapi = ["dep:utoipa"]
 testing = ["base/testing"]
 
 [dependencies]
-anyhow.workspace = true
+error = { path = "../../packages/error" }
 base = { path = "../base" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

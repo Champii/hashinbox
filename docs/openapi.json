@@ -2916,7 +2916,7 @@
           "auth"
         ],
         "summary": "Log in, or sign a key's session",
-        "description": "With `email` and `password` or `passphrase` (the recovery passphrase, any user's email; and `totp` once two-factor is on) and no `Authorization`: a session of the user, its scopes or fewer, its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code answers the same 401; the rest right without the code answers 401 `totp_required`. With `Authorization: Bearer his/…`: a session of the key, signed here, for a caller that cannot sign (`sub`, `scopes` covered by the key's).",
+        "description": "With `email` and `password` or `passphrase` (the recovery passphrase, any user's email; and the 6-digit code as header `X-Totp` once two-factor is on) and no `Authorization`: a session of the user, its scopes or fewer, its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used already) answers the same 401 `wrong_credentials`; the rest right without `X-Totp` answers 401 `totp_required`. With `Authorization: Bearer his/…`: a session of the key, signed here, for a caller that cannot sign (`sub`, `scopes` covered by the key's).",
         "operationId": "session_create",
         "requestBody": {
           "content": {
@@ -3979,34 +3979,14 @@
           "auth"
         ],
         "summary": "Turn two-factor off",
-        "description": "Needs a valid code; logs the user out everywhere.",
+        "description": "Needs a valid code as header `X-Totp`; logs the user out everywhere. No `X-Totp` answers 401 `totp_required`; a wrong code, or one used already, 401 `wrong_credentials`.",
         "operationId": "two_factor_stop",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/TwoFactorCode"
-              }
-            }
-          },
-          "required": true
-        },
         "responses": {
           "204": {
             "description": "Off"
           },
-          "400": {
-            "description": "Malformed body",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
           "401": {
-            "description": "Missing or invalid bearer token, or a wrong code",
+            "description": "Missing or invalid bearer token; no code (`totp_required`); a wrong code (`wrong_credentials`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -4059,34 +4039,14 @@
           "auth"
         ],
         "summary": "Confirm two-factor",
-        "description": "Its first valid code turns two-factor on: a login needs a code from now.",
+        "description": "Its first valid code, the 6 digits the authenticator app shows as header `X-Totp`, turns two-factor on: a login needs a code from now. No `X-Totp` answers 401 `totp_required`; a wrong code, or one used already, 401 `wrong_credentials`.",
         "operationId": "two_factor_confirm",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/TwoFactorCode"
-              }
-            }
-          },
-          "required": true
-        },
         "responses": {
           "204": {
             "description": "On"
           },
-          "400": {
-            "description": "Malformed body",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
           "401": {
-            "description": "Missing or invalid bearer token, or a wrong code",
+            "description": "Missing or invalid bearer token; no code (`totp_required`); a wrong code (`wrong_credentials`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -6237,7 +6197,7 @@
       },
       "CreateSessionRequest": {
         "type": "object",
-        "description": "`POST /v1/session` body: `email` and `password` or `passphrase` (and\n`totp`) log in; with `Authorization: Bearer his/…`, the key's session,\nfor `sub`.",
+        "description": "`POST /v1/session` body: `email` and `password` or `passphrase` (and\nthe `X-Totp` header) log in; with `Authorization: Bearer his/…`, the key's session,\nfor `sub`.",
         "properties": {
           "email": {
             "type": "string",
@@ -6265,15 +6225,10 @@
             "type": "string",
             "description": "A key's session: who it is for (a customer); logged, grants\nnothing."
           },
-          "totp": {
-            "type": "string",
-            "description": "A login: the 6-digit two-factor code, when it is on."
-          },
           "ttl": {
             "type": "integer",
             "format": "int64",
-            "description": "Seconds it lasts, 1 to 86400; 43200 when absent.",
-            "maximum": 86400,
+            "description": "Seconds it lasts, 1 or more; 43200 when absent.",
             "minimum": 1
           }
         },
@@ -6406,35 +6361,52 @@
           }
         }
       },
-      "Error": {
+      "Details": {
         "type": "object",
-        "description": "A failure: its kind, its message, and what a client acts on. The body of\nevery error response.",
-        "required": [
-          "kind",
-          "message"
-        ],
+        "description": "What a client needs past the reason: the fields that failed their check\nand string metadata (`{\"scope\": \"…\"}`). Each part is absent when empty.",
         "properties": {
-          "kind": {
-            "$ref": "#/components/schemas/Kind",
-            "description": "What kind of failure: the response's status follows from it."
-          },
-          "message": {
-            "type": "string",
-            "description": "What went wrong, for people."
+          "fields": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Field"
+            },
+            "description": "The input fields that failed their check."
           },
           "metadata": {
             "type": "object",
-            "description": "Details of the reason, as strings: `{\"scope\": \"…\"}`.",
+            "description": "Metadata of the reason, as strings.",
             "additionalProperties": {
               "type": "string"
             },
             "propertyNames": {
               "type": "string"
             }
+          }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "description": "A failure: its kind, its message, what a client acts on, and its cause.",
+        "required": [
+          "kind",
+          "message"
+        ],
+        "properties": {
+          "details": {
+            "$ref": "#/components/schemas/Details",
+            "description": "The fields that failed and the reason's metadata."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/Kind",
+            "description": "What kind of failure."
+          },
+          "message": {
+            "type": "string",
+            "description": "What went wrong, for people."
           },
           "reason": {
             "type": "string",
-            "description": "A fixed machine string a client acts on: `wrong_credentials`,\n`totp_required`, `session_expired`, `missing_scope`."
+            "description": "A fixed machine string a client acts on: `totp_required`."
           }
         }
       },
@@ -6446,6 +6418,24 @@
           "normal",
           "high"
         ]
+      },
+      "Field": {
+        "type": "object",
+        "description": "One input field that failed its check.",
+        "required": [
+          "field",
+          "message"
+        ],
+        "properties": {
+          "field": {
+            "type": "string",
+            "description": "The field's path in the input: `email`, `outputs.0.amount`."
+          },
+          "message": {
+            "type": "string",
+            "description": "What is wrong with it, for people."
+          }
+        }
       },
       "IndexState": {
         "type": "string",
@@ -6693,18 +6683,24 @@
       },
       "Kind": {
         "type": "string",
-        "description": "What kind of failure an [`Error`] is: gRPC's status codes, each one\nHTTP status.",
+        "description": "What kind of failure an [`Error`] is: gRPC's status codes but `OK`.",
         "enum": [
+          "cancelled",
+          "unknown",
           "invalid_argument",
-          "failed_precondition",
-          "already_exists",
+          "deadline_exceeded",
           "not_found",
-          "unauthenticated",
+          "already_exists",
           "permission_denied",
           "resource_exhausted",
-          "deadline_exceeded",
+          "failed_precondition",
+          "aborted",
+          "out_of_range",
+          "unimplemented",
+          "internal",
           "unavailable",
-          "internal"
+          "data_loss",
+          "unauthenticated"
         ]
       },
       "LastRound": {
@@ -8902,20 +8898,6 @@
           }
         }
       },
-      "TwoFactorCode": {
-        "type": "object",
-        "description": "A two-factor code.",
-        "required": [
-          "code"
-        ],
-        "properties": {
-          "code": {
-            "type": "string",
-            "description": "The 6 digits the authenticator app shows."
-          }
-        },
-        "additionalProperties": false
-      },
       "TwoFactorStarted": {
         "type": "object",
         "description": "`POST /v1/user/2fa`.",
@@ -9414,7 +9396,7 @@
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT",
-        "description": "A session's JWT (`POST /v1/session`), or a key's secret `his/…`. A GET route also takes the JWT as `?token=`."
+        "description": "A session's JWT (`POST /v1/session`), or a key's secret `his/…`. A GET route also takes the JWT as `?token=`. A password or passphrase login's session past half its lifetime is renewed on any response but a 401: response header `X-Session` carries a new JWT (same user, scopes and `amr`, issued now for the same length) to send from then on. A key's never is."
       }
     }
   },

@@ -8,11 +8,13 @@ use std::collections::BTreeMap;
 
 use diesel::prelude::*;
 use dsql::Conn;
+use error::{Context as _, Kind, ResultExt as _, Wrap as _, ensure};
+
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use super::schema::setting;
-use crate::error::Error;
+use error::Error;
 
 /// Declares the settings, each as
 ///
@@ -24,17 +26,20 @@ use crate::error::Error;
 /// and generates, from them:
 /// - `name(conn)`: the key's typed value, its default when no row is
 ///   kept (the doc comment is the function's);
-/// - `write`: a key's JSON value parsed into its type and checked by its
-///   `valid`, then kept; an unknown key, a wrong type or a failed check is
-///   [`Error::invalid_argument`], a secret key [`Error::permission_denied`];
-/// - [`put`]: the same for server code, a secret key too;
+/// - [`writable`]: a key's JSON value parsed into its type, reading
+///   nothing; an unknown key or a wrong type is
+///   [`Error::invalid_argument`], a secret key
+///   [`Error::permission_denied`]; [`write`] keeps it;
+/// - [`Setting::validate`]: its value checked by its key's `valid`, a
+///   failed check [`Error::invalid_argument`];
+/// - [`put`]: parsed and checked, for server code, a secret key too;
 /// - [`list`]: every key, as a [`Listed`].
 ///
 /// `Type` is (de)serialized by serde. `public` means its value may be sent
 /// in any response, to anyone (`GET /v1/version`); `private`, only to a
 /// caller holding `settings:read`; `secret`, never: listed only as set or
 /// not, and written by server code alone ([`put`]). A key's name must
-/// not be `write`, `create`, `list` or `declared`, nor a statement's
+/// not be `write`, `writable`, `create`, `list` or `declared`, nor a statement's
 /// (`find`, `find_all`, `updated_at`, `delete`, `replace`).
 macro_rules! settings {
     (@visibility public) => { Visibility::Public };
@@ -55,41 +60,32 @@ macro_rules! settings {
             ///
             /// The read, or a kept value that is not its type.
             #[allow(dead_code, reason = "a reader is there for each key, used or not")]
-            pub(crate) async fn $key(conn: &mut Conn) -> anyhow::Result<$type> {
+            pub(crate) async fn $key(conn: &mut Conn) -> error::Result<$type> {
                 let kept = db::find(conn, stringify!($key)).await?;
                 value_of(stringify!($key), kept.as_deref(), || $default)
             }
         )+
 
-        /// `value` as `key`'s, once it parses as the key's type and passes
-        /// its check: the setting it makes, and the key's visibility.
+        /// `value` as `key`'s, once it parses as the key's type, unchecked
+        /// ([`Setting::validate`]): the setting it makes, and the key's
+        /// visibility.
         ///
         /// # Errors
         ///
-        /// [`Error::invalid_argument`] for an unknown key, a wrong type or
-        /// a failed check.
+        /// [`Error::invalid_argument`] for an unknown key or a wrong type.
         fn declared(key: &str, value: Value) -> Result<(Setting, Visibility), Error> {
             $(
                 if key == stringify!($key) {
                     let description = description(&[$($doc),+]);
-                    let typed: $type = serde_json::from_value(value).map_err(|error| {
-                        Error::invalid_argument(format!(
-                            "setting {key} must be a {}: {error}",
-                            stringify!($type)
-                        ))
-                    })?;
-                    let valid: fn(&$type) -> bool = $valid;
-                    if !valid(&typed) {
-                        return Err(Error::invalid_argument(format!(
-                            "setting {key}: the value is refused. {description}"
-                        )));
-                    }
+                    let typed: $type = serde_json::from_value(value)
+                        .wrap(Kind::InvalidArgument)
+                        .context(format_args!("setting {key} must be a {}", stringify!($type)))
+                        .field("value", format!("not a {}", stringify!($type)))?;
                     let visibility = settings!(@visibility $visibility);
                     let setting = Setting {
                         key: key.to_owned(),
-                        value: serde_json::to_value(&typed).map_err(anyhow::Error::from)?,
-                        default: serde_json::to_value::<$type>($default)
-                            .map_err(anyhow::Error::from)?,
+                        value: serde_json::to_value(&typed).wrap(Kind::Internal)?,
+                        default: serde_json::to_value::<$type>($default).wrap(Kind::Internal)?,
                         public: visibility == Visibility::Public,
                         description,
                         type_name: stringify!($type).to_owned(),
@@ -100,6 +96,37 @@ macro_rules! settings {
             Err(Error::invalid_argument(format!("no setting {key}")))
         }
 
+        impl Setting {
+            /// Checks its value by its key's check, reading nothing.
+            ///
+            /// # Errors
+            ///
+            /// [`Error::invalid_argument`] for an unknown key, a wrong type or
+            /// a failed check.
+            pub(crate) fn validate(&self) -> Result<(), Error> {
+                let key = self.key.as_str();
+                $(
+                    if key == stringify!($key) {
+                        let description = description(&[$($doc),+]);
+                        let typed: $type = serde_json::from_value(self.value.clone())
+                            .wrap(Kind::InvalidArgument)
+                            .context(format_args!("setting {key} must be a {}", stringify!($type)))
+                            .field("value", format!("not a {}", stringify!($type)))?;
+                        let valid: fn(&$type) -> bool = $valid;
+                        ensure!(
+                            valid(&typed),
+                            Error::invalid_argument(format!(
+                                "setting {key}: the value is refused. {description}"
+                            ))
+                            .field("value", "refused by the setting's check")
+                        );
+                        return Ok(());
+                    }
+                )+
+                Err(Error::invalid_argument(format!("no setting {key}")))
+            }
+        }
+
         /// Every key, in declaration order: a public or private one with
         /// its value (its default when no row is kept), a secret one only
         /// as set or not; one read.
@@ -107,7 +134,7 @@ macro_rules! settings {
         /// # Errors
         ///
         /// The read, or a kept value that is not its key's type.
-        pub(crate) async fn list(conn: &mut Conn) -> anyhow::Result<Vec<Listed>> {
+        pub(crate) async fn list(conn: &mut Conn) -> error::Result<Vec<Listed>> {
             let kept = db::find_all(conn).await?;
             Ok(vec![$({
                 let (key, visibility) = (stringify!($key), settings!(@visibility $visibility));
@@ -125,8 +152,8 @@ macro_rules! settings {
                             key,
                             kept.get(key).map(String::as_str),
                             || $default,
-                        )?)?,
-                        default: serde_json::to_value::<$type>($default)?,
+                        )?).wrap(error::Kind::Internal)?,
+                        default: serde_json::to_value::<$type>($default).wrap(error::Kind::Internal)?,
                         public: visibility == Visibility::Public,
                         description,
                         type_name: stringify!($type).to_owned(),
@@ -137,33 +164,37 @@ macro_rules! settings {
     };
 }
 
-/// Keeps `value` as `key`'s at `now` (Unix ms), once it parses as the
-/// key's type and passes its check: what `PUT /v1/settings/{key}` writes.
-/// The setting as written.
+/// The setting `value` makes `key`, once it parses as the key's type and
+/// the key is not secret, unchecked ([`Setting::validate`]): what `PUT
+/// /v1/settings/{key}` may write ([`write`]). Reads nothing.
 ///
 /// # Errors
 ///
-/// [`Error::invalid_argument`] for an unknown key, a wrong type or a failed
-/// check; [`Error::permission_denied`] for a secret key (only server code
-/// sets one, [`put`]); the store.
-pub(crate) async fn write(
-    conn: &mut Conn,
-    key: &str,
-    value: Value,
-    now: i64,
-) -> Result<Setting, Error> {
+/// [`Error::invalid_argument`] for an unknown key or a wrong type;
+/// [`Error::permission_denied`] for a secret key (only server code sets
+/// one, [`put`]).
+pub(crate) fn writable(key: &str, value: Value) -> Result<Setting, Error> {
     let (setting, visibility) = declared(key, value)?;
-    if visibility == Visibility::Secret {
-        return Err(Error::permission_denied(format!(
-            "setting {key} is secret: only the server sets it"
-        )));
-    }
-    let value = setting.value.to_string();
-    db::replace(conn, key, &value, setting.public, now).await?;
+    ensure!(
+        visibility != Visibility::Secret,
+        PermissionDenied,
+        "setting {key} is secret: only the server sets it"
+    );
     Ok(setting)
 }
 
-/// Keeps `value` as `key`'s at `now` (Unix ms), checked as `write`
+/// Keeps `setting` (from [`writable`], validated) at `now` (Unix ms).
+///
+/// # Errors
+///
+/// The store.
+pub(crate) async fn write(conn: &mut Conn, setting: &Setting, now: i64) -> Result<(), Error> {
+    let value = setting.value.to_string();
+    db::replace(conn, &setting.key, &value, setting.public, now).await?;
+    Ok(())
+}
+
+/// Keeps `value` as `key`'s at `now` (Unix ms), checked as [`writable`]
 /// checks it, replacing the row when there is one: server code's writer, a
 /// secret key too. Whether it replaced one.
 ///
@@ -173,10 +204,25 @@ pub(crate) async fn write(
 /// check; the store.
 pub(crate) async fn put(conn: &mut Conn, key: &str, value: Value, now: i64) -> Result<bool, Error> {
     let (setting, _) = declared(key, value)?;
+    setting.validate()?;
     let value = setting.value.to_string();
     let replaced = db::find(conn, key).await?.is_some();
     db::replace(conn, key, &value, setting.public, now).await?;
     Ok(replaced)
+}
+
+/// The public settings' values, by key (the default when never written).
+///
+/// # Errors
+///
+/// The store.
+pub(crate) async fn public(conn: &mut Conn) -> Result<BTreeMap<String, Value>, Error> {
+    let settings = list(conn).await?.into_iter();
+    let public = settings.filter_map(|listed| match listed {
+        Listed::Value(setting) if setting.public => Some((setting.key, setting.value)),
+        _ => None,
+    });
+    Ok(public.collect())
 }
 
 /// The recovery passphrase's key (design 096).
@@ -259,12 +305,13 @@ fn value_of<T: DeserializeOwned>(
     key: &str,
     kept: Option<&str>,
     default: impl FnOnce() -> T,
-) -> anyhow::Result<T> {
-    use anyhow::Context as _;
+) -> error::Result<T> {
+    use error::Context as _;
     kept.map_or_else(
         || Ok(default()),
         |kept| {
             serde_json::from_str(kept)
+                .wrap(error::Kind::Internal)
                 .with_context(|| format!("kept setting {key} is not its type"))
         },
     )

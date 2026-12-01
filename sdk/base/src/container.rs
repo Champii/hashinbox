@@ -8,8 +8,9 @@ use std::{
 
 use crate::{
     Address, Addressed, Assets, Network, NetworkConfig, Networked, Service, ServiceFactory, Stats,
-    Storage, Transaction, TransactionError, TransactionErrorKind, WalletError, WalletErrorKind,
+    Storage, Transaction, TransactionError, TransactionErrorKind,
 };
+use error::Error;
 
 /// How a network gets its one client.
 pub trait Transport: Send + Sync {
@@ -27,11 +28,14 @@ impl Transport for Simple {
     }
 }
 
+/// A network's service, or why it did not build.
+type Built = Result<Arc<Service>, Arc<Error>>;
+
 /// Every registered network: its service (or why it did not build) and its
 /// transport. It names no chain; every call is keyed by network.
 pub struct Container<T: Transport> {
     storage: Storage,
-    services: RwLock<BTreeMap<Network, Result<Arc<Service>, String>>>,
+    services: RwLock<BTreeMap<Network, Built>>,
     transports: RwLock<BTreeMap<Network, Arc<T>>>,
 }
 
@@ -56,7 +60,7 @@ impl<T: Transport> Container<T> {
         let service = F::new(&config)
             .and_then(|factory| factory.service(&self.storage, transport.client()))
             .map(Arc::new)
-            .map_err(|error| format!("{:#}", error.context(label)));
+            .map_err(|error| Arc::new(error.context(label)));
         write(&self.services).insert(network.clone(), service);
         write(&self.transports).insert(network, Arc::new(transport));
         self
@@ -66,19 +70,21 @@ impl<T: Transport> Container<T> {
     ///
     /// # Errors
     ///
-    /// `Unsupported` for a network that is not registered, or that did not
+    /// `unsupported` for a network that is not registered, or that did not
     /// build (with why).
-    pub fn service(&self, on: &impl Networked) -> anyhow::Result<Arc<Service>> {
+    pub fn service(&self, on: &impl Networked) -> error::Result<Arc<Service>> {
         let services = read(&self.services);
         let Some(service) = services.get(on.network()) else {
-            return Err(unsupported().into());
+            error::bail!(
+                NotFound,
+                reason = "unsupported",
+                "network is not configured"
+            );
         };
-        service.clone().map_err(|reason| {
-            WalletError::new(
-                WalletErrorKind::Unsupported,
-                format!("network did not build: {reason}"),
-            )
-            .into()
+        service.clone().map_err(|error| {
+            Error::not_found(format!("network did not build: {error:#}"))
+                .with_reason("unsupported")
+                .caused_by(error)
         })
     }
 
@@ -86,12 +92,12 @@ impl<T: Transport> Container<T> {
     ///
     /// # Errors
     ///
-    /// `Unsupported` for a network that is not registered.
-    pub fn transport(&self, on: &impl Networked) -> anyhow::Result<Arc<T>> {
+    /// `unsupported` for a network that is not registered.
+    pub fn transport(&self, on: &impl Networked) -> error::Result<Arc<T>> {
         read(&self.transports)
             .get(on.network())
             .cloned()
-            .ok_or_else(|| unsupported().into())
+            .ok_or_else(|| Error::not_found("network is not configured").with_reason("unsupported"))
     }
 
     /// The networks that built, in order.
@@ -125,8 +131,8 @@ impl<T: Transport> Container<T> {
     ///
     /// # Errors
     ///
-    /// `Unsupported` for an unregistered network; `InvalidAddress` otherwise.
-    pub fn parse(&self, address: &impl Addressed) -> anyhow::Result<Address> {
+    /// `unsupported` for an unregistered network; `invalid_address` otherwise.
+    pub fn parse(&self, address: &impl Addressed) -> error::Result<Address> {
         let service = self.service(address.network())?;
         service
             .wallets
@@ -145,11 +151,8 @@ impl<T: Transport> Container<T> {
         network: &Network,
         transaction: &Transaction,
     ) -> Result<(), TransactionError> {
-        let service = self.service(network).map_err(|_| {
-            TransactionError::new(
-                TransactionErrorKind::Unsupported,
-                "network is not configured",
-            )
+        let service = self.service(network).map_err(|error| {
+            TransactionError::new(TransactionErrorKind::Unsupported, format!("{error:#}"))
         })?;
         service.wallets.broadcaster.broadcast(transaction).await
     }
@@ -161,10 +164,6 @@ impl<T: Transport> Container<T> {
             .filter_map(|(network, service)| Some((network.clone(), service.clone().ok()?)))
             .collect()
     }
-}
-
-fn unsupported() -> WalletError {
-    WalletError::new(WalletErrorKind::Unsupported, "network is not configured")
 }
 
 // Each critical section is one insert or one read, so a panic cannot leave a

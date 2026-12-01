@@ -35,6 +35,13 @@ pub(crate) struct Quote {
     pub(crate) at: u64,
 }
 
+/// A market and when it last answered.
+pub(crate) struct Quoted {
+    pub(crate) market: Market,
+    /// Unix ms; `None`: no candle kept.
+    pub(crate) last_at: Option<i64>,
+}
+
 /// The `market` table's statements.
 pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]

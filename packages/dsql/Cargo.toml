@@ -15,7 +15,7 @@ pg = ["diesel/postgres_backend", "diesel-async/postgres", "decimal?/pg"]
 decimal = ["dep:decimal", "decimal/diesel"]
 
 [dependencies]
-anyhow.workspace = true
+error = { path = "../error", features = ["diesel"] }
 diesel = { version = "=2.3.14", default-features = false }
 diesel-async = { version = "0.9", default-features = false, features = ["deadpool"] }
 # diesel-async's pool, with a runtime so `Pool::conn` can time out.
@@ -33,7 +33,6 @@ dsql = { path = ".", default-features = false, features = ["decimal"] }
 decimal = { path = "../decimal" }
 tokio = { version = "=1.49.0", features = ["macros", "rt-multi-thread"] }
 libsqlite3-sys.workspace = true
-anyhow.workspace = true
 
 [lints]
 workspace = true

@@ -14,7 +14,7 @@ impl BlockStore for Stores {
     /// (`wallet asset kind amount txid position total`, info), and each
     /// watched transaction found as `index.found` (`txid position
     /// reverted`, info).
-    fn insert<'a>(&'a self, blocks: &'a Blocks) -> Future<'a, anyhow::Result<Kept>> {
+    fn insert<'a>(&'a self, blocks: &'a Blocks) -> Future<'a, ::error::Result<Kept>> {
         Box::pin(async move {
             let mut conn = self.db.conn().await?;
             let kept = dsql::begin(&mut conn, async |tx| {
@@ -54,7 +54,7 @@ impl BlockStore for Stores {
     fn find_last<'a>(
         &'a self,
         network: &'a Network,
-    ) -> Future<'a, anyhow::Result<Option<BlockHeader>>> {
+    ) -> Future<'a, ::error::Result<Option<BlockHeader>>> {
         Box::pin(async move {
             dsql::with_conn(&self.db, async |c| {
                 block::db::find_below(c, network, i64::MAX).await
@@ -65,7 +65,7 @@ impl BlockStore for Stores {
         })
     }
 
-    fn delete<'a>(&'a self, network: &'a Network, from: u64) -> Future<'a, anyhow::Result<()>> {
+    fn delete<'a>(&'a self, network: &'a Network, from: u64) -> Future<'a, ::error::Result<()>> {
         Box::pin(async move {
             let from = int(from)?;
             let mut conn = self.db.conn().await?;

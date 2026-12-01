@@ -16,12 +16,12 @@ use crate::models::Caller;
 use crate::models::Session;
 
 use super::networks::NetworkPath;
-use crate::error::Error;
 use crate::{
     api::AppState,
-    models::{NetworkName, Route},
+    models::{NetworkName, Route, Routes},
     usecase::networks,
 };
+use error::Error;
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
     OpenApiRouter::new().routes(routes!(list, replace))
@@ -110,9 +110,11 @@ async fn replace(
 ) -> Result<Json<RoutesResponse>, Error> {
     scope::require!(caller, "com.hashinbox.networks.routes");
     let Json(request) = request?;
+    let routes = Routes::new(request.routes);
+    routes.validate()?;
     let network = path.network();
     let routes = dsql::with_conn(&state.db, async |c| {
-        networks::replace_routes(&state.container, c, &network, request.routes).await
+        networks::replace_routes(&state.container, c, &network, routes).await
     });
     Ok(Json(RoutesResponse {
         routes: routes.await?,

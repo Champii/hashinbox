@@ -130,12 +130,12 @@ fn seeded() -> (tempfile::TempDir, Store) {
 
 /// Tags the wallet of `address`, kept watch-only first when it is not;
 /// whether its tags changed.
-fn tag_with(store: &mut Store, address: &Address, name: &str) -> anyhow::Result<bool> {
+fn tag_with(store: &mut Store, address: &Address, name: &str) -> error::Result<bool> {
     store.run(async |conn| {
         wallet::db::insert(conn, &Wallet::from_address(address)?).await?;
         wallet::db::set_tag(conn, &wallet::WalletId::of(address)?, name, true)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("the wallet is kept"))
+            .ok_or_else(|| error::Error::not_found("the wallet is kept"))
     })
 }
 
@@ -617,7 +617,7 @@ type Plan = Vec<(String, String, String)>;
 
 /// The jobs `send` starts over the store with `this` (native indexes by
 /// name) kept, each spend priced 100 sats.
-fn plan(store: &mut Store, send: &SendInput, this: &[&str]) -> anyhow::Result<Plan> {
+fn plan(store: &mut Store, send: &SendInput, this: &[&str]) -> error::Result<Plan> {
     let network = network();
     let assets = [("native", 8), ("tok", 2)]
         .into_iter()

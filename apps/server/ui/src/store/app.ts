@@ -35,7 +35,7 @@ export function notify(text: string, bad = false): void {
 
 /** `error` as a red toast; a 401 is the session's end, said once already. */
 export function fail(error: unknown): void {
-  const failure = ApiError.from(error);
+  const failure = ApiError.wrap(error);
   if (failure.status === 401) return;
   notify(failure.message, true);
 }

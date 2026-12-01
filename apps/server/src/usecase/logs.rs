@@ -10,7 +10,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use dsql::{Conn, Page, Pooled};
+use dsql::{Page, Pooled};
 use futures_util::{Stream, StreamExt as _};
 use tokio::sync::{broadcast, mpsc};
 use tracing::{
@@ -28,7 +28,6 @@ use tracing_subscriber::{
     registry::{LookupSpan, Scope},
 };
 
-use crate::error::Error;
 use crate::{
     db::Db,
     events,
@@ -280,29 +279,6 @@ impl Fields {
     }
 }
 
-/// A page of the kept entries `filter` reads: newest first; oldest first
-/// from `filter.after`.
-///
-/// # Errors
-///
-/// The read.
-pub(crate) async fn find_page(
-    conn: &mut Conn,
-    filter: LogFilter,
-    page: Page<i64>,
-) -> Result<Vec<Log>, Error> {
-    Ok(log::db::find_page(conn, &filter, page).await?)
-}
-
-/// Every event (`target`) an entry is kept of, each once, in order.
-///
-/// # Errors
-///
-/// The read.
-pub(crate) async fn targets(conn: &mut Conn) -> Result<Vec<String>, Error> {
-    Ok(log::db::find_targets(conn).await?)
-}
-
 /// What a feed listener hears.
 pub(crate) enum Heard {
     /// An entry its filter reads.
@@ -366,7 +342,7 @@ fn stored(
                 after: Some(cursor?),
                 limit: PAGE,
             };
-            let logs = find_page(&mut conn, filter, page).await.ok()?;
+            let logs = log::db::find_page(&mut conn, &filter, page).await.ok()?;
             let logs: Vec<Log> = logs.into_iter().filter(|log| log.id < before).collect();
             let full = i64::try_from(logs.len()) == Ok(PAGE);
             let next = logs.last().map(|log| log.id).filter(|_| full);

@@ -7,12 +7,12 @@ use std::sync::Arc;
 
 use tracing::Instrument as _;
 
-use anyhow::{Result, ensure};
+use error::{Result, ensure};
 
 use super::{CLOSES, IndexState, Indexed, IntoIndex, Progress, Skipped, behind, lowest_next};
 use crate::{
     Address, Addressed, Asset, Balances, Chained, Future, Holding, Indexes, Line, Network,
-    Networked, NotServed, WalletError, WalletErrorKind,
+    Networked, NotServed,
 };
 
 /// Where a new watch starts.
@@ -124,6 +124,8 @@ impl IntoIndex<WalletIndex> for WalletIndexTarget {
             let network = self.chain.network();
             ensure!(
                 self.address.network == *network && self.asset.network() == network,
+                InvalidArgument,
+                reason = "wrong_network",
                 "{:?} or {:?} is not of {network:?}",
                 self.address.network,
                 self.asset
@@ -135,13 +137,10 @@ impl IntoIndex<WalletIndex> for WalletIndexTarget {
             };
             ensure!(
                 requested_from <= tips.position,
-                WalletError::new(
-                    WalletErrorKind::InvalidStart,
-                    format!(
-                        "start {requested_from} is above the tip {}: start at it or below",
-                        tips.position
-                    ),
-                )
+                InvalidArgument,
+                reason = "invalid_start",
+                "start {requested_from} is above the tip {}: start at it or below",
+                tips.position
             );
             let confirmations = self.chain.confirmations();
             let birthday = match self.chain.line() {
@@ -149,13 +148,10 @@ impl IntoIndex<WalletIndex> for WalletIndexTarget {
                     let earliest = line.at(tips, confirmations);
                     ensure!(
                         requested_from >= earliest,
-                        WalletError::new(
-                            WalletErrorKind::InvalidStart,
-                            format!(
-                                "start {requested_from} is more than this network's max_depth \
-                                 of {depth} positions below the tip: start at {earliest} or later"
-                            ),
-                        )
+                        InvalidArgument,
+                        reason = "invalid_start",
+                        "start {requested_from} is more than this network's max_depth \
+                         of {depth} positions below the tip: start at {earliest} or later"
                     );
                     requested_from
                 }
@@ -403,9 +399,8 @@ mod tests {
         let error = index(Line::Depth(30), false, Birthday::At(69))
             .await
             .unwrap_err();
-        let refused = error.downcast_ref::<WalletError>().unwrap();
-        assert_eq!(refused.kind, WalletErrorKind::InvalidStart);
-        assert!(refused.message.contains("start at 70"), "{refused}");
+        assert_eq!(error.reason.as_deref(), Some("invalid_start"));
+        assert!(error.message.contains("start at 70"), "{error}");
         for (start, from) in [(Birthday::At(70), 70), (Birthday::Fresh, 100)] {
             let index = index(Line::Depth(30), false, start).await.unwrap();
             assert_eq!((index.requested_from, index.birthday), (from, from));
@@ -422,8 +417,7 @@ mod tests {
         ] {
             for start in [101, u64::MAX] {
                 let error = index(line, settles, Birthday::At(start)).await.unwrap_err();
-                let refused = error.downcast_ref::<WalletError>().unwrap();
-                assert_eq!(refused.kind, WalletErrorKind::InvalidStart, "{refused}");
+                assert_eq!(error.reason.as_deref(), Some("invalid_start"), "{error}");
             }
             assert!(index(line, settles, Birthday::At(100)).await.is_ok());
         }

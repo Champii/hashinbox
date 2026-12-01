@@ -7,7 +7,7 @@
   "exports": "./src/index.ts",
   "engines": { "node": ">=20" },
   "scripts": {
-    "check": "tsc --noEmit -p . && prettier --check src/client.ts src/scope.ts src/secret.ts src/session.ts src/index.ts tests examples",
+    "check": "tsc --noEmit -p . && prettier --check src/client.ts src/middleware.ts src/scope.ts src/secret.ts src/session.ts src/index.ts tests examples",
     "test": "node --import ./tests/hooks.js --test tests/*.test.ts"
   },
   "devDependencies": {

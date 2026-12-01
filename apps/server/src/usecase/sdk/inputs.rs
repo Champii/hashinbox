@@ -8,7 +8,7 @@ use super::Stores;
 use crate::models::leg;
 
 impl InputStore for Stores {
-    fn find_unspent<'a>(&'a self, addresses: &'a [Address]) -> Future<'a, anyhow::Result<Inputs>> {
+    fn find_unspent<'a>(&'a self, addresses: &'a [Address]) -> Future<'a, ::error::Result<Inputs>> {
         let mut by_network: BTreeMap<Network, Vec<String>> = BTreeMap::new();
         for address in addresses {
             by_network

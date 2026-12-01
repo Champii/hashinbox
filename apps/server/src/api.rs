@@ -1,7 +1,7 @@
 //! The HTTP transport: one module per resource, assembled into the router and
 //! the OpenAPI document. A handler reads and checks its request, calls one
 //! usecase (`crate::usecase`, where the logic is) and answers its result with
-//! a status, or its [`crate::error::Error`]. A shape several
+//! a status, or its [`error::Error`]. A shape several
 //! endpoints share is a model (`crate::models`); each endpoint's own request
 //! and response bodies live in its resource file.
 
@@ -11,7 +11,10 @@ mod state;
 
 use std::sync::Arc;
 
-use axum::{Extension, Router, middleware::from_fn_with_state};
+use axum::{
+    Extension, Router,
+    middleware::{from_fn, from_fn_with_state},
+};
 
 use utoipa::OpenApi;
 
@@ -19,7 +22,8 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use utoipa::IntoParams;
 
-use crate::error::Error;
+use error::{Context as _, Error};
+
 pub(crate) use state::AppState;
 
 /// The document root: title, version, description and servers. Title and
@@ -66,7 +70,10 @@ impl utoipa::Modify for Bearer {
             .bearer_format("JWT")
             .description(Some(
                 "A session's JWT (`POST /v1/session`), or a key's secret `his/…`. A GET \
-                 route also takes the JWT as `?token=`.",
+                 route also takes the JWT as `?token=`. A password or passphrase login's \
+                 session past half its lifetime is renewed on any response but a 401: \
+                 response header `X-Session` carries a new JWT (same user, scopes and `amr`, \
+                 issued now for the same length) to send from then on. A key's never is.",
             ))
             .build();
         let components = document.components.get_or_insert_with(Default::default);
@@ -105,7 +112,8 @@ pub(crate) fn openapi() -> utoipa::openapi::OpenApi {
 /// The complete API router: every route under `config`'s body limit
 /// ([`http_server::protected_router`], given no token), and every route
 /// behind one middleware (`middleware::authenticate`) checking the bearer
-/// token against `state`'s users and keys. The OpenAPI contract is built
+/// token against `state`'s users and keys; outermost, one logging every
+/// error response (`middleware::log_errors`). The OpenAPI contract is built
 /// from the same handlers.
 ///
 /// # Errors
@@ -120,7 +128,8 @@ pub(crate) fn router(
     let authenticate = from_fn_with_state(state.clone(), middleware::authenticate);
     let routes = routes.layer(authenticate).with_state(state);
     let routes = http_server::protected_router(routes, config)?;
-    Ok(routes.layer(Extension(Arc::new(contract))))
+    let routes = routes.layer(Extension(Arc::new(contract)));
+    Ok(routes.layer(from_fn(middleware::log_errors)))
 }
 
 /// 201 for what a create made, 200 for what it found already kept.
@@ -148,11 +157,6 @@ impl IndexParams {
     /// The page these ask for ([`dsql::Page::parse`]); a 400 named after
     /// the list's `name` otherwise.
     pub(crate) fn page<K: dsql::Cursor>(&self, name: &str) -> Result<dsql::Page<K>, Error> {
-        dsql::Page::parse(self.cursor.as_deref(), self.limit).map_err(|error| {
-            Error::invalid_argument(match error {
-                dsql::PageError::Limit => format!("{name} limit must be between 1 and 500"),
-                dsql::PageError::Cursor => format!("{name} cursor is invalid"),
-            })
-        })
+        dsql::Page::parse(self.cursor.as_deref(), self.limit).context(name)
     }
 }

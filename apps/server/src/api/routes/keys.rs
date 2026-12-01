@@ -17,13 +17,14 @@ use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use error::Error;
+
 use crate::{
     api::{AppState, IndexParams},
-    error::Error,
-    models::{Caller, UserKey},
+    models::{Caller, UserKey, user, user_key},
     usecase::{
         keys::{self, NewKey},
-        sessions::Packed,
+        sessions::{self, Packed},
     },
 };
 
@@ -73,7 +74,7 @@ async fn list(
     let page = index.page("key list")?;
     let limit = page.limit;
     let keys = dsql::with_conn(&state.db, async |c| {
-        keys::list_page(c, &caller.user.id, page).await
+        user_key::db::find_page_of_user(c, &caller.user.id, page).await
     })
     .await?;
     Ok(Json(ListResponse {
@@ -98,6 +99,18 @@ struct CreateRequest {
     #[serde(default)]
     #[schema(nullable = false)]
     expires_at: Option<i64>,
+}
+
+impl CreateRequest {
+    /// Checks it, reading nothing: a name (trimmed) of 1 to 128
+    /// characters, `scopes` this server knows.
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        user::check_name(self.name.trim())?;
+        if let Some(scopes) = &self.scopes {
+            sessions::unpacked(scopes)?;
+        }
+        Ok(())
+    }
 }
 
 /// A key created, and its secret, shown this once.
@@ -137,12 +150,9 @@ async fn create(
 ) -> Result<(StatusCode, Json<CreateResponse>), Error> {
     scope::require!(caller, "com.hashinbox.users.keys");
     let Json(request) = request?;
-    let name = request.name.trim();
-    if !(1..=128).contains(&name.chars().count()) {
-        return Err(Error::invalid_argument("name must be 1 to 128 characters"));
-    }
+    request.validate()?;
     let new = NewKey {
-        name: name.to_owned(),
+        name: request.name.trim().to_owned(),
         scopes: request.scopes,
         expires_at: request.expires_at,
     };

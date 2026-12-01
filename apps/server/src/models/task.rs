@@ -2,8 +2,9 @@
 //! statements behind `tasks::Store` (`crate::usecase::tasks`), the queue's
 //! rules among them: line order, conflicts, skips, expiry and leases.
 
-use anyhow::Context as _;
 use diesel::{prelude::*, sqlite::Sqlite};
+use error::Context as _;
+use error::Wrap as _;
 use tasks::{Id, Job, Status, Topic};
 
 use super::{int, schema::q, uint};
@@ -50,16 +51,18 @@ pub(crate) const fn status_of(status: i32) -> Status {
 /// The row of a job. Fails when a time or the attempts are above SQLite's
 /// integer range.
 impl TryFrom<&Job> for Task {
-    type Error = anyhow::Error;
+    type Error = error::Error;
 
-    fn try_from(job: &Job) -> anyhow::Result<Self> {
+    fn try_from(job: &Job) -> error::Result<Self> {
         Ok(Self {
             topic: job.topic.to_string(),
             kind: job.kind.clone(),
             status: status(job.status),
             run_at: int(job.run_at)?,
             deadline: job.deadline.map(int).transpose()?,
-            attempts: i32::try_from(job.attempts).context("attempts are above range")?,
+            attempts: i32::try_from(job.attempts)
+                .wrap(error::Kind::Internal)
+                .context("attempts are above range")?,
             reason: job.reason.clone(),
             input: job.input.to_string(),
             state: job.state.as_ref().map(ToString::to_string),
@@ -69,7 +72,7 @@ impl TryFrom<&Job> for Task {
 
 impl Task {
     /// The job of row `id`. Fails when a stored value does not read back.
-    pub(crate) fn into_job(self, id: i64) -> anyhow::Result<Job> {
+    pub(crate) fn into_job(self, id: i64) -> error::Result<Job> {
         let row = self;
         Ok(Job {
             id: Id(uint(id)?),
@@ -78,13 +81,18 @@ impl Task {
             status: status_of(row.status),
             run_at: uint(row.run_at)?,
             deadline: row.deadline.map(uint).transpose()?,
-            attempts: u32::try_from(row.attempts).context("stored attempts are negative")?,
+            attempts: u32::try_from(row.attempts)
+                .wrap(error::Kind::Internal)
+                .context("stored attempts are negative")?,
             reason: row.reason,
-            input: serde_json::from_str(&row.input).context("stored input")?,
+            input: serde_json::from_str(&row.input)
+                .wrap(error::Kind::Internal)
+                .context("stored input")?,
             state: row
                 .state
                 .map(|state| serde_json::from_str(&state))
                 .transpose()
+                .wrap(error::Kind::Internal)
                 .context("stored state")?,
         })
     }

@@ -53,6 +53,7 @@ impl From<&NetworkAsset> for base::AssetConfig {
 pub(crate) mod db {
     use diesel::{prelude::*, sqlite::Sqlite};
     use dsql::{Conn, InsertAll as _, prelude::RunQueryDsl};
+    use error::Wrap as _;
 
     use super::{NetworkAsset, NetworkAssetKind};
     use crate::models::schema::network_asset;
@@ -75,7 +76,7 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When the read fails, or a row does not decode.
-    pub(crate) async fn find_one_per_ticker(conn: &mut Conn) -> anyhow::Result<Vec<NetworkAsset>> {
+    pub(crate) async fn find_one_per_ticker(conn: &mut Conn) -> error::Result<Vec<NetworkAsset>> {
         use network_asset::dsl;
         let rows: Vec<Row> = dsl::network_asset
             .select(Row::as_select())
@@ -104,7 +105,7 @@ pub(crate) mod db {
         conn: &mut Conn,
         chain: &str,
         network: &str,
-    ) -> anyhow::Result<Vec<NetworkAsset>> {
+    ) -> error::Result<Vec<NetworkAsset>> {
         use network_asset::dsl;
         let rows: Vec<Row> = dsl::network_asset
             .filter(dsl::chain.eq(chain))
@@ -125,7 +126,7 @@ pub(crate) mod db {
         chain: &str,
         network: &str,
         assets: &[NetworkAsset],
-    ) -> anyhow::Result<()> {
+    ) -> error::Result<()> {
         let rows: Vec<_> = assets
             .iter()
             .map(|asset| {
@@ -150,14 +151,19 @@ pub(crate) mod db {
     }
 
     /// `row` decoded.
-    fn decoded(row: Row) -> anyhow::Result<NetworkAsset> {
+    fn decoded(row: Row) -> error::Result<NetworkAsset> {
         Ok(NetworkAsset {
             asset: row.asset,
-            kind: serde_json::from_value::<NetworkAssetKind>(row.kind.into())?,
+            kind: serde_json::from_value::<NetworkAssetKind>(row.kind.into())
+                .wrap(error::Kind::Internal)?,
             contract: row.contract,
             ticker: row.ticker,
-            decimals: u32::try_from(row.decimals)?,
-            display_decimals: row.display_decimals.map(u32::try_from).transpose()?,
+            decimals: u32::try_from(row.decimals).wrap(error::Kind::Internal)?,
+            display_decimals: row
+                .display_decimals
+                .map(u32::try_from)
+                .transpose()
+                .wrap(error::Kind::Internal)?,
         })
     }
 }

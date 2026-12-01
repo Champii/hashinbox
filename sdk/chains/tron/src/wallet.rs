@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use base::{
     Address, Addressed, Asset, Decimal, Future, Network, Networked, Signer, TransactionError,
-    WalletError, WalletErrorKind,
 };
 use crypto::{Curve, SecretBytes};
+use error::{Kind, ResultExt as _};
 
 use crate::builder::Builder;
 use crate::{KeyPair, Tokens, fee::Estimator, rpc::Client};
@@ -34,15 +34,15 @@ impl base::WalletFactory for WalletFactory {
         }
     }
 
-    fn generate(&self) -> Future<'_, anyhow::Result<SecretBytes>> {
+    fn generate(&self) -> Future<'_, error::Result<SecretBytes>> {
         Box::pin(async move { Ok(KeyPair::generate(self.rpc.network())?.secret()) })
     }
 
-    fn from_pk(&self, secret: SecretBytes) -> Future<'_, anyhow::Result<Arc<dyn base::Wallet>>> {
+    fn from_pk(&self, secret: SecretBytes) -> Future<'_, error::Result<Arc<dyn base::Wallet>>> {
         Box::pin(async move {
-            let key = KeyPair::import(&secret, self.rpc.network()).map_err(|error| {
-                WalletError::new(WalletErrorKind::InvalidSecret, error.to_string())
-            })?;
+            let key = KeyPair::import(&secret, self.rpc.network())
+                .with_kind(Kind::InvalidArgument)
+                .with_reason("invalid_secret")?;
             let wallet: Arc<dyn base::Wallet> = Arc::new(Wallet {
                 key,
                 factory: self.clone(),
@@ -52,7 +52,7 @@ impl base::WalletFactory for WalletFactory {
     }
 
     /// 64 hexadecimal digits, `0x` optional.
-    fn from_pk_text(&self, text: &str) -> Future<'_, anyhow::Result<Arc<dyn base::Wallet>>> {
+    fn from_pk_text(&self, text: &str) -> Future<'_, error::Result<Arc<dyn base::Wallet>>> {
         let text = text.trim();
         let digits = text
             .strip_prefix("0x")
@@ -62,19 +62,16 @@ impl base::WalletFactory for WalletFactory {
             .ok()
             .filter(|secret| secret.as_bytes().len() == 32)
             .ok_or_else(|| {
-                WalletError::new(
-                    WalletErrorKind::InvalidSecret,
-                    "a Tron key is 64 hexadecimal digits, 0x optional",
-                )
+                error::Error::invalid_argument("a Tron key is 64 hexadecimal digits, 0x optional")
+                    .with_reason("invalid_secret")
             });
         Box::pin(async move { self.from_pk(secret?).await })
     }
 
     /// `T…` Base58Check, or `41` and 40 hex digits. Returns the `T…` text.
-    fn parse_address(&self, text: &str) -> anyhow::Result<Address> {
-        let address = crate::Address::parse(text, self.rpc.network()).map_err(|error| {
-            WalletError::new(WalletErrorKind::InvalidAddress, format!("{error:#}"))
-        })?;
+    fn parse_address(&self, text: &str) -> error::Result<Address> {
+        let address =
+            crate::Address::parse(text, self.rpc.network()).with_reason("invalid_address")?;
         Ok(address.into())
     }
 

@@ -11,7 +11,8 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use crate::{
     api::{AppState, Error},
     config::VERSION,
-    usecase::{settings, users},
+    models::setting,
+    usecase::users,
 };
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
@@ -52,6 +53,6 @@ async fn read(State(state): State<Arc<AppState>>) -> Result<Json<ReadResponse>, 
     Ok(Json(ReadResponse {
         version: VERSION.to_owned(),
         missing_root: (!root_exists).then_some(true),
-        settings: settings::public(&mut conn).await?,
+        settings: setting::public(&mut conn).await?,
     }))
 }

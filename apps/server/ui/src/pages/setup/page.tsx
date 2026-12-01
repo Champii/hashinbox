@@ -10,7 +10,7 @@ import { Welcome } from '@/_components/welcome';
 const MIN = 8;
 
 function problemOf(error: unknown): string {
-  return ApiError.from(error).message;
+  return ApiError.wrap(error).message;
 }
 
 /**

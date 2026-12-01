@@ -47,25 +47,21 @@ impl<A: Ord + Copy + FromStr> Tokens<A> {
     /// `Unsupported` for neither the native coin nor an allowlisted token of
     /// this network.
     pub fn contract(&self, asset: &Asset) -> Result<Option<A>, TransactionError> {
-        if asset.network != self.network {
-            return Err(unsupported());
-        }
-        if asset.is_native() {
+        let ours = asset.network == self.network;
+        if ours && asset.is_native() {
             return Ok(None);
         }
-        let address = asset.id.parse().map_err(|_| unsupported())?;
-        if !self.contains(&address) {
-            return Err(unsupported());
-        }
-        Ok(Some(address))
+        let address = asset.id.parse::<A>().ok();
+        address
+            .filter(|address| ours && self.contains(address))
+            .map(Some)
+            .ok_or_else(|| {
+                TransactionError::new(
+                    TransactionErrorKind::Unsupported,
+                    "not the native coin or an allowlisted token of this network",
+                )
+            })
     }
-}
-
-fn unsupported() -> TransactionError {
-    TransactionError::new(
-        TransactionErrorKind::Unsupported,
-        "not the native coin or an allowlisted token of this network",
-    )
 }
 
 #[cfg(test)]

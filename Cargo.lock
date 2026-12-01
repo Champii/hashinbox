@@ -394,12 +394,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "anyhow"
-version = "1.0.104"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
-
-[[package]]
 name = "argon2"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -770,10 +764,10 @@ dependencies = [
 name = "base"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "base",
  "crypto",
  "decimal",
+ "error",
  "futures-executor",
  "rpc",
  "serde",
@@ -1093,11 +1087,11 @@ dependencies = [
 name = "chain-bitcoin"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "base",
  "bitcoin",
  "chain-bitcoin",
  "crypto",
+ "error",
  "rpc",
  "serde",
  "serde_json",
@@ -1111,10 +1105,10 @@ dependencies = [
  "alloy-consensus",
  "alloy-eips",
  "alloy-primitives",
- "anyhow",
  "base",
  "chain-ethereum",
  "crypto",
+ "error",
  "futures-executor",
  "rpc",
  "serde_json",
@@ -1129,10 +1123,10 @@ dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-eth",
  "alloy-sol-types",
- "anyhow",
  "base",
  "chain-ethereum",
  "crypto",
+ "error",
  "futures-executor",
  "num-bigint",
  "rpc",
@@ -1145,13 +1139,13 @@ dependencies = [
 name = "chain-solana"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "base",
  "base64",
  "bincode",
  "bs58",
  "chain-solana",
  "crypto",
+ "error",
  "futures-executor",
  "getrandom 0.3.4",
  "rpc",
@@ -1173,10 +1167,10 @@ name = "chain-tron"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
- "anyhow",
  "base",
  "chain-tron",
  "crypto",
+ "error",
  "futures-executor",
  "k256",
  "num-bigint",
@@ -1394,6 +1388,7 @@ dependencies = [
  "bs58",
  "crc",
  "ed25519-dalek",
+ "error",
  "hex",
  "k256",
  "rand_core 0.6.4",
@@ -1565,6 +1560,7 @@ version = "0.1.0"
 dependencies = [
  "bigdecimal",
  "diesel",
+ "error",
  "num-bigint",
 ]
 
@@ -1777,12 +1773,12 @@ dependencies = [
 name = "dsql"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "deadpool",
  "decimal",
  "diesel",
  "diesel-async",
  "dsql",
+ "error",
  "libsqlite3-sys",
  "serde",
  "serde_json",
@@ -1926,6 +1922,7 @@ dependencies = [
  "diesel",
  "serde",
  "serde_json",
+ "tokio",
  "utoipa",
 ]
 
@@ -2220,7 +2217,6 @@ dependencies = [
  "alloy-consensus",
  "alloy-eips",
  "alloy-primitives",
- "anyhow",
  "axum",
  "base",
  "base64",
@@ -2235,6 +2231,7 @@ dependencies = [
  "crypto",
  "diesel",
  "dsql",
+ "error",
  "futures-executor",
  "futures-util",
  "hex",
@@ -3752,6 +3749,7 @@ dependencies = [
 name = "rpc"
 version = "0.1.0"
 dependencies = [
+ "error",
  "futures-executor",
  "http",
  "jsonrpsee",
@@ -3983,6 +3981,7 @@ dependencies = [
 name = "scope"
 version = "0.1.0"
 dependencies = [
+ "error",
  "futures-executor",
  "scope-macros",
  "serde",
@@ -4765,6 +4764,7 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 name = "tasks"
 version = "0.1.0"
 dependencies = [
+ "error",
  "futures-util",
  "serde",
  "serde_json",
@@ -5118,8 +5118,8 @@ dependencies = [
 name = "trigger"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "base",
+ "error",
  "futures-executor",
  "serde",
  "serde_json",

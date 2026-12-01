@@ -7,17 +7,18 @@ use std::sync::Arc;
 use axum::{
     Json,
     extract::{State, rejection::JsonRejection},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
 use serde::{Deserialize, Serialize};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use super::session::CreateResponse as IssuedSession;
+use error::{Error, ensure};
+
+use super::session::{CreateResponse as IssuedSession, totp_of};
 use crate::{
     api::AppState,
-    error::Error,
-    models::{Caller, User, UserKey},
-    usecase::users,
+    models::{Caller, User, UserKey, user, user_2fa},
+    usecase::{sessions, users},
 };
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
@@ -30,9 +31,11 @@ pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
 /// The caller's own user, or 403 for a key: a password or a two-factor is
 /// the user's alone.
 fn own_user(caller: &Caller) -> Result<&User, Error> {
-    if caller.key.is_some() {
-        return Err(Error::permission_denied("a key may not change its user"));
-    }
+    ensure!(
+        caller.key.is_none(),
+        PermissionDenied,
+        "a key may not change its user"
+    );
     Ok(&caller.user)
 }
 
@@ -82,7 +85,7 @@ async fn read(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<ReadResponse>, Error> {
     let two_factor = dsql::with_conn(&state.db, async |c| {
-        users::two_factor_of(c, &caller.user.id).await
+        user_2fa::db::find(c, &caller.user.id).await
     })
     .await?;
     Ok(Json(ReadResponse {
@@ -104,6 +107,13 @@ struct UpdateRequest {
     /// asked.
     #[schema(min_length = 8)]
     password: String,
+}
+
+impl UpdateRequest {
+    /// Checks the password as at signup ([`user::check_password`]).
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        user::check_password(&self.password)
+    }
 }
 
 #[utoipa::path(
@@ -132,7 +142,8 @@ async fn update(
 ) -> Result<Json<IssuedSession>, Error> {
     let user = own_user(&caller)?;
     let Json(request) = request?;
-    let hash = users::password_hash(request.password).await?;
+    request.validate()?;
+    let hash = users::hashed(request.password).await?;
     let issued = dsql::with_conn(&state.db, async |c| {
         users::set_password(c, user, &caller.session, &hash).await
     })
@@ -174,28 +185,19 @@ async fn start_two_factor(
     Ok((StatusCode::CREATED, Json(StartResponse { uri })))
 }
 
-/// A two-factor code.
-#[derive(Deserialize, utoipa::ToSchema)]
-#[schema(as = TwoFactorCode)]
-#[serde(deny_unknown_fields)]
-struct CodeRequest {
-    /// The 6 digits the authenticator app shows.
-    code: String,
-}
-
 #[utoipa::path(
     post,
     path = "/v1/user/2fa/confirm",
     operation_id = "two_factor_confirm",
     summary = "Confirm two-factor",
-    description = "Its first valid code turns two-factor on: a login needs a code from now.",
-    request_body = CodeRequest,
+    description = "Its first valid code, the 6 digits the authenticator app shows as header \
+        `X-Totp`, turns two-factor on: a login needs a code from now. No `X-Totp` answers 401 \
+        `totp_required`; a wrong code, or one used already, 401 `wrong_credentials`.",
     security(("bearer" = [])),
     responses(
         (status = 204, description = "On"),
-        (status = 400, description = "Malformed body", body = Error),
-        (status = 401, description = "Missing or invalid bearer token, or a wrong code",
-            body = Error),
+        (status = 401, description = "Missing or invalid bearer token; no code \
+            (`totp_required`); a wrong code (`wrong_credentials`)", body = Error),
         (status = 403, description = "A key calls", body = Error),
         (status = 404, description = "Two-factor was not started", body = Error),
         (status = 503, description = "The store is unavailable", body = Error)
@@ -205,12 +207,12 @@ struct CodeRequest {
 async fn confirm_two_factor(
     caller: Caller,
     State(state): State<Arc<AppState>>,
-    request: Result<Json<CodeRequest>, JsonRejection>,
+    headers: HeaderMap,
 ) -> Result<StatusCode, Error> {
     let user = own_user(&caller)?;
-    let Json(request) = request?;
+    let code = totp_of(&headers).ok_or_else(sessions::totp_required)?;
     dsql::with_conn(&state.db, async |c| {
-        users::confirm_two_factor(c, user, request.code).await
+        users::confirm_two_factor(c, user, code).await
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -221,14 +223,14 @@ async fn confirm_two_factor(
     path = "/v1/user/2fa",
     operation_id = "two_factor_stop",
     summary = "Turn two-factor off",
-    description = "Needs a valid code; logs the user out everywhere.",
-    request_body = CodeRequest,
+    description = "Needs a valid code as header `X-Totp`; logs the user out everywhere. No \
+        `X-Totp` answers 401 `totp_required`; a wrong code, or one used already, 401 \
+        `wrong_credentials`.",
     security(("bearer" = [])),
     responses(
         (status = 204, description = "Off"),
-        (status = 400, description = "Malformed body", body = Error),
-        (status = 401, description = "Missing or invalid bearer token, or a wrong code",
-            body = Error),
+        (status = 401, description = "Missing or invalid bearer token; no code \
+            (`totp_required`); a wrong code (`wrong_credentials`)", body = Error),
         (status = 403, description = "A key calls", body = Error),
         (status = 404, description = "Two-factor was not started", body = Error),
         (status = 503, description = "The store is unavailable", body = Error)
@@ -238,12 +240,12 @@ async fn confirm_two_factor(
 async fn stop_two_factor(
     caller: Caller,
     State(state): State<Arc<AppState>>,
-    request: Result<Json<CodeRequest>, JsonRejection>,
+    headers: HeaderMap,
 ) -> Result<StatusCode, Error> {
     let user = own_user(&caller)?;
-    let Json(request) = request?;
+    let code = totp_of(&headers).ok_or_else(sessions::totp_required)?;
     dsql::with_conn(&state.db, async |c| {
-        users::stop_two_factor(c, user, request.code).await
+        users::stop_two_factor(c, user, code).await
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)

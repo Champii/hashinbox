@@ -250,7 +250,10 @@ async fn a_pruned_block_is_not_served() {
         Reply::failure("getblock", -1, "Block not available (pruned data)"),
     ]);
     let error = chain(&script, 6).block(1).await.expect_err("pruned");
-    assert_eq!(NotServed::find(&error), Some(NotServed { position: 1 }));
+    assert_eq!(
+        error.find::<NotServed>().copied(),
+        Some(NotServed { position: 1 })
+    );
 }
 
 #[tokio::test]

@@ -4,7 +4,8 @@
 //! `models::session`'s. The tables are the `user`, `user_key` and
 //! `user_2fa` models; the checks run in `api::middleware`.
 
-use scope::{Scope, Scopes};
+use error::{Error, bail};
+use scope::Scopes;
 
 scope::schema! {
     /// Every scope the server checks, a tree: a resource is the first
@@ -60,10 +61,35 @@ pub(crate) const DEPENDS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// The first of `scopes` [`HASHINBOX`] does not know (a typo); `None`
-/// when it knows each one.
-pub(crate) fn first_unknown(scopes: &Scopes) -> Option<&Scope> {
-    scopes.iter().find(|scope| !HASHINBOX.knows(scope))
+/// Checks [`HASHINBOX`] knows each of `scopes` (a typo is not known).
+///
+/// # Errors
+///
+/// Invalid argument, field `scopes`, naming the first one it does not know.
+pub(crate) fn known(scopes: &Scopes) -> Result<(), Error> {
+    if let Some(unknown) = scopes.iter().find(|scope| !HASHINBOX.knows(scope)) {
+        bail!(
+            InvalidArgument,
+            field = "scopes",
+            "{unknown} is not a known scope"
+        );
+    }
+    Ok(())
+}
+
+/// Checks `within` (an issuer's scopes) covers `scopes`, each expanded.
+///
+/// # Errors
+///
+/// Permission denied, naming the first one wider than `within`.
+pub(crate) fn covered(within: &Scopes, scopes: &Scopes) -> Result<(), Error> {
+    if let Some(wider) = expanded(within).first_uncovered(&expanded(scopes)) {
+        bail!(
+            PermissionDenied,
+            "{wider} is wider than the issuer's scopes"
+        );
+    }
+    Ok(())
 }
 
 /// `scopes` and what they need ([`DEPENDS`]): what a session may do.

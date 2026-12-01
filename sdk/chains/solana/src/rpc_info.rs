@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use ::rpc::{Answer, Batch, RawJson, Request};
-use anyhow::Context as _;
 use base::{InfoClient, NodeInfo};
+use error::Context as _;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -23,7 +23,7 @@ impl Info {
         &self,
         method: &str,
         params: Value,
-    ) -> anyhow::Result<T> {
+    ) -> error::Result<T> {
         let reply = self.transport.request(Request::new(method, params)).await;
         decode(method, reply)
     }
@@ -56,11 +56,11 @@ impl InfoClient for Info {
         Self { transport }
     }
 
-    fn tip(&self) -> base::Future<'_, anyhow::Result<u64>> {
+    fn tip(&self) -> base::Future<'_, error::Result<u64>> {
         Box::pin(self.call("getSlot", json!([{ "commitment": CONFIRMED }])))
     }
 
-    fn info(&self) -> base::Future<'_, anyhow::Result<NodeInfo>> {
+    fn info(&self) -> base::Future<'_, error::Result<NodeInfo>> {
         Box::pin(async move {
             let genesis: String = self.call("getGenesisHash", json!([])).await?;
             Ok(NodeInfo {
@@ -73,13 +73,13 @@ impl InfoClient for Info {
 
 /// A call's result decoded as `T`, a call's or a batch entry's; an error
 /// keeps its [`::rpc::Error`].
-pub(crate) fn decode<T, E>(method: &str, reply: Result<RawJson, E>) -> anyhow::Result<T>
+pub(crate) fn decode<T, E>(method: &str, reply: Result<RawJson, E>) -> error::Result<T>
 where
     T: DeserializeOwned,
     E: Into<::rpc::Error>,
 {
     let raw = reply
-        .map_err(Into::into)
+        .map_err(Into::<::rpc::Error>::into)
         .with_context(|| format!("Solana {method}"))?;
     raw.deserialize()
         .with_context(|| format!("Solana {method} result"))

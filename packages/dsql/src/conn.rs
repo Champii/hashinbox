@@ -4,6 +4,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use error::Wrap as _;
+
 use diesel_async::pooled_connection::{
     AsyncDieselConnectionManager, ManagerConfig, RecyclingMethod, deadpool,
 };
@@ -85,8 +87,8 @@ impl Pool {
     ///
     /// # Errors
     ///
-    /// When the pool cannot be built.
-    pub fn open(config: Config) -> anyhow::Result<Self> {
+    /// Internal when the pool cannot be built.
+    pub fn open(config: Config) -> error::Result<Self> {
         let mut manager = ManagerConfig::<Conn>::default();
         // A lent connection is not pinged first: a broken one fails its query.
         manager.recycling_method = RecyclingMethod::Fast;
@@ -101,7 +103,8 @@ impl Pool {
             .max_size(config.max_size)
             .wait_timeout(Some(config.wait_timeout))
             .runtime(::deadpool::Runtime::Tokio1)
-            .build()?;
+            .build()
+            .wrap(error::Kind::Internal)?;
         Ok(Self(pool, config.wait_timeout))
     }
 
@@ -109,14 +112,17 @@ impl Pool {
     ///
     /// # Errors
     ///
-    /// When none is free within [`Config::wait_timeout`], or a new
-    /// connection does not open or set up.
-    pub async fn conn(&self) -> anyhow::Result<Pooled> {
-        self.0.get().await.map_err(|error| match error {
-            ::deadpool::managed::PoolError::Timeout(_) => {
-                anyhow::anyhow!("no connection within {:?}", self.1)
-            }
-            error => anyhow::anyhow!("no connection: {error}"),
+    /// Unavailable when none is free within [`Config::wait_timeout`], or a
+    /// new connection does not open or set up.
+    pub async fn conn(&self) -> error::Result<Pooled> {
+        self.0.get().await.map_err(|error| {
+            let message = match &error {
+                ::deadpool::managed::PoolError::Timeout(_) => {
+                    format!("no connection within {:?}", self.1)
+                }
+                error => format!("no connection: {error}"),
+            };
+            error::Error::unavailable(message).caused_by(error)
         })
     }
 }
@@ -137,9 +143,9 @@ impl AsRef<Self> for Pool {
 pub async fn with_conn<T, E>(
     pool: impl AsRef<Pool>,
     work: impl AsyncFnOnce(&mut Conn) -> Result<T, E>,
-) -> anyhow::Result<T>
+) -> error::Result<T>
 where
-    E: Into<anyhow::Error>,
+    E: Into<error::Error>,
 {
     let mut conn = pool.as_ref().conn().await?;
     work(&mut conn).await.map_err(Into::into)

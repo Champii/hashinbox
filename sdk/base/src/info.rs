@@ -14,7 +14,7 @@ pub trait InfoClient: rpc::Client {
         Self: Sized;
 
     /// The node's newest block (or slot).
-    fn tip(&self) -> Future<'_, anyhow::Result<u64>>;
+    fn tip(&self) -> Future<'_, error::Result<u64>>;
 
     /// Its chain and tip, as the node reports them; judging them is the
     /// caller's.
@@ -22,7 +22,7 @@ pub trait InfoClient: rpc::Client {
     /// # Errors
     ///
     /// A node failure.
-    fn info(&self) -> Future<'_, anyhow::Result<NodeInfo>>;
+    fn info(&self) -> Future<'_, error::Result<NodeInfo>>;
 }
 
 /// What a node says about itself: which chain it serves and its tip.
@@ -57,7 +57,7 @@ impl CachedInfo {
     /// # Errors
     ///
     /// The node's failure; nothing is kept.
-    pub async fn tip(&self) -> anyhow::Result<u64> {
+    pub async fn tip(&self) -> error::Result<u64> {
         self.tip.get(|| self.inner.tip()).await
     }
 
@@ -71,7 +71,7 @@ impl CachedInfo {
     /// # Errors
     ///
     /// The node's failure.
-    pub async fn info(&self) -> anyhow::Result<NodeInfo> {
+    pub async fn info(&self) -> error::Result<NodeInfo> {
         self.inner.info().await
     }
 }

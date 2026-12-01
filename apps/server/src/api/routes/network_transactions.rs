@@ -13,11 +13,13 @@ use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use error::Error;
+
 use crate::models::Session;
 
 use super::networks::NetworkPath;
+use crate::api::IndexParams;
 use crate::{api::AppState, models::transaction::Transaction, usecase::networks};
-use crate::{api::IndexParams, error::Error};
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
     OpenApiRouter::new().routes(routes!(list))

@@ -19,11 +19,12 @@
 
 pub(crate) mod actions;
 
+use error::Wrap as _;
 use std::{num::NonZeroUsize, sync::Arc, time::Instant};
 
 use ::trigger::{Decision, actions::Registry};
-use anyhow::ensure;
 use dsql::Conn;
+use error::ensure;
 use tasks::{Ack, Job, OnLock, Policy, Status, Topic, Worker};
 use tracing::Instrument as _;
 
@@ -98,7 +99,7 @@ impl Worker for Round {
             // wallet read agree.
             let decided = dsql::read(&mut conn, async |tx| {
                 let Some(confirmed) = network_index::db::find_confirmed(tx, &network).await? else {
-                    return anyhow::Ok(None);
+                    return Ok::<_, error::Error>(None);
                 };
                 let triggers = trigger::db::find_enabled(tx, &network).await?;
                 let round = ::trigger::Round::new(
@@ -115,7 +116,7 @@ impl Worker for Round {
             let decided = decided.await?;
             drop(conn);
             let Some(decided) = decided else {
-                return anyhow::Ok(Ack::Idle);
+                return Ok::<_, error::Error>(Ack::Idle);
             };
             let (evaluated, mut fired, mut refused, mut wallets) = (decided.len(), 0, 0, 0);
             let mut payments = Vec::new();
@@ -184,15 +185,12 @@ impl Worker for Round {
                 );
             }
             if jobs.is_empty() {
-                return anyhow::Ok(Ack::Idle);
+                return Ok::<_, error::Error>(Ack::Idle);
             }
             self.queue.notify();
-            anyhow::Ok(Ack::Done)
+            Ok::<_, error::Error>(Ack::Done)
         };
-        round
-            .instrument(span)
-            .await
-            .unwrap_or_else(|error| Ack::Retry(format!("{error:#}")))
+        round.instrument(span).await.unwrap_or_else(Ack::from)
     }
 }
 
@@ -207,7 +205,7 @@ async fn save(
     round: &Job,
     now: u64,
     decided: &[Decision<Job>],
-) -> anyhow::Result<Vec<i64>> {
+) -> error::Result<Vec<i64>> {
     let now = int(now)?;
     let mut queued = Vec::new();
     for one in decided {
@@ -236,9 +234,13 @@ async fn save(
         status,
         ..round.clone()
     })?;
-    let (id, attempt) = (int(round.id.0)?, i32::try_from(round.attempts)?);
+    let (id, attempt) = (
+        int(round.id.0)?,
+        i32::try_from(round.attempts).wrap(error::Kind::Internal)?,
+    );
     ensure!(
         task::db::update(conn, id, attempt, &row, now).await?,
+        Aborted,
         "the round has ended"
     );
     Ok(queued)

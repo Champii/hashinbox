@@ -521,7 +521,7 @@ type SessionCreateResponse struct {
 
 // SessionCreate logs in, or sign a key's session.
 //
-// With `email` and `password` or `passphrase` (the recovery passphrase, any user's email; and `totp` once two-factor is on) and no `Authorization`: a session of the user, its scopes or fewer, its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code answers the same 401; the rest right without the code answers 401 `totp_required`. With `Authorization: Bearer his/…`: a session of the key, signed here, for a caller that cannot sign (`sub`, `scopes` covered by the key's).
+// With `email` and `password` or `passphrase` (the recovery passphrase, any user's email; and the 6-digit code as header `X-Totp` once two-factor is on) and no `Authorization`: a session of the user, its scopes or fewer, its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used already) answers the same 401 `wrong_credentials`; the rest right without `X-Totp` answers 401 `totp_required`. With `Authorization: Bearer his/…`: a session of the key, signed here, for a caller that cannot sign (`sub`, `scopes` covered by the key's).
 func SessionCreate(ctx context.Context, client Client, request SessionCreateRequest) (SessionCreateResponse, error) {
 	var response SessionCreateResponse
 	err := client.Do(ctx, request, &response)
@@ -630,9 +630,7 @@ var twoFactorConfirm = Operation{
 }
 
 // TwoFactorConfirmRequest is TwoFactorConfirm's input: its path and query parameters, and its body.
-type TwoFactorConfirmRequest struct {
-	TwoFactorCode
-}
+type TwoFactorConfirmRequest struct{}
 
 // Operation is twoFactorConfirm.
 func (r TwoFactorConfirmRequest) Operation() Operation {
@@ -651,7 +649,7 @@ func (r TwoFactorConfirmRequest) Query() url.Values {
 
 // Body is the JSON body; nil when none.
 func (r TwoFactorConfirmRequest) Body() ([]byte, error) {
-	return json.Marshal(r.TwoFactorCode)
+	return nil, nil
 }
 
 // TwoFactorConfirmResponse is TwoFactorConfirm's output.
@@ -659,7 +657,7 @@ type TwoFactorConfirmResponse struct{}
 
 // TwoFactorConfirm confirms two-factor.
 //
-// Its first valid code turns two-factor on: a login needs a code from now.
+// Its first valid code, the 6 digits the authenticator app shows as header `X-Totp`, turns two-factor on: a login needs a code from now. No `X-Totp` answers 401 `totp_required`; a wrong code, or one used already, 401 `wrong_credentials`.
 func TwoFactorConfirm(ctx context.Context, client Client, request TwoFactorConfirmRequest) (TwoFactorConfirmResponse, error) {
 	var response TwoFactorConfirmResponse
 	err := client.Do(ctx, request, &response)
@@ -718,9 +716,7 @@ var twoFactorStop = Operation{
 }
 
 // TwoFactorStopRequest is TwoFactorStop's input: its path and query parameters, and its body.
-type TwoFactorStopRequest struct {
-	TwoFactorCode
-}
+type TwoFactorStopRequest struct{}
 
 // Operation is twoFactorStop.
 func (r TwoFactorStopRequest) Operation() Operation {
@@ -739,7 +735,7 @@ func (r TwoFactorStopRequest) Query() url.Values {
 
 // Body is the JSON body; nil when none.
 func (r TwoFactorStopRequest) Body() ([]byte, error) {
-	return json.Marshal(r.TwoFactorCode)
+	return nil, nil
 }
 
 // TwoFactorStopResponse is TwoFactorStop's output.
@@ -747,7 +743,7 @@ type TwoFactorStopResponse struct{}
 
 // TwoFactorStop turns two-factor off.
 //
-// Needs a valid code; logs the user out everywhere.
+// Needs a valid code as header `X-Totp`; logs the user out everywhere. No `X-Totp` answers 401 `totp_required`; a wrong code, or one used already, 401 `wrong_credentials`.
 func TwoFactorStop(ctx context.Context, client Client, request TwoFactorStopRequest) (TwoFactorStopResponse, error) {
 	var response TwoFactorStopResponse
 	err := client.Do(ctx, request, &response)

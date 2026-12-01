@@ -13,13 +13,14 @@ use serde_json::Value;
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use error::Error;
+
 use crate::models::Caller;
 use crate::{
     api::AppState,
-    error::Error,
     models::{
         Session,
-        setting::{Listed, Setting},
+        setting::{self, Listed, Setting},
     },
     usecase::settings,
 };
@@ -61,7 +62,7 @@ async fn list(
 ) -> Result<Json<ListResponse>, Error> {
     scope::require!(session, "com.hashinbox.settings:read");
     Ok(Json(ListResponse {
-        settings: dsql::with_conn(&state.db, settings::list).await?,
+        settings: dsql::with_conn(&state.db, setting::list).await?,
     }))
 }
 
@@ -110,10 +111,9 @@ async fn write(
 ) -> Result<Json<Setting>, Error> {
     scope::require!(caller, "com.hashinbox.settings");
     let Json(request) = request?;
+    let written = setting::writable(&path.key, request.value)?;
+    written.validate()?;
     Ok(Json(
-        dsql::with_conn(&state.db, async |c| {
-            settings::write(c, &path.key, request.value).await
-        })
-        .await?,
+        dsql::with_conn(&state.db, async |c| settings::write(c, written).await).await?,
     ))
 }

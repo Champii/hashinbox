@@ -27,8 +27,12 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	// The client signs its own short sessions with the key's scopes.
-	client := hashinbox.NewClient(os.Getenv("HASHINBOX_URL"), hashinbox.WithSecret(secret))
+	// The backend's own short session: it may manage wallets.
+	own, err := secret.Issue(hashinbox.WithScopes(hashinbox.MustScopes("com.hashinbox.wallets")), hashinbox.WithTTL(time.Minute))
+	if err != nil {
+		log.Fatal(err)
+	}
+	client := hashinbox.NewClient(os.Getenv("HASHINBOX_URL")).Use(hashinbox.Token(own.Token))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

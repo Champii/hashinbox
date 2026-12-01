@@ -42,7 +42,7 @@ impl Networked for Chain {
 }
 
 impl Chained for Chain {
-    fn tips(&self) -> Future<'_, anyhow::Result<Tips>> {
+    fn tips(&self) -> Future<'_, error::Result<Tips>> {
         Box::pin(self.rpc.tips())
     }
 
@@ -52,18 +52,20 @@ impl Chained for Chain {
 
     /// Tron skips no number: a block the node does not hold yet is an
     /// error, not `None`.
-    fn block(&self, position: u64) -> Future<'_, anyhow::Result<Option<Block>>> {
+    fn block(&self, position: u64) -> Future<'_, error::Result<Option<Block>>> {
         Box::pin(async move {
             let block = self.blocks(position, position).await?.first().cloned();
-            anyhow::ensure!(
+            error::ensure!(
                 block.is_some(),
+                OutOfRange,
+                reason = "not_yet",
                 "Tron block {position} is not available yet"
             );
             Ok(block)
         })
     }
 
-    fn blocks(&self, start: u64, end: u64) -> Future<'_, anyhow::Result<Blocks>> {
+    fn blocks(&self, start: u64, end: u64) -> Future<'_, error::Result<Blocks>> {
         Box::pin(
             self.rpc
                 .blocks(start, end, &self.tokens, self.confirmations),
@@ -79,7 +81,7 @@ impl Chained for Chain {
 
 /// Finds blocks by time through header-only reads.
 impl Dated for Chain {
-    fn time(&self, position: u64) -> Future<'_, anyhow::Result<Option<u64>>> {
+    fn time(&self, position: u64) -> Future<'_, error::Result<Option<u64>>> {
         Box::pin(async move { Ok(Some(self.rpc.time(position).await?)) })
     }
 }

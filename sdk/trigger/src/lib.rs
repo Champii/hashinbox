@@ -18,7 +18,6 @@
 pub mod actions;
 pub mod amounts;
 pub mod conditions;
-pub mod error;
 pub mod round;
 pub mod selection;
 pub mod store;
@@ -27,7 +26,6 @@ pub mod testing;
 pub mod trigger;
 
 pub use crate::{
-    error::{Class, Error},
     round::{Decision, Enabled, LastRound, Round, Stats},
     store::Store,
     trigger::{Context, Trigger},

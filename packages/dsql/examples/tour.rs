@@ -1,6 +1,7 @@
 //! A tour of `dsql`: a notes table, written and read the way an
 //! application would. Run: `cargo run -p dsql --example tour`.
 
+use error::Wrap as _;
 use std::{fmt, str::FromStr};
 
 use decimal::Decimal;
@@ -104,7 +105,7 @@ async fn total_price(conn: &mut Conn) -> QueryResult<Decimal> {
 
 /// Inserts `notes` in one transaction, or in the caller's: all rows in one
 /// go (`insert_all`), never a loop of single inserts.
-async fn insert(conn: &mut Conn, notes: Vec<Note>) -> anyhow::Result<()> {
+async fn insert(conn: &mut Conn, notes: Vec<Note>) -> error::Result<()> {
     begin(conn, async |tx| {
         note::table.insert_all(tx, notes).await?;
         Ok(())
@@ -160,7 +161,7 @@ dsql::pg! {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> error::Result<()> {
     let path = std::env::temp_dir().join(format!("dsql-tour-{}.db", std::process::id()));
     #[allow(unused_mut, reason = "set only on SQLite")]
     let mut config = dsql::Config::new(path.to_str().expect("a UTF-8 path"));
@@ -194,14 +195,14 @@ async fn main() -> anyhow::Result<()> {
     begin(&mut conn, async |tx| {
         insert(tx, vec![Note::new("c", "third", &["blue"], 3)]).await?;
         insert(tx, vec![Note::new("d", "fourth", &[], 4)]).await?;
-        anyhow::Ok(())
+        Ok::<_, error::Error>(())
     })
     .await?;
 
     // 3. An error rolls everything back, the nested insert too.
-    let failed: anyhow::Result<()> = begin(&mut conn, async |tx| {
+    let failed: error::Result<()> = begin(&mut conn, async |tx| {
         insert(tx, vec![Note::new("z", "never kept", &[], 9)]).await?;
-        anyhow::bail!("changed my mind")
+        Err(error::Error::aborted("changed my mind"))
     })
     .await;
     assert!(failed.is_err());
@@ -253,7 +254,8 @@ async fn main() -> anyhow::Result<()> {
         let mut conn = pool2.conn().await?;
         insert(&mut conn, vec![Note::new("e", "from a task", &[], 5)]).await
     })
-    .await??;
+    .await
+    .wrap(error::Kind::Internal)??;
     assert!(find(&mut conn, &NoteId("e".into())).await?.is_some());
 
     drop(conn);

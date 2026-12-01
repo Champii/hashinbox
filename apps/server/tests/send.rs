@@ -29,8 +29,8 @@ use super::{
 };
 use crate::{
     db::Db,
-    models::{transaction, transaction::TransactionId, wallet_index},
-    usecase::workers::broadcast::{self, Broadcast, SendIntent},
+    models::{task_job, transaction, transaction::TransactionId, wallet_index},
+    usecase::workers::broadcast::{Broadcast, SendIntent},
     usecase::{sdk::Stores, tasks::Queue},
 };
 
@@ -123,7 +123,7 @@ impl Fixture {
 
     /// Job `id`'s transaction (txid) and whether the nodes accepted it.
     async fn progress(&self, id: Id) -> (Option<String>, bool) {
-        broadcast::progress(self.job(id).await.state.as_ref())
+        task_job::progress(self.job(id).await.state.as_ref())
     }
 
     /// Txid `txid` as recorded pending: `None` unless pending, else its

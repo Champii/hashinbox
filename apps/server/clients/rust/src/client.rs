@@ -18,7 +18,7 @@ use futures_core::Stream;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::models::Kind;
+use crate::models::{Details, Kind};
 use crate::scope::{escape_id, fill};
 
 /// An HTTP method.
@@ -175,14 +175,6 @@ pub trait Client: Sync {
 
     /// Sends `http`.
     fn send(&self, http: Http) -> impl Future<Output = Result<Response, Self::Error>> + Send;
-
-    /// The first of `scopes` it knows its session lacks: the call then
-    /// fails unsent with the server's 403 `missing_scope` [`Error::Api`]. `None`: it holds them,
-    /// or it cannot tell (the server checks).
-    fn missing(&self, scopes: &[String]) -> Option<String> {
-        let _ = scopes;
-        None
-    }
 }
 
 /// A transport's raw events.
@@ -201,19 +193,12 @@ pub trait Streamer: Sync {
 
     /// Waits `duration`: a stream's backoff before it reconnects.
     fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send;
-
-    /// As [`Client::missing`].
-    fn missing(&self, scopes: &[String]) -> Option<String> {
-        let _ = scopes;
-        None
-    }
 }
 
 /// Why a call failed.
 #[derive(Debug)]
 pub enum Error<T> {
-    /// A non-2xx answer (or the server's refusal, made here unsent), as
-    /// [`ApiError::from`] reads it.
+    /// A non-2xx answer, as [`ApiError::from`] reads it.
     Api(ApiError),
     /// A 2xx answer that did not decode.
     Decode(serde_json::Error),
@@ -262,14 +247,15 @@ pub mod reason {
     /// A genuine session (or key) no longer accepted: expired, or
     /// invalidated since it was issued (401). Log in again.
     pub const SESSION_EXPIRED: &str = "session_expired";
-    /// The caller lacks a scope; metadata `scope` names it (403).
+    /// The caller lacks a scope; details' metadata `scope` names it (403).
     pub const MISSING_SCOPE: &str = "missing_scope";
 }
 
-/// Any failure as the API's error: its kind, message, reason, metadata,
+/// Any failure as the API's error: its kind, message, reason, details,
 /// and the answer's status (0 when none came). A plain value, made with its
-/// fields (`..ApiError::default()`: `unavailable`, status 0, no metadata);
-/// `ApiError::from` turns a [`Response`] or an [`Error`] into one.
+/// fields (`..ApiError::default()`: `unavailable`, status 0, no details);
+/// `ApiError::from` turns a [`Response`] or an [`Error`] into one,
+/// [`ApiError::wrap`] any error.
 #[derive(Debug)]
 pub struct ApiError {
     /// Its status: 0 when no answer gave one.
@@ -280,9 +266,10 @@ pub struct ApiError {
     pub message: String,
     /// What a client acts on: one of [`reason`].
     pub reason: Option<String>,
-    /// The reason's details: `{"scope": "…"}`; `response`: an answer's
-    /// body that did not parse, its first 1024 characters.
-    pub metadata: BTreeMap<String, String>,
+    /// The fields that failed their check, and the reason's metadata:
+    /// `{"scope": "…"}`; `response`: an answer's body that did not parse,
+    /// its first 1024 characters. Boxed: the error stays small.
+    pub details: Box<Details>,
     /// The error it wraps, when not an answer.
     pub cause: Option<Box<dyn std::error::Error + Send + Sync>>,
 }
@@ -294,27 +281,56 @@ impl Default for ApiError {
             kind: Kind::Unavailable,
             message: String::new(),
             reason: None,
-            metadata: BTreeMap::new(),
+            details: Box::new(Details {
+                fields: None,
+                metadata: None,
+            }),
             cause: None,
         }
     }
 }
 
+/// The kind of a `status` answer whose body is not the API's error: other
+/// 5xx `unavailable`, other 4xx `invalid_argument`.
+fn status_kind(status: u16) -> Kind {
+    match status {
+        400 => Kind::InvalidArgument,
+        401 => Kind::Unauthenticated,
+        403 => Kind::PermissionDenied,
+        404 => Kind::NotFound,
+        409 => Kind::AlreadyExists,
+        422 => Kind::FailedPrecondition,
+        429 => Kind::ResourceExhausted,
+        499 => Kind::Cancelled,
+        501 => Kind::Unimplemented,
+        503 => Kind::Unavailable,
+        504 => Kind::DeadlineExceeded,
+        _ if status >= 500 => Kind::Unavailable,
+        _ if status >= 400 => Kind::InvalidArgument,
+        _ => Kind::Unknown,
+    }
+}
+
 /// A non-2xx answer: the API's error when its body is one (a kind this
-/// client knows, a message), with its status; else `unavailable`, its
-/// status, its body's first 1024 characters as `metadata.response`.
+/// client knows, a message), with its status; else its status's kind,
+/// its status, its body's first 1024 characters as
+/// `details.metadata.response`.
 impl From<Response> for ApiError {
     fn from(response: Response) -> Self {
         let body = serde_json::from_str::<crate::models::Error>(&response.body);
         let Some(body) = body
             .ok()
-            .filter(|body| !matches!(body.kind, Kind::Unknown(_)))
+            .filter(|body| !matches!(body.kind, Kind::Other(_)))
         else {
             let text = response.body.chars().take(1024).collect();
             return Self {
                 status: response.status,
+                kind: status_kind(response.status),
                 message: format!("could not parse the response (HTTP {})", response.status),
-                metadata: BTreeMap::from([("response".to_owned(), text)]),
+                details: Box::new(Details {
+                    fields: None,
+                    metadata: Some(BTreeMap::from([("response".to_owned(), text)])),
+                }),
                 ..Self::default()
             };
         };
@@ -323,24 +339,40 @@ impl From<Response> for ApiError {
             kind: body.kind,
             message: body.message,
             reason: body.reason,
-            metadata: body.metadata.unwrap_or_default(),
+            details: Box::new(body.details.unwrap_or(Details {
+                fields: None,
+                metadata: None,
+            })),
             cause: None,
         }
     }
 }
 
-/// [`Error::Api`] as it is; any other `unavailable`, its message, itself as
-/// `cause`.
+impl ApiError {
+    /// `error` as an `ApiError`: itself when it is one; else `kind`, its
+    /// message, `error` as `cause`.
+    pub fn wrap(error: impl Into<Box<dyn std::error::Error + Send + Sync>>, kind: Kind) -> Self {
+        match error.into().downcast::<Self>() {
+            Ok(api) => *api,
+            Err(error) => Self {
+                kind,
+                message: error.to_string(),
+                cause: Some(error),
+                ..Self::default()
+            },
+        }
+    }
+}
+
+/// [`Error::Api`] as it is; a transport's error wrapped `unavailable`
+/// (an `ApiError` as it is), a decode's `unknown`.
 impl<T: std::error::Error + Send + Sync + 'static> From<Error<T>> for ApiError {
     fn from(error: Error<T>) -> Self {
-        let Error::Api(api) = error else {
-            return Self {
-                message: error.to_string(),
-                cause: Some(Box::new(error)),
-                ..Self::default()
-            };
-        };
-        api
+        match error {
+            Error::Api(api) => api,
+            Error::Transport(error) => Self::wrap(error, Kind::Unavailable),
+            Error::Decode(error) => Self::wrap(error, Kind::Unknown),
+        }
     }
 }
 
@@ -356,29 +388,6 @@ impl std::error::Error for ApiError {
     }
 }
 
-/// The server's 403 `missing_scope` [`Error::Api`], unsent, when `missing`
-/// names a scope of `request`'s.
-fn check<T, R: Request>(
-    request: &R,
-    missing: impl Fn(&[String]) -> Option<String>,
-) -> Result<(), Error<T>> {
-    let Some(scope) = missing(&request.scopes()) else {
-        return Ok(());
-    };
-    let operation = request.operation().id;
-    Err(Error::Api(ApiError {
-        status: 403,
-        kind: Kind::PermissionDenied,
-        message: format!("{operation} needs scope {scope}"),
-        reason: Some(reason::MISSING_SCOPE.to_owned()),
-        metadata: BTreeMap::from([
-            ("scope".to_owned(), scope),
-            ("operation".to_owned(), operation.to_owned()),
-        ]),
-        cause: None,
-    }))
-}
-
 /// Sends `request` with `client`: the 2xx body decoded.
 pub async fn call<C: Client, R: Request>(
     client: &C,
@@ -387,7 +396,6 @@ pub async fn call<C: Client, R: Request>(
 where
     R::Response: DeserializeOwned,
 {
-    check(request, |scopes| client.missing(scopes))?;
     let response = client
         .send(Http::of(request))
         .await
@@ -408,7 +416,7 @@ where
 ///
 /// # Errors
 ///
-/// A missing scope, or the first answer's error or the transport's.
+/// The first answer's error, or the transport's.
 pub async fn open<'a, S: Streamer, R: Request>(
     streamer: &'a S,
     request: &R,
@@ -416,7 +424,6 @@ pub async fn open<'a, S: Streamer, R: Request>(
 where
     R::Response: Event,
 {
-    check(request, |scopes| streamer.missing(scopes))?;
     let http = Http::of(request);
     let raw = streamer
         .open(http.clone())

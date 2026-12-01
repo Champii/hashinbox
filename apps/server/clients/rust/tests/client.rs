@@ -1,16 +1,23 @@
-//! The reqwest client against a loopback server: the bytes it sends (path,
-//! query, body, bearer), how answers map to errors, its own scope check,
-//! key sessions it signs and re-signs, login and server-sent events.
+//! The reqwest client and its middleware against a loopback server: the
+//! bytes it sends (path, query, body, bearer), how answers map to errors,
+//! the 401 rules of the session middleware, login, two-factor retries,
+//! renewal, and server-sent events.
 #![cfg(feature = "reqwest")]
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use hashinbox_client::client::RawEvent;
-use hashinbox_client::models::{CreateWalletRequest, Kind};
+use hashinbox_client::client::http::BoxFuture;
+use hashinbox_client::client::{Client, Http, RawEvent, Response};
+use hashinbox_client::middleware::{header, renew, session as session_auth, token, totp};
+use hashinbox_client::models::{CreateSessionRequest, CreateWalletRequest, Kind};
 use hashinbox_client::operations::*;
-use hashinbox_client::{ApiError, Client, Error, Issue, Secret, Session, reason};
+use hashinbox_client::{
+    Answer, ApiError, Error, HttpClient, Issue, Middleware, Retry, Secret, Sent, Session,
+    SessionStore, reason,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -24,19 +31,31 @@ struct Seen {
 }
 
 impl Seen {
+    /// Its header `name`'s value, lowercased.
+    fn header(&self, name: &str) -> Option<&str> {
+        let prefix = format!("{name}: ");
+        let line = self.head.lines().find(|line| line.starts_with(&prefix))?;
+        Some(&line[prefix.len()..])
+    }
+
     fn bearer(&self) -> Option<&str> {
-        let line = self
-            .head
-            .lines()
-            .find(|line| line.starts_with("authorization:"))?;
-        line.strip_prefix("authorization: bearer ")
+        self.header("authorization")?.strip_prefix("bearer ")
+    }
+
+    fn totp(&self) -> Option<&str> {
+        self.header("x-totp")
     }
 }
 
-/// An answer: status, content type, body.
-type Reply = (u16, &'static str, String);
+/// An answer: status, head lines (`content-type: …\r\n`), body.
+type Reply = (u16, String, String);
 
 type Log = Arc<Mutex<Vec<Seen>>>;
+
+/// The head of a `kind` answer.
+fn head(kind: &str) -> String {
+    format!("content-type: {kind}\r\n")
+}
 
 /// A server on `127.0.0.1:0` answering the `n`th request it sees with
 /// `reply(n, seen)`. Returns its URL and what it saw.
@@ -57,9 +76,9 @@ async fn server(reply: impl Fn(usize, &Seen) -> Reply + Send + Sync + 'static) -
                         log.push(request.clone());
                         log.len() - 1
                     };
-                    let (status, kind, body) = reply(n, &request);
+                    let (status, head, body) = reply(n, &request);
                     let head = format!(
-                        "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\r\n",
+                        "HTTP/1.1 {status} X\r\n{head}content-length: {}\r\n\r\n",
                         body.len()
                     );
                     let wrote = stream.write_all(format!("{head}{body}").as_bytes()).await;
@@ -102,12 +121,20 @@ async fn read(stream: &mut TcpStream) -> Option<Seen> {
 }
 
 fn ok(body: Value) -> Reply {
-    (200, "application/json", body.to_string())
+    (200, head("application/json"), body.to_string())
+}
+
+fn empty() -> Reply {
+    (204, head("application/json"), String::new())
 }
 
 fn error(status: u16, kind: &str, reason: Option<&str>) -> Reply {
-    let body = json!({"kind": kind, "message": "no", "reason": reason, "metadata": {"scope": "s"}});
-    (status, "application/json", body.to_string())
+    let body = json!({"kind": kind, "message": "no", "reason": reason, "details": {"metadata": {"scope": "s"}}});
+    (status, head("application/json"), body.to_string())
+}
+
+fn unauthenticated(reason: &str) -> Reply {
+    error(401, "unauthenticated", Some(reason))
 }
 
 fn secret() -> Secret {
@@ -125,23 +152,55 @@ fn wallet() -> Value {
            "indexes": {}, "keyed": true, "network": "mainnet", "tags": []})
 }
 
-fn session_read(scopes: Value) -> Value {
-    json!({"amr": [], "expires_at": 0, "issued_at": 0, "kind": "key", "scopes": {}, "sub": null,
-           "key": {"created_at": 0, "id": "hip/x", "name": "k", "scopes": scopes, "user_id": "u"},
-           "user": {"created_at": 0, "email": "a@b", "id": "u", "login": true, "name": "a", "scopes": {}}})
+/// A client of `url` with the session middleware over `store`.
+fn sessions(url: String, store: &Arc<SessionStore>) -> HttpClient {
+    HttpClient::new(url)
+        .with(totp(store.clone()))
+        .with(session_auth(store.clone()))
+        .with(renew(store.clone()))
+}
+
+/// A store answering each code asked with the next of `codes`, recording
+/// the reasons it was asked for.
+fn asking(user: Session, codes: &[Option<&str>]) -> (Arc<SessionStore>, Arc<Mutex<Vec<String>>>) {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let codes: VecDeque<Option<String>> = codes.iter().map(|c| c.map(str::to_owned)).collect();
+    let codes = Mutex::new(codes);
+    let record = asked.clone();
+    let store = SessionStore::new(Some(user)).on_totp(move |_, error| {
+        record.lock().unwrap().push(error.reason.clone().unwrap());
+        let code = codes.lock().unwrap().pop_front().flatten();
+        Box::pin(async move { code })
+    });
+    (Arc::new(store), asked)
+}
+
+fn get(id: &str) -> WalletGetRequest {
+    WalletGetRequest { id: id.into() }
+}
+
+fn login() -> SessionCreateRequest {
+    let body = CreateSessionRequest {
+        email: Some("a@b".into()),
+        password: Some("pw".into()),
+        passphrase: None,
+        scopes: None,
+        sub: None,
+        ttl: None,
+    };
+    SessionCreateRequest { body }
 }
 
 #[tokio::test]
 async fn it_sends_the_path_query_body_and_bearer() {
     let (url, log) = server(|n, _| match n {
         0 | 1 => ok(wallet()),
-        _ => (204, "application/json", String::new()),
+        _ => empty(),
     })
     .await;
     let held = session("com.hashinbox");
-    let client = Client::builder(url).session(held.clone()).build().unwrap();
-    let id = "a/b c".to_owned();
-    wallet_get(&client, WalletGetRequest { id }).await.unwrap();
+    let client = HttpClient::new(format!("{url}/")).with(token(held.token.clone()));
+    wallet_get(&client, get("a/b c")).await.unwrap();
     let body = CreateWalletRequest {
         address: None,
         chain: "ethereum".into(),
@@ -159,8 +218,9 @@ async fn it_sends_the_path_query_body_and_bearer() {
         .unwrap();
     let seen = log.lock().unwrap().clone();
     assert_eq!(seen[0].line, "GET /v1/wallets/a%2Fb%20c HTTP/1.1");
+    assert_eq!(seen[0].header("accept"), Some("application/json"));
     assert_eq!(seen[1].line, "POST /v1/wallets HTTP/1.1");
-    assert!(seen[1].head.contains("content-type: application/json"));
+    assert_eq!(seen[1].header("content-type"), Some("application/json"));
     let sent: Value = serde_json::from_str(&seen[1].body).unwrap();
     assert_eq!(
         sent,
@@ -175,10 +235,10 @@ async fn it_sends_the_path_query_body_and_bearer() {
 async fn answers_map_to_errors() {
     let (url, _) = server(|n, _| match n {
         0 => error(403, "permission_denied", Some("missing_scope")),
-        _ => (503, "text/plain", "down".into()),
+        _ => (503, head("text/plain"), "down".into()),
     })
     .await;
-    let client = Client::builder(url).build().unwrap();
+    let client = HttpClient::new(url);
     let Err(Error::Api(error)) = assets_list(&client, AssetsListRequest).await else {
         panic!("not an API error");
     };
@@ -186,8 +246,8 @@ async fn answers_map_to_errors() {
         (error.status, error.kind, error.message.as_str()),
         (403, Kind::PermissionDenied, "no")
     );
-    assert_eq!(error.reason.as_deref(), Some("missing_scope"));
-    assert_eq!(error.metadata["scope"], "s");
+    assert_eq!(error.reason.as_deref(), Some(reason::MISSING_SCOPE));
+    assert_eq!(error.details.metadata.unwrap()["scope"], "s");
     let Err(Error::Api(error)) = health_get(&client, HealthGetRequest).await else {
         panic!("not an API error");
     };
@@ -199,163 +259,275 @@ async fn answers_map_to_errors() {
             "could not parse the response (HTTP 503)"
         )
     );
-    assert_eq!(error.metadata["response"], "down");
+    assert_eq!(error.details.metadata.unwrap()["response"], "down");
 }
 
 #[tokio::test]
-async fn a_missing_scope_fails_unsent() {
-    let (url, log) = server(|_, _| ok(wallet())).await;
-    let held = session("com.hashinbox.wallets[x]:read");
-    let client = Client::builder(&url).session(held.clone()).build().unwrap();
-    let request = WalletGetRequest { id: "y".into() };
-    let Err(Error::Api(ApiError {
-        status,
-        kind,
-        message,
-        reason,
-        metadata,
-        ..
-    })) = wallet_get(&client, request.clone()).await
-    else {
-        panic!("sent");
-    };
-    assert_eq!(
-        (status, kind, reason.as_deref()),
-        (403, Kind::PermissionDenied, Some(reason::MISSING_SCOPE))
-    );
-    assert_eq!(
-        message,
-        "wallet_get needs scope com.hashinbox.wallets[y]:read"
-    );
-    assert_eq!(metadata["scope"], "com.hashinbox.wallets[y]:read");
-    assert_eq!(metadata["operation"], "wallet_get");
-    assert!(log.lock().unwrap().is_empty());
-    wallet_get(&client, WalletGetRequest { id: "x".into() })
+async fn any_401_for_the_session_sent_drops_it() {
+    let (url, log) = server(|n, _| match n {
+        0 => error(404, "not_found", None),
+        1 => unauthenticated(reason::WRONG_CREDENTIALS),
+        _ => unauthenticated(reason::SESSION_EXPIRED),
+    })
+    .await;
+    let user = session("com.hashinbox");
+    let changes = Arc::new(Mutex::new(Vec::new()));
+    let record = changes.clone();
+    let store = SessionStore::new(Some(user.clone()))
+        .on_session(move |session| record.lock().unwrap().push(session.cloned()));
+    let store = Arc::new(store);
+    let client = sessions(url, &store);
+    let missing = wallet_get(&client, get("x")).await.unwrap_err();
+    assert!(matches!(
+        missing,
+        Error::Api(ApiError {
+            status: 404,
+            kind: Kind::NotFound,
+            ..
+        })
+    ));
+    assert_eq!(store.session(), Some(user));
+    let refused = wallet_get(&client, get("x")).await.unwrap_err();
+    assert_eq!(refused.reason(), Some(reason::WRONG_CREDENTIALS));
+    assert_eq!(store.session(), None);
+    let refused = wallet_get(&client, get("x")).await.unwrap_err();
+    assert_eq!(refused.reason(), Some(reason::SESSION_EXPIRED));
+    assert_eq!(log.lock().unwrap()[2].bearer(), None);
+    assert_eq!(*changes.lock().unwrap(), [None]);
+}
+
+#[tokio::test]
+async fn any_other_401_for_the_session_logs_out_unasked() {
+    let (url, _) = server(|_, _| unauthenticated(reason::SESSION_EXPIRED)).await;
+    let store = SessionStore::new(Some(session("com.hashinbox"))).on_totp(|_, _| panic!("asked"));
+    let store = Arc::new(store);
+    let refused = wallet_get(&sessions(url, &store), get("x")).await;
+    assert_eq!(refused.unwrap_err().reason(), Some(reason::SESSION_EXPIRED));
+    assert_eq!(store.session(), None);
+}
+
+#[tokio::test]
+async fn login_sends_no_bearer_its_401_keeps_the_session_the_caller_keeps_the_new_one() {
+    let issued = session("com.hashinbox.wallets");
+    let body = json!({"token": issued.token, "expires_at": 0, "scopes": {}});
+    let (url, log) = server(move |n, _| match n {
+        0 => unauthenticated(reason::TOTP_REQUIRED),
+        1 => (201, head("application/json"), body.to_string()),
+        _ => empty(),
+    })
+    .await;
+    let user = session("com.hashinbox");
+    let store = Arc::new(SessionStore::new(Some(user.clone())));
+    let client = sessions(url, &store);
+    let refused = session_create(&client, login()).await.unwrap_err();
+    assert_eq!(refused.reason(), Some(reason::TOTP_REQUIRED));
+    assert_eq!(store.session(), Some(user));
+    let answer = session_create(&client, login()).await.unwrap();
+    store.set_session(Some(Session::parse(answer.token).unwrap()));
+    let all = Some(true);
+    session_delete(&client, SessionDeleteRequest { all })
         .await
         .unwrap();
-    let unchecked = Client::builder(url)
-        .session(held)
-        .check_scopes(false)
-        .build()
-        .unwrap();
-    wallet_get(&unchecked, request).await.unwrap();
-    assert_eq!(log.lock().unwrap().len(), 2);
+    let seen = log.lock().unwrap().clone();
+    assert_eq!((seen[0].bearer(), seen[1].bearer()), (None, None));
+    assert_eq!(seen[1].line, "POST /v1/session HTTP/1.1");
+    let sent: Value = serde_json::from_str(&seen[1].body).unwrap();
+    assert_eq!(sent, json!({"email": "a@b", "password": "pw"}));
+    assert_eq!(seen[2].line, "DELETE /v1/session?all=true HTTP/1.1");
+    let token = issued.token.to_lowercase();
+    assert_eq!(seen[2].bearer(), Some(token.as_str()));
 }
 
 #[tokio::test]
-async fn a_secret_signs_its_sessions_with_the_keys_scopes_and_resigns_once() {
-    let (url, log) = server(|n, _| match n {
-        0 => ok(session_read(json!({"com.hashinbox": ["wallets"]}))),
-        1 => ok(wallet()),
-        2 | 4 => error(401, "unauthenticated", Some("session_expired")),
-        3 => ok(session_read(json!({"com.hashinbox": ["wallets:read"]}))),
+async fn an_answers_x_session_becomes_the_stores_session() {
+    let renewed = session("com.hashinbox.wallets").token;
+    let line = format!("{}: {renewed}\r\n", header::SESSION);
+    let (url, log) = server(move |n, _| match n {
+        0 => (200, head("application/json") + &line, wallet().to_string()),
         _ => ok(wallet()),
     })
     .await;
-    let client = Client::builder(url).secret(secret()).build().unwrap();
-    let get = || wallet_get(&client, WalletGetRequest { id: "x".into() });
-    get().await.unwrap();
-    let first = client.session().unwrap();
-    assert_eq!(first.issuer, secret().id());
-    assert_eq!(
-        first.scopes.to_string(),
-        "com.hashinbox.jobs com.hashinbox.wallets"
-    );
-    let Err(Error::Api(refused)) = get().await else {
-        panic!("not refused");
-    };
-    assert_eq!(refused.reason.as_deref(), Some("session_expired"));
-    let seen = log.lock().unwrap().clone();
-    assert_eq!(seen.len(), 5, "probe, call, refused, probe, retry refused");
-    assert_eq!(seen[0].line, "GET /v1/session HTTP/1.1");
-    let probe = seen[0].bearer().unwrap();
-    assert!(!probe.starts_with("his/"));
-    assert_eq!(seen[3].line, "GET /v1/session HTTP/1.1");
-    assert!(
-        seen.iter().all(|seen| !seen.head.contains("his/")),
-        "never the secret"
-    );
-    assert_eq!(
-        client.session().unwrap().scopes.to_string(),
-        "com.hashinbox.jobs:read com.hashinbox.wallets:read"
-    );
+    let changes = Arc::new(Mutex::new(Vec::new()));
+    let record = changes.clone();
+    let store = SessionStore::new(Some(session("com.hashinbox"))).on_session(move |session| {
+        record
+            .lock()
+            .unwrap()
+            .push(session.map(|s| s.token.clone()))
+    });
+    let store = Arc::new(store);
+    let client = sessions(url, &store);
+    wallet_get(&client, get("x")).await.unwrap();
+    assert_eq!(store.session().map(|s| s.token), Some(renewed.clone()));
+    assert_eq!(*changes.lock().unwrap(), [Some(renewed.clone())]);
+    wallet_get(&client, get("x")).await.unwrap();
+    let token = renewed.to_lowercase();
+    assert_eq!(log.lock().unwrap()[1].bearer(), Some(token.as_str()));
 }
 
 #[tokio::test]
-async fn a_secrets_sessions_take_the_builders_scopes_and_are_kept() {
-    let (url, log) = server(|_, _| ok(wallet())).await;
-    let scopes = "com.hashinbox.wallets:read".parse().unwrap();
-    let ttl = Duration::from_secs(300);
-    let client = Client::builder(url)
-        .secret(secret())
-        .scopes(scopes)
-        .ttl(ttl)
-        .build()
-        .unwrap();
-    for _ in 0..2 {
-        wallet_get(&client, WalletGetRequest { id: "x".into() })
-            .await
-            .unwrap();
-    }
-    let session = client.session().unwrap();
-    assert_eq!(session.expires_at - session.issued_at, 300);
-    let seen = log.lock().unwrap().clone();
-    assert_eq!(seen.len(), 2, "no probe");
-    assert_eq!(seen[0].bearer(), seen[1].bearer(), "kept");
-    let create = CreateWalletRequest {
-        address: None,
-        chain: "e".into(),
-        external_id: None,
-        network: "m".into(),
-        secret: None,
-    };
-    let refused = wallets_create(&client, WalletsCreateRequest { body: create }).await;
-    assert!(matches!(
-        refused,
-        Err(Error::Api(ApiError { status: 403, reason: Some(reason), .. })) if reason == "missing_scope"
-    ));
-    let long = Duration::from_secs(25 * 60 * 60);
-    assert!(
-        Client::builder("http://x")
-            .secret(secret())
-            .ttl(long)
-            .build()
-            .is_err()
-    );
-}
-
-#[tokio::test]
-async fn login_keeps_the_session_and_surfaces_its_reasons() {
-    let token = session("com.hashinbox").token;
-    let issued = json!({"token": token, "expires_at": 0, "scopes": {}});
-    let (url, log) = server(move |n, _| match n {
-        0 => error(401, "unauthenticated", Some("totp_required")),
-        1 => error(401, "unauthenticated", Some("wrong_credentials")),
-        2 => (201, "application/json", issued.to_string()),
-        _ => (204, "application/json", String::new()),
+async fn totp_required_asks_the_store_and_retries_with_x_totp_a_wrong_code_asks_again() {
+    let (url, log) = server(|n, _| match n {
+        0 => unauthenticated(reason::TOTP_REQUIRED),
+        1 => unauthenticated(reason::WRONG_CREDENTIALS),
+        _ => empty(),
     })
     .await;
-    let client = Client::builder(url).build().unwrap();
-    let refused = client.login("a@b", "pw", None).await.unwrap_err();
-    assert_eq!(refused.reason(), Some("totp_required"));
-    let refused = client.login("a@b", "pw", Some("000000")).await.unwrap_err();
-    assert_eq!(refused.reason(), Some("wrong_credentials"));
-    let session = client.login("a@b", "pw", Some("123456")).await.unwrap();
-    assert_eq!(client.session(), Some(session.clone()));
-    client.logout(true).await.unwrap();
-    assert_eq!(client.session(), None);
+    let user = session("com.hashinbox");
+    let (store, asked) = asking(user.clone(), &[Some("111111"), Some("222222")]);
+    two_factor_stop(&sessions(url, &store), TwoFactorStopRequest)
+        .await
+        .unwrap();
+    assert_eq!(
+        *asked.lock().unwrap(),
+        ["totp_required", "wrong_credentials"]
+    );
+    let token = user.token.to_lowercase();
     let seen = log.lock().unwrap().clone();
-    assert_eq!(seen[2].line, "POST /v1/session HTTP/1.1");
-    assert_eq!(seen[2].bearer(), None);
-    let sent: Value = serde_json::from_str(&seen[2].body).unwrap();
+    let sent: Vec<_> = seen
+        .iter()
+        .map(|seen| (seen.bearer(), seen.totp()))
+        .collect();
+    let bearer = Some(token.as_str());
     assert_eq!(
         sent,
-        json!({"email": "a@b", "password": "pw", "totp": "123456"})
+        [
+            (bearer, None),
+            (bearer, Some("111111")),
+            (bearer, Some("222222"))
+        ]
     );
-    assert_eq!(seen[3].line, "DELETE /v1/session?all=true HTTP/1.1");
+    assert_eq!(store.session(), Some(user));
+}
+
+#[tokio::test]
+async fn a_cancelled_code_returns_the_401_and_keeps_the_session() {
+    let (url, log) = server(|n, _| match n {
+        0 => unauthenticated(reason::TOTP_REQUIRED),
+        _ => unauthenticated(reason::WRONG_CREDENTIALS),
+    })
+    .await;
+    let user = session("com.hashinbox");
+    let (store, _) = asking(user.clone(), &[Some("111111"), None]);
+    let refused = two_factor_stop(&sessions(url, &store), TwoFactorStopRequest)
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, Error::Api(ApiError { status: 401, .. })));
+    assert_eq!(refused.reason(), Some(reason::WRONG_CREDENTIALS));
+    assert_eq!(log.lock().unwrap().len(), 2);
+    assert_eq!(store.session(), Some(user));
+}
+
+#[tokio::test]
+async fn a_logins_totp_required_asks_too_its_wrong_password_just_fails() {
+    let issued = session("com.hashinbox").token;
+    let body = json!({"token": issued, "expires_at": 0, "scopes": {}});
+    let (url, log) = server(move |n, _| match n {
+        0 => unauthenticated(reason::TOTP_REQUIRED),
+        1 => ok(body.clone()),
+        _ => unauthenticated(reason::WRONG_CREDENTIALS),
+    })
+    .await;
+    let (store, asked) = asking(session("com.hashinbox"), &[Some("123456")]);
+    store.set_session(None);
+    let client = sessions(url, &store);
+    let answer = session_create(&client, login()).await.unwrap();
+    assert_eq!(answer.token, issued);
+    let seen = log.lock().unwrap().clone();
+    let sent: Vec<_> = seen
+        .iter()
+        .map(|seen| (seen.bearer(), seen.totp()))
+        .collect();
+    assert_eq!(sent, [(None, None), (None, Some("123456"))]);
+    assert_eq!(seen[0].body, seen[1].body);
+    let refused = session_create(&client, login()).await.unwrap_err();
+    assert_eq!(refused.reason(), Some(reason::WRONG_CREDENTIALS));
+    assert_eq!(asked.lock().unwrap().len(), 1);
+}
+
+/// Retries once, marked `x-again`; its answer is dropped.
+struct Again;
+
+impl Middleware for Again {
+    fn after<'a>(
+        &'a self,
+        sent: &'a mut Sent,
+        answer: Answer,
+        retry: Retry<'a>,
+    ) -> BoxFuture<'a, Result<Answer, ApiError>> {
+        Box::pin(async move {
+            if sent.headers.contains_key("x-again") {
+                return Ok(answer);
+            }
+            sent.headers.insert("x-again", "1".parse().unwrap());
+            retry.send(sent.clone()).await?;
+            Ok(answer)
+        })
+    }
+}
+
+/// Reads each answer's `n` slowly, then records it.
+struct Slow(Arc<Mutex<Vec<u64>>>);
+
+impl Middleware for Slow {
+    fn after<'a>(
+        &'a self,
+        _: &'a mut Sent,
+        mut answer: Answer,
+        _: Retry<'a>,
+    ) -> BoxFuture<'a, Result<Answer, ApiError>> {
+        Box::pin(async move {
+            let read: Value = serde_json::from_str(answer.text().await?).unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            self.0.lock().unwrap().push(read["n"].as_u64().unwrap());
+            Ok(answer)
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_call_resolves_only_after_every_hook_of_every_attempt() {
+    let (url, log) = server(|n, _| ok(json!({"n": n + 1}))).await;
+    let done = Arc::new(Mutex::new(Vec::new()));
+    let client = HttpClient::new(url).with(Again).with(Slow(done.clone()));
+    let answer = client.send(Http::of(&VersionGetRequest)).await.unwrap();
     assert_eq!(
-        seen[3].bearer(),
-        Some(session.token.to_lowercase().as_str())
+        answer,
+        Response {
+            status: 200,
+            body: json!({"n": 1}).to_string()
+        }
+    );
+    assert_eq!(log.lock().unwrap().len(), 2);
+    assert_eq!(*done.lock().unwrap(), [2, 1], "the retry's hooks first");
+}
+
+#[tokio::test]
+async fn a_timeout_and_a_network_error_each_their_kind() {
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", silent.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = silent.accept().await {
+            held.push(stream);
+        }
+    });
+    let client = HttpClient::new(url).timeout(Duration::from_millis(20));
+    let late = ApiError::from(version_get(&client, VersionGetRequest).await.unwrap_err());
+    assert_eq!((late.status, late.kind), (0, Kind::DeadlineExceeded));
+
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let offline = version_get(&HttpClient::new(url), VersionGetRequest).await;
+    let offline = ApiError::from(offline.unwrap_err());
+    assert_eq!((offline.status, offline.kind), (0, Kind::Unavailable));
+    assert!(
+        offline
+            .cause
+            .unwrap()
+            .downcast_ref::<reqwest::Error>()
+            .is_some()
     );
 }
 
@@ -363,11 +535,8 @@ async fn login_keeps_the_session_and_surfaces_its_reasons() {
 async fn a_stream_yields_its_events() {
     let text =
         "event: missed\ndata: {\"missed\":2}\n\n: alive\n\ndata: a\r\ndata: b\r\nid: 7\r\n\r\n";
-    let (url, log) = server(move |_, _| (200, "text/event-stream", text.to_owned())).await;
-    let client = Client::builder(url)
-        .session(session("com.hashinbox"))
-        .build()
-        .unwrap();
+    let (url, log) = server(move |_, _| (200, head("text/event-stream"), text.to_owned())).await;
+    let client = streaming(url);
     let request = LogsStreamRequest {
         level: Some("info".into()),
         ..Default::default()
@@ -397,9 +566,8 @@ async fn a_stream_yields_its_events() {
 }
 
 /// A client of `url` that may read logs.
-fn streaming(url: String) -> Client {
-    let client = Client::builder(url).session(session("com.hashinbox"));
-    client.build().unwrap()
+fn streaming(url: String) -> HttpClient {
+    HttpClient::new(url).with(token(session("com.hashinbox").token))
 }
 
 /// The query `seen` sent, if any.
@@ -415,14 +583,18 @@ fn window(events: &[(&str, &str)]) -> Reply {
         .map(|(id, data)| format!("data: {data}\nid: {id}\n\n"))
         .collect();
     text.push_str("event: close\ndata: {}\nretry: 0\n\n");
-    (200, "text/event-stream", text)
+    (200, head("text/event-stream"), text)
 }
 
 #[tokio::test]
 async fn a_stream_reads_on_across_windows_from_the_last_id() {
     let (url, log) = server(|n, _| match n {
         0 => window(&[("1", "a"), ("2", "b")]),
-        _ => (200, "text/event-stream", "data: c\nid: 3\n\n".to_owned()),
+        _ => (
+            200,
+            head("text/event-stream"),
+            "data: c\nid: 3\n\n".to_owned(),
+        ),
     })
     .await;
     let client = streaming(url);
@@ -493,85 +665,64 @@ async fn a_stream_backs_off_after_an_error_and_ends_on_a_refusal() {
 }
 
 #[test]
-fn any_error_is_an_api_error() {
-    type Failed = Error<std::io::Error>;
-    let refused = ApiError::from(Failed::Api(ApiError::from(
-        hashinbox_client::client::Response {
+fn api_error_wrap_keeps_an_api_error_and_wraps_anything_else() {
+    let answer = || {
+        ApiError::from(Response {
             status: 401,
             body: json!({"kind": "unauthenticated", "message": "no", "reason": "totp_required"})
                 .to_string(),
-        },
-    )));
-    assert_eq!(refused.reason.as_deref(), Some(reason::TOTP_REQUIRED));
+        })
+    };
+    let kept = ApiError::wrap(answer(), Kind::Unknown);
     assert_eq!(
-        (refused.status, refused.kind, refused.message.as_str()),
-        (401, Kind::Unauthenticated, "no")
+        (kept.status, kept.kind, kept.reason.as_deref()),
+        (401, Kind::Unauthenticated, Some(reason::TOTP_REQUIRED))
     );
-    assert!(refused.cause.is_none());
+    let kept = ApiError::from(Error::<std::io::Error>::Api(answer()));
+    assert_eq!(kept.reason.as_deref(), Some(reason::TOTP_REQUIRED));
+    assert!(kept.cause.is_none());
 
-    let down = ApiError::from(Failed::Transport(std::io::ErrorKind::TimedOut.into()));
+    let down = ApiError::wrap(std::io::Error::other("down"), Kind::Unknown);
     assert_eq!(
-        (down.status, down.kind, down.reason),
-        (0, Kind::Unavailable, None)
+        (down.status, down.kind, down.reason, down.message.as_str()),
+        (0, Kind::Unknown, None, "down")
     );
-    let cause = down.cause.unwrap();
-    assert!(matches!(cause.downcast_ref(), Some(Failed::Transport(_))));
-    assert_eq!(down.message, cause.to_string());
+    assert!(
+        down.cause
+            .unwrap()
+            .downcast_ref::<std::io::Error>()
+            .is_some()
+    );
+    let odd = ApiError::wrap("odd", Kind::Unknown);
+    assert_eq!(
+        (odd.status, odd.kind, odd.message.as_str()),
+        (0, Kind::Unknown, "odd")
+    );
 
-    let garbled = ApiError::from(Failed::Decode(serde_json::from_str::<u8>("x").unwrap_err()));
+    let failed = ApiError::from(Error::Transport(std::io::Error::other("down")));
     assert_eq!(
-        (garbled.status, garbled.kind, garbled.reason),
-        (0, Kind::Unavailable, None)
+        (failed.kind, failed.message.as_str()),
+        (Kind::Unavailable, "down")
     );
-    assert!(matches!(
-        garbled.cause.unwrap().downcast_ref(),
-        Some(Failed::Decode(_))
-    ));
+    let transported = ApiError::from(Error::<ApiError>::Transport(answer()));
+    assert_eq!(transported.status, 401, "an ApiError as it is");
+    let garbled = serde_json::from_str::<u8>("x").unwrap_err();
+    let garbled = ApiError::from(Error::<std::io::Error>::Decode(garbled));
+    assert_eq!((garbled.status, garbled.kind), (0, Kind::Unknown));
+    assert!(
+        garbled
+            .cause
+            .unwrap()
+            .downcast_ref::<serde_json::Error>()
+            .is_some()
+    );
 
     let made = ApiError {
         message: "made".into(),
         ..ApiError::default()
     };
     assert_eq!(
-        (made.status, made.kind, made.reason, made.metadata.len()),
-        (0, Kind::Unavailable, None, 0)
+        (made.status, made.kind, made.reason, made.details.metadata),
+        (0, Kind::Unavailable, None, None)
     );
-}
-
-#[test]
-fn an_answer_not_the_apis_error_is_unavailable() {
-    let read = |status, body: &str| {
-        let body = body.to_owned();
-        ApiError::from(hashinbox_client::client::Response { status, body })
-    };
-    let html = format!("<html>{}</html>", "x".repeat(2000));
-    for (status, body) in [
-        (502, html.as_str()),
-        (503, ""),
-        (503, r#"{"status":"down"}"#),
-        (500, r#"{"kind":"strange","message":"no"}"#),
-    ] {
-        let error = read(status, body);
-        assert_eq!(
-            (error.status, error.kind, error.reason, error.message),
-            (
-                status,
-                Kind::Unavailable,
-                None,
-                format!("could not parse the response (HTTP {status})")
-            )
-        );
-        let response: String = body.chars().take(1024).collect();
-        assert_eq!(error.metadata, [("response".to_owned(), response)].into());
-    }
-    let error = read(
-        403,
-        r#"{"kind":"permission_denied","message":"no","reason":"missing_scope","metadata":{"scope":"s"}}"#,
-    );
-    assert_eq!(
-        (error.status, error.kind, error.message.as_str()),
-        (403, Kind::PermissionDenied, "no")
-    );
-    assert_eq!(error.reason.as_deref(), Some(reason::MISSING_SCOPE));
-    assert_eq!(error.metadata["scope"], "s");
 }

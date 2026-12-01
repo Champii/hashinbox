@@ -27,8 +27,9 @@ pub enum StoreError {
     /// The job cannot be stored as it is (e.g. a time above the storable
     /// range); writing it again fails again.
     Invalid(String),
-    /// The backend failed; retryable as far as the queue knows.
-    Backend(String),
+    /// The backend failed, with its error; retryable as far as the queue
+    /// knows.
+    Backend(error::Error),
     /// The run a state belongs to has ended: the job no longer runs at that
     /// attempt, so the state is not written.
     Stale,
@@ -38,13 +39,43 @@ impl fmt::Display for StoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(reason) => write!(formatter, "invalid job: {reason}"),
-            Self::Backend(reason) => write!(formatter, "queue store failed: {reason}"),
+            Self::Backend(error) => write!(formatter, "queue store failed: {error:#}"),
             Self::Stale => formatter.write_str("the run has ended"),
         }
     }
 }
 
-impl std::error::Error for StoreError {}
+impl std::error::Error for StoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Backend(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// A backend failure: `?` on the backend's own errors.
+impl From<error::Error> for StoreError {
+    fn from(error: error::Error) -> Self {
+        Self::Backend(error)
+    }
+}
+
+/// A stale run is aborted (reason `stale`), an invalid job an invalid
+/// argument, a failed backend unavailable.
+impl error::Classify for StoreError {
+    fn kind(&self) -> error::Kind {
+        match self {
+            Self::Invalid(_) => error::Kind::InvalidArgument,
+            Self::Backend(_) => error::Kind::Unavailable,
+            Self::Stale => error::Kind::Aborted,
+        }
+    }
+
+    fn reason(&self) -> Option<&'static str> {
+        matches!(self, Self::Stale).then_some("stale")
+    }
+}
 
 /// What [`Store::enqueue`] did with a job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -7,8 +7,8 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Error, anyhow};
 use base::Decimal;
+use error::{Error, Kind, Wrap as _};
 use serde_json::Value;
 
 use super::{
@@ -63,7 +63,10 @@ impl Market for Binance {
                 return Ok(Vec::new());
             }
             let symbols: Vec<&str> = markets.iter().map(|(symbol, _)| *symbol).collect();
-            let query = [("symbols", serde_json::to_string(&symbols)?)];
+            let query = [(
+                "symbols",
+                serde_json::to_string(&symbols).wrap(Kind::Internal)?,
+            )];
             Ok(quoted(
                 self.name(),
                 parse(&get(&self.client, URL, &query).await?, &markets)?,
@@ -76,7 +79,10 @@ impl Market for Binance {
 /// each of `markets` (`(symbol, ticker)`).
 fn parse(body: &Value, markets: &[(&str, &str)]) -> Result<BTreeMap<String, Decimal>, Error> {
     let mut prices = BTreeMap::new();
-    for row in body.as_array().ok_or_else(|| anyhow!("not a list"))? {
+    for row in body
+        .as_array()
+        .ok_or_else(|| Error::unavailable("not a list"))?
+    {
         let Some((_, ticker)) = markets.iter().find(|(symbol, _)| row["symbol"] == *symbol) else {
             continue;
         };

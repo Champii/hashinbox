@@ -1,6 +1,5 @@
 //! [`Chain`]: Bitcoin blocks as `base` blocks, final at a configured depth.
 
-use anyhow::ensure;
 use base::{Block, Blocks, Chained, Dated, Future, Line, Network, Networked, Tips};
 
 use crate::Client;
@@ -22,9 +21,11 @@ impl Chain {
     /// # Errors
     ///
     /// For a depth outside `1..=1000`.
-    pub fn new(rpc: Client, depth: u64) -> anyhow::Result<Self> {
-        ensure!(
+    pub fn new(rpc: Client, depth: u64) -> error::Result<Self> {
+        error::ensure!(
             (1..=1_000).contains(&depth),
+            InvalidArgument,
+            reason = "invalid_config",
             "Bitcoin confirmation depth must be between 1 and 1000"
         );
         let network = rpc.network().into();
@@ -52,7 +53,7 @@ impl Networked for Chain {
 }
 
 impl Chained for Chain {
-    fn tips(&self) -> Future<'_, anyhow::Result<Tips>> {
+    fn tips(&self) -> Future<'_, error::Result<Tips>> {
         Box::pin(self.rpc.tips())
     }
 
@@ -61,14 +62,14 @@ impl Chained for Chain {
         self.depth - 1
     }
 
-    fn block(&self, position: u64) -> Future<'_, anyhow::Result<Option<Block>>> {
+    fn block(&self, position: u64) -> Future<'_, error::Result<Option<Block>>> {
         Box::pin(async move {
             let run = self.rpc.blocks(position, position).await?;
             Ok(run.first().cloned())
         })
     }
 
-    fn blocks(&self, start: u64, end: u64) -> Future<'_, anyhow::Result<Blocks>> {
+    fn blocks(&self, start: u64, end: u64) -> Future<'_, error::Result<Blocks>> {
         Box::pin(self.rpc.blocks(start, end))
     }
 
@@ -80,7 +81,7 @@ impl Chained for Chain {
 
 /// Finds blocks by time through header-only reads.
 impl Dated for Chain {
-    fn time(&self, position: u64) -> Future<'_, anyhow::Result<Option<u64>>> {
+    fn time(&self, position: u64) -> Future<'_, error::Result<Option<u64>>> {
         Box::pin(async move { Ok(Some(self.rpc.time(position).await?)) })
     }
 }

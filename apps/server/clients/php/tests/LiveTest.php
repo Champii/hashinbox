@@ -4,7 +4,8 @@ declare(strict_types=1);
 
 namespace Hashinbox\Tests;
 
-use Hashinbox\Client;
+use Hashinbox\HttpClient;
+use Hashinbox\Middleware;
 use Hashinbox\Secret;
 use PHPUnit\Framework\TestCase;
 
@@ -28,7 +29,7 @@ final class LiveTest extends TestCase
 
     public function testHealth(): void
     {
-        healthGet(new Client(self::url()));
+        healthGet(new HttpClient(self::url()));
         $this->addToAssertionCount(1);
     }
 
@@ -39,9 +40,8 @@ final class LiveTest extends TestCase
         if (!is_string($id) || !is_string($value)) {
             self::markTestSkipped('HASHINBOX_KEY_ID and HASHINBOX_KEY_SECRET are not set');
         }
-        $api = new Client($url, secret: Secret::parse($id, $value));
-        $read = sessionGet($api);
+        $session = Secret::parse($id, $value)->issue();
+        $read = sessionGet((new HttpClient($url))->use(Middleware::token($session->token)));
         self::assertSame($id, $read->key?->id);
-        self::assertSame($id, $api->session()?->issuer);
     }
 }

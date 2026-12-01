@@ -3,11 +3,11 @@
 
 use std::{sync::Arc, time::Duration};
 
-use anyhow::{Context as _, ensure};
 use base::{
     Asset, AssetInfo, AssetKind, Assets, FeeRateProviderCached, Indexer, NetworkConfig, Service,
     Storage, Tracking, TransactionIndexer, WalletFactoryBroadcaster, WalletIndexer,
 };
+use error::{Context as _, Error, Kind, ResultExt as _, Wrap as _, ensure};
 use serde::Deserialize;
 
 use crate::{
@@ -140,12 +140,24 @@ impl Config {
     /// For an invalid network, a zero interval, a zero read depth, or one
     /// below `confirmations` (its line, the tip less it, would be above the
     /// confirmed slot).
-    pub fn validate(&self) -> anyhow::Result<()> {
+    pub fn validate(&self) -> error::Result<()> {
         self.native().validate()?;
-        ensure!(self.interval_ms > 0, "Solana interval must be positive");
-        ensure!(self.read_depth > 0, "Solana read_depth must be positive");
+        ensure!(
+            self.interval_ms != 0,
+            InvalidArgument,
+            reason = "invalid_config",
+            "Solana interval must be positive"
+        );
+        ensure!(
+            self.read_depth != 0,
+            InvalidArgument,
+            reason = "invalid_config",
+            "Solana read_depth must be positive"
+        );
         ensure!(
             self.read_depth >= self.confirmations,
+            InvalidArgument,
+            reason = "invalid_config",
             "Solana read_depth must be at least its confirmations ({})",
             self.confirmations
         );
@@ -188,33 +200,43 @@ impl Config {
 }
 
 /// A mint written as canonical Base58.
-fn mint(text: &str) -> anyhow::Result<solana_address::Address> {
+fn mint(text: &str) -> error::Result<solana_address::Address> {
     let mint = text
         .parse::<solana_address::Address>()
-        .map_err(|error| anyhow::anyhow!("token mint {text}: {error}"))?;
+        .wrap(Kind::InvalidArgument)
+        .with_reason("invalid_config")
+        .with_context(|| format!("token mint {text}"))?;
     ensure!(
         mint.to_string() == text,
+        InvalidArgument,
+        reason = "invalid_config",
         "token mint must be canonical Base58"
     );
     Ok(mint)
 }
 
 impl TryFrom<&NetworkConfig> for Config {
-    type Error = anyhow::Error;
+    type Error = Error;
 
     /// Its genesis hash (`chain_id`) and assets, and its knobs
     /// from `settings`.
-    fn try_from(config: &NetworkConfig) -> anyhow::Result<Self> {
-        let settings = Settings::deserialize(&config.settings).context("Solana settings")?;
-        let genesis = config
-            .chain_id
-            .as_deref()
-            .context("Solana needs a chain_id")?;
+    fn try_from(config: &NetworkConfig) -> error::Result<Self> {
+        let settings = Settings::deserialize(&config.settings)
+            .wrap(Kind::InvalidArgument)
+            .context("Solana settings")?;
+        let genesis = config.chain_id.as_deref().ok_or_else(|| {
+            Error::invalid_argument("Solana needs a chain_id").with_reason("invalid_config")
+        })?;
         let mut tokens = Vec::new();
         let mut display_decimals = None;
         for asset in &config.assets {
             if asset.kind == AssetKind::Native {
-                ensure!(asset.decimals == SOL_DECIMALS, "SOL has 9 decimals");
+                ensure!(
+                    asset.decimals == SOL_DECIMALS,
+                    InvalidArgument,
+                    reason = "invalid_config",
+                    "SOL has 9 decimals"
+                );
                 display_decimals = asset.display_decimals;
                 continue;
             }
@@ -224,7 +246,9 @@ impl TryFrom<&NetworkConfig> for Config {
                 .context("a token needs its mint")?;
             tokens.push(Token {
                 mint: mint(address)?,
-                decimals: u8::try_from(asset.decimals).context("token decimals")?,
+                decimals: u8::try_from(asset.decimals)
+                    .wrap(Kind::InvalidArgument)
+                    .context("token decimals")?,
                 ticker: Some(asset.ticker.clone()),
                 display_decimals: asset.display_decimals,
             });
@@ -244,6 +268,8 @@ impl TryFrom<&NetworkConfig> for Config {
         };
         ensure!(
             base::Network::from(&built.native()) == config.network,
+            InvalidArgument,
+            reason = "invalid_config",
             "not a Solana network"
         );
         Ok(built)
@@ -301,17 +327,13 @@ impl Factory {
 impl base::ServiceFactory for Factory {
     const CHAIN: base::Chain = CHAIN_NAME;
 
-    fn new(config: &NetworkConfig) -> anyhow::Result<Self> {
+    fn new(config: &NetworkConfig) -> error::Result<Self> {
         Ok(Config::try_from(config)?.into())
     }
 
     /// Validates, and the service over `storage`, every part of it reaching
     /// the nodes through `client`; asks no node.
-    fn service(
-        &self,
-        storage: &Storage,
-        client: Arc<dyn ::rpc::Client>,
-    ) -> anyhow::Result<Service> {
+    fn service(&self, storage: &Storage, client: Arc<dyn ::rpc::Client>) -> error::Result<Service> {
         let config = &self.config;
         config.validate()?;
         let rpc = Client::new(Arc::clone(&client), config.native());

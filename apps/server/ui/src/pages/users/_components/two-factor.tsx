@@ -1,14 +1,12 @@
 import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
-import Stack from '@mui/material/Stack';
-import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
-import { useState, type SubmitEvent } from 'react';
+import { useState } from 'react';
 import {
-  twoFactorConfirm,
+  twoFactorConfirmOperation,
   twoFactorStart,
-  twoFactorStop,
+  twoFactorStopOperation,
   type TwoFactor as State,
 } from '@hashinbox/client';
 import { ApiError, Reason, api } from '@/api/client';
@@ -27,9 +25,10 @@ function secretOf(uri: string): string {
   }
 }
 
-/** What a wrong code reads as; anything else, the server's own message. */
-function problemOf(error: unknown): string {
-  const failure = ApiError.from(error);
+/** What a wrong code reads as; a cancelled one, nothing; anything else, the server's own message. */
+function problemOf(error: unknown): string | null {
+  const failure = ApiError.wrap(error);
+  if (failure.reason === Reason.TotpRequired) return null;
   if (failure.reason === Reason.WrongCredentials) return 'The code is wrong.';
   return failure.message;
 }
@@ -37,7 +36,8 @@ function problemOf(error: unknown): string {
 /**
  * The logged-in user's two-factor: off, pending (started, no code yet) or
  * on. Turning it on shows the authenticator setup, then asks a first code;
- * turning it off asks a code and ends every session.
+ * turning it off asks a code and ends every session. The code is asked by
+ * `api` when the server wants it (`TotpDialog`), not sent in the body.
  */
 export function TwoFactor({
   state,
@@ -49,7 +49,6 @@ export function TwoFactor({
   onSignedOut: () => void;
 }) {
   const [uri, setUri] = useState<string | null>(null);
-  const [code, setCode] = useState('');
   const [problem, setProblem] = useState<string | null>(null);
   const on = state?.confirmed_at != null;
 
@@ -63,12 +62,11 @@ export function TwoFactor({
       .catch(fail);
   };
 
-  const submit = (event: SubmitEvent<HTMLFormElement>) => {
-    event.preventDefault();
+  const submit = () => {
     setProblem(null);
-    const body = { code: code.trim() };
     if (on) {
-      twoFactorStop(api, { body })
+      api
+        .send(twoFactorStopOperation, {})
         .then(() => {
           notify('Two-factor off: every session ended. Log in again.');
           onSignedOut();
@@ -76,10 +74,10 @@ export function TwoFactor({
         .catch((error: unknown) => setProblem(problemOf(error)));
       return;
     }
-    twoFactorConfirm(api, { body })
+    api
+      .send(twoFactorConfirmOperation, {})
       .then(() => {
         setUri(null);
-        setCode('');
         notify('Two-factor on: a login asks for a code from now.');
         onChanged();
       })
@@ -87,25 +85,9 @@ export function TwoFactor({
   };
 
   const codeForm = (action: string, color: 'primary' | 'error') => (
-    <Stack
-      component="form"
-      direction="row"
-      spacing={1.5}
-      sx={{ alignItems: 'flex-start', mt: 2, maxWidth: 360 }}
-      onSubmit={submit}
-    >
-      <TextField
-        label="6-digit code"
-        value={code}
-        onChange={(e) => setCode(e.target.value)}
-        autoComplete="one-time-code"
-        slotProps={{ htmlInput: { inputMode: 'numeric', pattern: '[0-9]{6}', maxLength: 6 } }}
-        required
-      />
-      <Button type="submit" variant="contained" color={color} sx={{ flex: 'none', mt: 0.5 }}>
-        {action}
-      </Button>
-    </Stack>
+    <Button variant="contained" color={color} sx={{ mt: 2 }} onClick={submit}>
+      {action}
+    </Button>
   );
 
   return (
@@ -155,7 +137,7 @@ export function TwoFactor({
             <Copy text={uri} label="copy" onDone={notify} />
           </Row>
           <Typography color="text.secondary" sx={{ fontSize: 12.5, mt: 1 }}>
-            Then enter the code it shows to turn two-factor on.
+            Then confirm with the code it shows to turn two-factor on.
           </Typography>
           {codeForm('Confirm', 'primary')}
         </Box>

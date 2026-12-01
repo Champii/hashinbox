@@ -5,7 +5,7 @@ use std::sync::Arc;
 use ::rpc::testing::{Reply, Script};
 use base::{
     Asset, Broadcaster as _, Decimal, Fee, FeeLevel, Leg, Signer, TransactionErrorKind,
-    TransactionState, Transfer, Wallet, WalletError, WalletErrorKind, WalletFactory as _,
+    TransactionState, Transfer, Wallet, WalletFactory as _,
 };
 use chain_solana::{
     Client, Factory,
@@ -123,17 +123,11 @@ fn a_wallet_keeps_its_ed25519_key_and_parses_canonical_addresses() {
     let parsed = factory.parse_address(&wallet.address().value).unwrap();
     assert_eq!(&parsed, wallet.address());
     let error = factory.parse_address("0x00").unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<WalletError>().map(|error| error.kind),
-        Some(WalletErrorKind::InvalidAddress)
-    );
+    assert_eq!(error.reason.as_deref(), Some("invalid_address"));
     let short = block_on(factory.from_pk(SecretBytes::new([1; 31])))
         .err()
         .unwrap();
-    assert_eq!(
-        short.downcast_ref::<WalletError>().map(|error| error.kind),
-        Some(WalletErrorKind::InvalidSecret)
-    );
+    assert_eq!(short.reason.as_deref(), Some("invalid_secret"));
 }
 
 #[test]
@@ -562,11 +556,7 @@ fn a_base58_secret_or_keypair_imports() {
         bs58::encode(forged).into_string(),
     ] {
         let error = block_on(factory.from_pk_text(&bad)).err().unwrap();
-        assert_eq!(
-            error.downcast_ref::<WalletError>().map(|e| e.kind),
-            Some(WalletErrorKind::InvalidSecret),
-            "{bad:?}"
-        );
+        assert_eq!(error.reason.as_deref(), Some("invalid_secret"), "{bad:?}");
     }
 }
 

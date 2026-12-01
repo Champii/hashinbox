@@ -1,6 +1,6 @@
-use anyhow::Context as _;
 use base::{Signer, TransactionError};
 use crypto::{Curve, Ed25519, PrivateKey as _, SecretBytes};
+use error::Context as _;
 
 use crate::{Address, Network};
 
@@ -16,7 +16,7 @@ impl KeyPair {
     /// # Errors
     ///
     /// When randomness is unavailable.
-    pub fn generate(network: &Network) -> anyhow::Result<Self> {
+    pub fn generate(network: &Network) -> error::Result<Self> {
         let key = Ed25519::generate().context("Solana key generation failed")?;
         Ok(Self::new(key, network))
     }
@@ -26,7 +26,7 @@ impl KeyPair {
     /// # Errors
     ///
     /// When the bytes are not a 32-byte seed.
-    pub fn import(secret: &SecretBytes, network: &Network) -> anyhow::Result<Self> {
+    pub fn import(secret: &SecretBytes, network: &Network) -> error::Result<Self> {
         let key = Ed25519::from_bytes(secret.as_bytes()).context("invalid Solana key")?;
         Ok(Self::new(key, network))
     }
@@ -36,9 +36,10 @@ impl KeyPair {
         signer: &Signer,
         network: &Network,
     ) -> Result<Self, TransactionError> {
-        if signer.curve != Curve::Ed25519 {
-            return Err(TransactionError::failed("a Solana key is Ed25519"));
-        }
+        error::ensure!(
+            signer.curve == Curve::Ed25519,
+            TransactionError::failed("a Solana key is Ed25519")
+        );
         Self::import(signer.secret(), network)
             .ok()
             .filter(|key| base::Addressed::address(key) == &signer.address)

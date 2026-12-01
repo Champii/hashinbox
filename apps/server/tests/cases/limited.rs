@@ -3,7 +3,7 @@
 //! indexing reaches the tip without failing steps.
 
 use base::testing::{Caps, TestChain};
-use rpc::{ErrorKind, testing::Fault};
+use rpc::testing::Fault;
 
 use super::{App, at_tip, funded, number, reaches, settle, unit};
 
@@ -14,7 +14,7 @@ pub(super) fn prepare<T: TestChain>(_chain: &T) {}
 pub(super) async fn case<T: TestChain>(app: &App, chain: &T) {
     let wallet = funded(app, chain).await;
     let limited = chain.node(0).faults().clone();
-    limited.limit(Some(0), Fault::Transport(ErrorKind::HttpStatus(429)));
+    limited.limit(Some(0), Fault::HttpStatus(429));
     let before = at_tip(app, chain).await["index"]["failures"].clone();
     chain.fund(&wallet.address, &unit(chain), "native");
     settle(app, chain).await;

@@ -5,6 +5,8 @@
 use super::{EndpointFailure, EndpointStats, schema::network_endpoint};
 use base::Network;
 use diesel::{prelude::*, upsert::excluded};
+use error::{Context as _, Kind, ResultExt as _, Wrap as _, ensure};
+
 use serde::Serialize;
 
 /// One stored node of a network, with its counts and state.
@@ -57,25 +59,40 @@ const MOST: usize = 16;
 pub(crate) struct RpcEndpoints(Vec<rpc::Endpoint>);
 
 impl RpcEndpoints {
-    /// Every endpoint checked, in order; asks no node.
+    /// `endpoints`, in order, unchecked ([`Self::validate`]).
+    pub(crate) const fn new(endpoints: Vec<rpc::Endpoint>) -> Self {
+        Self(endpoints)
+    }
+
+    /// Checks every endpoint, in order; asks no node.
     ///
     /// # Errors
     ///
-    /// A message naming the position of the first unusable or repeated
-    /// endpoint, or the list's size when it is empty or longer than [`MOST`].
-    pub(crate) fn new(endpoints: Vec<rpc::Endpoint>) -> Result<Self, String> {
-        if endpoints.is_empty() || endpoints.len() > MOST {
-            return Err(format!("a network lists between 1 and {MOST} RPC nodes"));
-        }
+    /// Invalid argument, field `nodes`, naming the position of the first
+    /// unusable or repeated endpoint, or the list's size when it is empty or
+    /// longer than [`MOST`].
+    pub(crate) fn validate(&self) -> error::Result<()> {
+        let endpoints = &self.0;
+        ensure!(
+            (1..=MOST).contains(&endpoints.len()),
+            InvalidArgument,
+            field = "nodes",
+            "a network lists between 1 and {MOST} RPC nodes"
+        );
         for (position, endpoint) in endpoints.iter().enumerate() {
             endpoint
                 .validate()
-                .map_err(|error| format!("RPC node {position}: {error}"))?;
-            if endpoints[..position].iter().any(|e| e.url == endpoint.url) {
-                return Err(format!("RPC node {position} is listed twice"));
-            }
+                .with_kind(Kind::InvalidArgument)
+                .context(format_args!("RPC node {position}"))
+                .field("nodes", format!("RPC node {position} is not usable"))?;
+            ensure!(
+                !endpoints[..position].iter().any(|e| e.url == endpoint.url),
+                InvalidArgument,
+                field = "nodes",
+                "RPC node {position} is listed twice"
+            );
         }
-        Ok(Self(endpoints))
+        Ok(())
     }
 
     /// The endpoints, in failover order.
@@ -102,7 +119,7 @@ pub(crate) mod db {
         conn: &mut Conn,
         network: &Network,
         endpoints: &RpcEndpoints,
-    ) -> anyhow::Result<()> {
+    ) -> error::Result<()> {
         let of_network = network_endpoint::chain
             .eq(network.chain.as_str())
             .and(network_endpoint::network.eq(&network.name));
@@ -118,7 +135,8 @@ pub(crate) mod db {
                     network_endpoint::chain.eq(network.chain.as_str()),
                     network_endpoint::network.eq(&network.name),
                     network_endpoint::url.eq(url),
-                    network_endpoint::position.eq(i64::try_from(position)?),
+                    network_endpoint::position
+                        .eq(i64::try_from(position).wrap(error::Kind::Internal)?),
                 ))
                 .on_conflict((
                     network_endpoint::chain,

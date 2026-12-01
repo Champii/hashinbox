@@ -3,7 +3,7 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-use anyhow::Context as _;
+use error::{Context as _, Result, bail, ensure};
 
 use crate::{
     Address, Addressed, Asset, Decimal, Future, Network, Networked, transaction::Transactions,
@@ -261,23 +261,12 @@ impl Line {
 }
 
 /// The node no longer serves the block at `position`: its history there is
-/// pruned. A chain fails a read with it, inside an [`anyhow::Error`];
-/// [`NotServed::find`] finds it there.
+/// pruned. A chain fails a read with it, inside an [`Error`];
+/// `error.find::<NotServed>()` finds it there. Not found, reason `not_served`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NotServed {
     /// The block's native coordinate.
     pub position: u64,
-}
-
-impl NotServed {
-    /// The one `error` carries, anywhere in its chain of causes.
-    #[must_use]
-    pub fn find(error: &anyhow::Error) -> Option<Self> {
-        error
-            .chain()
-            .find_map(|cause| cause.downcast_ref::<Self>())
-            .copied()
-    }
 }
 
 impl std::fmt::Display for NotServed {
@@ -288,6 +277,16 @@ impl std::fmt::Display for NotServed {
 
 impl std::error::Error for NotServed {}
 
+impl error::Classify for NotServed {
+    fn kind(&self) -> error::Kind {
+        error::Kind::NotFound
+    }
+
+    fn reason(&self) -> Option<&'static str> {
+        Some("not_served")
+    }
+}
+
 /// A chain that can be read block by block.
 pub trait Chained: Networked + Send + Sync {
     /// The newest block ([`Tips`]).
@@ -295,7 +294,7 @@ pub trait Chained: Networked + Send + Sync {
     /// # Errors
     ///
     /// When the node cannot answer.
-    fn tips(&self) -> Future<'_, anyhow::Result<Tips>>;
+    fn tips(&self) -> Future<'_, Result<Tips>>;
 
     /// Positions a block needs below the tip to count as confirmed (the
     /// network's config): [`Tips::confirmed`].
@@ -307,7 +306,7 @@ pub trait Chained: Networked + Send + Sync {
     /// # Errors
     ///
     /// When the node cannot answer or the block cannot be read.
-    fn block(&self, position: u64) -> Future<'_, anyhow::Result<Option<Block>>>;
+    fn block(&self, position: u64) -> Future<'_, Result<Option<Block>>>;
 
     /// Where reading starts and gaps close. Default: no line,
     /// `Depth(u64::MAX)`: every block may be read.
@@ -325,7 +324,7 @@ pub trait Chained: Networked + Send + Sync {
     ///
     /// When a block cannot be read, or one does not link to the one before
     /// it (the chain changed mid-fetch; retry).
-    fn blocks(&self, start: u64, end: u64) -> Future<'_, anyhow::Result<Blocks>> {
+    fn blocks(&self, start: u64, end: u64) -> Future<'_, Result<Blocks>> {
         Box::pin(async move {
             let network = self.network();
             let mut run = Blocks::new(network.clone());
@@ -337,7 +336,11 @@ pub trait Chained: Networked + Send + Sync {
                 if let Some(block) = block
                     && !run.push(block)
                 {
-                    anyhow::bail!("{network:?}: block {position} does not link; retry");
+                    bail!(
+                        Aborted,
+                        reason = "unlinked",
+                        "{network:?}: block {position} does not link; retry"
+                    );
                 }
             }
             Ok(run)
@@ -369,7 +372,7 @@ pub trait Dated: Chained {
     /// # Errors
     ///
     /// When the node cannot answer, or the block carries no time.
-    fn time(&self, position: u64) -> Future<'_, anyhow::Result<Option<u64>>> {
+    fn time(&self, position: u64) -> Future<'_, Result<Option<u64>>> {
         Box::pin(async move {
             let Some(block) = self.block(position).await? else {
                 return Ok(None);
@@ -387,7 +390,7 @@ pub trait Dated: Chained {
     /// # Errors
     ///
     /// When the node cannot answer, or holds no block at its own tip.
-    fn tip(&self) -> Future<'_, anyhow::Result<Stamp>> {
+    fn tip(&self) -> Future<'_, Result<Stamp>> {
         Box::pin(async move {
             let position = self.tips().await?.position;
             let timestamp = self
@@ -407,7 +410,7 @@ pub trait Dated: Chained {
     /// # Errors
     ///
     /// As [`Dated::search`].
-    fn position_at(&self, time: u64) -> Future<'_, anyhow::Result<Option<Stamp>>> {
+    fn position_at(&self, time: u64) -> Future<'_, Result<Option<Stamp>>> {
         Box::pin(async move { self.search(time, &|_| {}).await })
     }
 
@@ -429,7 +432,7 @@ pub trait Dated: Chained {
         &'a self,
         time: u64,
         progress: &'a (dyn Fn(Probe) + Send + Sync),
-    ) -> Future<'a, anyhow::Result<Option<Stamp>>> {
+    ) -> Future<'a, Result<Option<Stamp>>> {
         Box::pin(async move {
             let tip = self.tip().await?;
             if tip.timestamp <= time {
@@ -487,16 +490,15 @@ pub struct Probe {
 /// # Errors
 ///
 /// A failed read other than [`NotServed`].
-async fn first_timed<C: Dated + ?Sized>(chain: &C, tip: u64) -> anyhow::Result<(u64, Option<u64>)> {
+async fn first_timed<C: Dated + ?Sized>(chain: &C, tip: u64) -> Result<(u64, Option<u64>)> {
     /// `None`: not served; else the time there (`None`: no block).
-    async fn read<C: Dated + ?Sized>(
-        chain: &C,
-        position: u64,
-    ) -> anyhow::Result<Option<Option<u64>>> {
+    async fn read<C: Dated + ?Sized>(chain: &C, position: u64) -> Result<Option<Option<u64>>> {
         match chain.time(position).await {
             Ok(time) => Ok(Some(time)),
-            Err(error) if NotServed::find(&error).is_some() => Ok(None),
-            Err(error) => Err(error),
+            Err(error) => error::on!(error, {
+                NotServed as _ => Ok(None),
+                _ => Err(error),
+            }),
         }
     }
     if let Some(time) = read(chain, 0).await? {
@@ -514,14 +516,12 @@ async fn first_timed<C: Dated + ?Sized>(chain: &C, tip: u64) -> anyhow::Result<(
     Ok((high, time_high))
 }
 
-async fn produced<C: Dated + ?Sized>(
-    chain: &C,
-    start: u64,
-    end: u64,
-) -> anyhow::Result<Option<Stamp>> {
+async fn produced<C: Dated + ?Sized>(chain: &C, start: u64, end: u64) -> Result<Option<Stamp>> {
     for position in start..=end {
-        anyhow::ensure!(
+        ensure!(
             position - start < SKIP_LIMIT,
+            NotFound,
+            reason = "no_block",
             "no block in {SKIP_LIMIT} positions from {start}"
         );
         if let Some(timestamp) = chain.time(position).await? {
@@ -592,7 +592,7 @@ pub trait Store: Send + Sync {
     ///
     /// When a block conflicts (nothing is written), or the store cannot
     /// write.
-    fn insert<'a>(&'a self, blocks: &'a Blocks) -> Future<'a, anyhow::Result<Kept>>;
+    fn insert<'a>(&'a self, blocks: &'a Blocks) -> Future<'a, Result<Kept>>;
 
     /// The last kept block of `network`; `None` before the first, or when
     /// every block is taken back.
@@ -600,7 +600,7 @@ pub trait Store: Send + Sync {
     /// # Errors
     ///
     /// When the store cannot read.
-    fn find_last<'a>(&'a self, network: &'a Network) -> Future<'a, anyhow::Result<Option<Header>>>;
+    fn find_last<'a>(&'a self, network: &'a Network) -> Future<'a, Result<Option<Header>>>;
 
     /// Deletes every block of `network` at or above `from` (a reorg), in one
     /// atomic write that:
@@ -621,7 +621,7 @@ pub trait Store: Send + Sync {
     /// # Errors
     ///
     /// When the store cannot write.
-    fn delete<'a>(&'a self, network: &'a Network, from: u64) -> Future<'a, anyhow::Result<()>>;
+    fn delete<'a>(&'a self, network: &'a Network, from: u64) -> Future<'a, Result<()>>;
 }
 
 /// What one [`Store::insert`] kept for the indexes.
@@ -667,7 +667,7 @@ impl<S: Store> Notifying<S> {
 }
 
 impl<S: Store> Store for Notifying<S> {
-    fn insert<'a>(&'a self, blocks: &'a Blocks) -> Future<'a, anyhow::Result<Kept>> {
+    fn insert<'a>(&'a self, blocks: &'a Blocks) -> Future<'a, Result<Kept>> {
         Box::pin(async move {
             let kept = self.inner.insert(blocks).await?;
             let listeners = self
@@ -680,11 +680,11 @@ impl<S: Store> Store for Notifying<S> {
         })
     }
 
-    fn find_last<'a>(&'a self, network: &'a Network) -> Future<'a, anyhow::Result<Option<Header>>> {
+    fn find_last<'a>(&'a self, network: &'a Network) -> Future<'a, Result<Option<Header>>> {
         self.inner.find_last(network)
     }
 
-    fn delete<'a>(&'a self, network: &'a Network, from: u64) -> Future<'a, anyhow::Result<()>> {
+    fn delete<'a>(&'a self, network: &'a Network, from: u64) -> Future<'a, Result<()>> {
         self.inner.delete(network, from)
     }
 }

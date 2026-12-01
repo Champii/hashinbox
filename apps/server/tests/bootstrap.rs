@@ -53,7 +53,7 @@ async fn signs_in(db: &Db, credential: Credential) -> bool {
 async fn kept(db: &Db) -> (Option<user::User>, String, bool) {
     let mut conn = db.conn().await.expect("a connection");
     dsql::read(&mut conn, async |tx| {
-        anyhow::Ok((
+        Ok::<_, error::Error>((
             user::db::find_by_email(tx, EMAIL).await?,
             setting::instance(tx).await?,
             setting::recovery_passphrase(tx).await?.is_some(),

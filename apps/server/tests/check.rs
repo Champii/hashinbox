@@ -40,11 +40,14 @@ use super::{
 };
 use crate::{
     db::Db,
-    models::transaction_index::Why,
+    models::{
+        task_job::{Outcome, Progress},
+        transaction_index::Why,
+    },
     usecase::{
         sdk::Stores,
         tasks::Queue,
-        workers::broadcast::{Broadcast, Outcome, Progress, SendIntent},
+        workers::broadcast::{Broadcast, SendIntent},
     },
 };
 

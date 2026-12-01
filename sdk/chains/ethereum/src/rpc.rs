@@ -9,15 +9,15 @@ use std::{
     },
 };
 
-use ::rpc::{Answer, Batch, Call, Client as _, ErrorKind, Failure, RawJson, Request};
+use ::rpc::{Answer, Batch, Call, Client as _, RawJson, Request};
 use alloy_consensus::TxEip1559;
 use alloy_primitives::{B256, Bytes, U64, U256, hex, keccak256};
 use alloy_rpc_types_eth::Block as RpcBlock;
-use anyhow::{Context as _, anyhow, bail, ensure};
 use base::{
     Asset, Block, BlockHash, BlockHeader, BlockParent, Blocks, Decimal, InfoClient as _, NotServed,
     Reason, Reward, Tips, TransactionError, TransactionErrorKind, Transactions,
 };
+use error::{Context as _, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -73,7 +73,7 @@ impl Client {
     /// # Errors
     ///
     /// A node failure.
-    pub async fn tips(&self) -> anyhow::Result<Tips> {
+    pub async fn tips(&self) -> error::Result<Tips> {
         let position: U64 = self.0.node.call("eth_blockNumber", json!([])).await?;
         Ok(Tips {
             position: position.to::<u64>(),
@@ -98,7 +98,7 @@ impl Client {
         end: u64,
         tokens: &Tokens,
         confirmations: u64,
-    ) -> anyhow::Result<Blocks> {
+    ) -> error::Result<Blocks> {
         let network = self.network();
         let mut run = Blocks::new(network.into());
         if start > end {
@@ -121,6 +121,8 @@ impl Client {
             };
             ensure!(
                 wire.number() == height,
+                Unavailable,
+                reason = "invalid_response",
                 "Ethereum node returned another block for {height}"
             );
             wires.push(wire);
@@ -136,16 +138,20 @@ impl Client {
             // No receipts for a block the node has: not ready yet near the
             // tip (the run ends before it), pruned at or below confirmed.
             let Some(receipts) = receipts else {
-                if height <= self.tips().await?.confirmed(confirmations) {
-                    return Err(NotServed { position: height }.into());
-                }
+                ensure!(
+                    height > self.tips().await?.confirmed(confirmations),
+                    NotServed { position: height }
+                );
                 break;
             };
             let block = block(wire, &receipts, &logs, network, tokens)
                 .with_context(|| format!("Ethereum block {height}"))?;
-            if !run.push(block) {
-                bail!("Ethereum block {height} does not link; retry");
-            }
+            ensure!(
+                run.push(block),
+                Aborted,
+                reason = "unlinked",
+                "Ethereum block {height} does not link; retry"
+            );
         }
         Ok(run)
     }
@@ -157,7 +163,7 @@ impl Client {
     ///
     /// A node failure, a block the node does not hold yet, or a node that
     /// keeps no history for it ([`NotServed`], EIP-4444).
-    pub async fn time(&self, height: u64) -> anyhow::Result<u64> {
+    pub async fn time(&self, height: u64) -> error::Result<u64> {
         let method = "eth_getBlockByNumber";
         let reply = self
             .0
@@ -166,10 +172,17 @@ impl Client {
             .await;
         expired(height, &reply)?;
         let timed: Option<Timed> = decode(method, reply)?;
-        let timed =
-            timed.with_context(|| format!("Ethereum block {height} is not available yet"))?;
+        let Some(timed) = timed else {
+            bail!(
+                OutOfRange,
+                reason = "not_yet",
+                "Ethereum block {height} is not available yet"
+            );
+        };
         ensure!(
             timed.number == U64::from(height),
+            Unavailable,
+            reason = "invalid_response",
             "Ethereum node returned another block for {height}"
         );
         Ok(timed.timestamp.to())
@@ -180,7 +193,7 @@ impl Client {
     /// # Errors
     ///
     /// A node failure.
-    pub async fn nonce(&self, address: &Address) -> anyhow::Result<u64> {
+    pub async fn nonce(&self, address: &Address) -> error::Result<u64> {
         let nonce: U64 = self
             .0
             .node
@@ -198,7 +211,7 @@ impl Client {
     /// # Errors
     ///
     /// A node failure, or a latest block without an EIP-1559 base fee.
-    pub async fn fees(&self) -> anyhow::Result<(U256, U256)> {
+    pub async fn fees(&self) -> error::Result<(U256, U256)> {
         let [priority, latest] = self
             .batch(vec![
                 Call::new("eth_maxPriorityFeePerGas", json!([])),
@@ -206,7 +219,10 @@ impl Client {
             ])
             .await?
             .try_into()
-            .map_err(|_| anyhow!("Ethereum fee batch is not two answers"))?;
+            .map_err(|_| {
+                error::Error::unavailable("Ethereum fee batch is not two answers")
+                    .with_reason("invalid_response")
+            })?;
         let priority: U256 = decode("eth_maxPriorityFeePerGas", priority)?;
         let latest: Latest = decode("eth_getBlockByNumber", latest)?;
         let base = latest
@@ -249,13 +265,13 @@ impl Client {
                 return Ok(gas.to());
             }
             Err(error) if error.is_retryable() => {
-                return Err(TransactionError::unavailable(format!(
+                bail!(TransactionError::unavailable(format!(
                     "Ethereum eth_estimateGas: {error}"
                 )));
             }
             Err(::rpc::Error::Remote(failure)) => failure,
             Err(error) => {
-                return Err(TransactionError::failed(format!(
+                bail!(TransactionError::failed(format!(
                     "Ethereum eth_estimateGas: {error}"
                 )));
             }
@@ -278,7 +294,7 @@ impl Client {
     /// # Errors
     ///
     /// A node failure, or a contract that does not answer one `uint8`.
-    pub async fn decimals(&self, token: &alloy_primitives::Address) -> anyhow::Result<u8> {
+    pub async fn decimals(&self, token: &alloy_primitives::Address) -> error::Result<u8> {
         let call = json!({
             "to": hex::encode_prefixed(token),
             "data": hex::encode_prefixed(erc20::decimals()),
@@ -302,7 +318,7 @@ impl Client {
         owner: &alloy_primitives::Address,
         token: Option<&alloy_primitives::Address>,
         height: u64,
-    ) -> anyhow::Result<Decimal> {
+    ) -> error::Result<Decimal> {
         let at = format!("{height:#x}");
         let Some(token) = token else {
             let wei: U256 = self
@@ -339,7 +355,7 @@ impl Client {
             Ok(()) => return Ok(()),
             Err(::rpc::Error::Remote(failure)) => failure,
             Err(error) => {
-                return Err(TransactionError::unavailable(format!(
+                bail!(TransactionError::unavailable(format!(
                     "Ethereum eth_sendRawTransaction: {error}"
                 )));
             }
@@ -374,7 +390,7 @@ impl Client {
     /// # Errors
     ///
     /// A node failure.
-    pub async fn mined_in(&self, id: B256) -> anyhow::Result<Option<(u64, bool)>> {
+    pub async fn mined_in(&self, id: B256) -> error::Result<Option<(u64, bool)>> {
         let receipt: Option<Receipt> = self
             .0
             .node
@@ -390,7 +406,7 @@ impl Client {
     }
 
     /// Whether the node holds the transaction `id`, mined or pending.
-    async fn known(&self, id: B256) -> anyhow::Result<bool> {
+    async fn known(&self, id: B256) -> error::Result<bool> {
         let found: Option<Value> = self
             .0
             .node
@@ -406,7 +422,7 @@ impl Client {
     /// receipts the node does not have yet. A node without
     /// `eth_getBlockReceipts` is asked once per transaction from then on, so
     /// this loops at most twice.
-    async fn receipts(&self, wires: &[WireBlock]) -> anyhow::Result<Vec<Option<Vec<Value>>>> {
+    async fn receipts(&self, wires: &[WireBlock]) -> error::Result<Vec<Option<Vec<Value>>>> {
         loop {
             let by_transaction = self.0.receipts_by_transaction.load(Ordering::Acquire);
             let calls = calls(wires, by_transaction);
@@ -440,7 +456,7 @@ impl Client {
         &self,
         wires: &[WireBlock],
         tokens: &Tokens,
-    ) -> anyhow::Result<(BTreeMap<B256, Vec<Log>>, Option<u64>)> {
+    ) -> error::Result<(BTreeMap<B256, Vec<Log>>, Option<u64>)> {
         let mut transfers = BTreeMap::<B256, Vec<Log>>::new();
         let (Some(first), Some(last)) = (wires.first(), wires.last()) else {
             return Ok((transfers, None));
@@ -465,8 +481,7 @@ impl Client {
             let refused = match &reply {
                 Ok(_) => false,
                 Err(error) if error.is_rate_limited() => false,
-                Err(::rpc::Error::Remote(_)) => true,
-                Err(error) => error.kind() == Some(ErrorKind::ResponseTooLarge),
+                Err(error) => matches!(error, ::rpc::Error::Remote(_) | ::rpc::Error::TooLarge(_)),
             };
             if refused && from < to {
                 let middle = from + (to - from) / 2;
@@ -484,12 +499,16 @@ impl Client {
             expired(from, &reply)?;
             for log in decode::<Vec<Log>>("eth_getLogs", reply)? {
                 let height = log.block_number.to::<u64>();
-                ensure!(
-                    wires
-                        .iter()
-                        .any(|wire| wire.number() == height && wire.header.hash == log.block_hash),
-                    "Ethereum logs of block {height} are of another block; retry"
-                );
+                if !wires
+                    .iter()
+                    .any(|wire| wire.number() == height && wire.header.hash == log.block_hash)
+                {
+                    bail!(
+                        Aborted,
+                        reason = "unlinked",
+                        "Ethereum logs of block {height} are of another block; retry"
+                    );
+                }
                 transfers.entry(log.transaction_hash).or_default().push(log);
             }
         }
@@ -498,7 +517,7 @@ impl Client {
 
     /// Repeatable calls as one batch; one answer per call, in call order,
     /// an error object as the [`::rpc::Error`] a single call returns.
-    async fn batch(&self, calls: Vec<Call>) -> anyhow::Result<Vec<Result<RawJson, ::rpc::Error>>> {
+    async fn batch(&self, calls: Vec<Call>) -> error::Result<Vec<Result<RawJson, ::rpc::Error>>> {
         let count = calls.len();
         let replies = self
             .0
@@ -508,6 +527,8 @@ impl Client {
             .context("Ethereum JSON-RPC batch")?;
         ensure!(
             replies.len() == count,
+            Unavailable,
+            reason = "invalid_response",
             "Ethereum JSON-RPC batch answered {} of {count} calls",
             replies.len()
         );
@@ -555,10 +576,12 @@ fn block(
     logs: &BTreeMap<B256, Vec<Log>>,
     network: &Network,
     tokens: &Tokens,
-) -> anyhow::Result<Block> {
+) -> error::Result<Block> {
     let listed = listed(&wire);
     ensure!(
         receipts.len() == listed.len(),
+        Unavailable,
+        reason = "invalid_response",
         "Ethereum receipt count does not match the transaction count"
     );
     let position = wire.number();
@@ -578,7 +601,7 @@ fn block(
         .map(|(transaction, receipt)| {
             Ok(Transaction::from_rpc(transaction, receipt, logs, network, tokens)?.into())
         })
-        .collect::<anyhow::Result<_>>()?;
+        .collect::<error::Result<_>>()?;
     let rewards = wire
         .withdrawals
         .as_deref()
@@ -628,7 +651,7 @@ fn collect(
     wires: &[WireBlock],
     by_transaction: bool,
     replies: Vec<Result<RawJson, ::rpc::Error>>,
-) -> anyhow::Result<Option<Vec<Option<Vec<Value>>>>> {
+) -> error::Result<Option<Vec<Option<Vec<Value>>>>> {
     let mut replies = replies.into_iter();
     let mut next = || {
         replies
@@ -650,13 +673,12 @@ fn collect(
                     expired(height, &reply)?;
                     decode::<Option<Value>>("eth_getTransactionReceipt", reply)
                 })
-                .collect::<anyhow::Result<Option<Vec<_>>>>()?
+                .collect::<error::Result<Option<Vec<_>>>>()?
         } else {
             match next()? {
-                Err(::rpc::Error::Remote(Failure {
-                    code: METHOD_NOT_FOUND,
-                    ..
-                })) => return Ok(None),
+                Err(::rpc::Error::Remote(failure)) if failure.code == METHOD_NOT_FOUND => {
+                    return Ok(None);
+                }
                 reply => {
                     expired(height, &reply)?;
                     decode::<Option<Vec<Value>>>("eth_getBlockReceipts", reply)?

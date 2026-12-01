@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use base::{
     Address, Addressed, Asset, Decimal, Future, InputStore, Network, Networked, Signer,
-    TransactionError, TransactionErrorKind, WalletError, WalletErrorKind,
+    TransactionError, TransactionErrorKind,
 };
 use crypto::{Curve, SecretBytes};
+use error::{Kind, ResultExt as _};
 
 use crate::AddressType;
 use crate::builder::Builder;
@@ -29,25 +30,18 @@ impl WalletFactory {
     pub(crate) fn native(&self) -> Native {
         self.rpc.network()
     }
-
-    /// `text` as a canonical address of this network.
-    pub(crate) fn address(&self, text: &str) -> Result<crate::Address, WalletError> {
-        crate::Address::parse(text, self.native())
-            .map_err(|error| WalletError::new(WalletErrorKind::InvalidAddress, error.to_string()))
-    }
 }
 
 impl base::WalletFactory for WalletFactory {
-    fn generate(&self) -> Future<'_, anyhow::Result<SecretBytes>> {
+    fn generate(&self) -> Future<'_, error::Result<SecretBytes>> {
         Box::pin(async move { Ok(KeyPair::generate(self.native(), self.address_type)?.secret()) })
     }
 
-    fn from_pk(&self, secret: SecretBytes) -> Future<'_, anyhow::Result<Arc<dyn base::Wallet>>> {
+    fn from_pk(&self, secret: SecretBytes) -> Future<'_, error::Result<Arc<dyn base::Wallet>>> {
         Box::pin(async move {
-            let key =
-                KeyPair::import(&secret, self.native(), self.address_type).map_err(|error| {
-                    WalletError::new(WalletErrorKind::InvalidSecret, error.to_string())
-                })?;
+            let key = KeyPair::import(&secret, self.native(), self.address_type)
+                .with_kind(Kind::InvalidArgument)
+                .with_reason("invalid_secret")?;
             let wallet: Arc<dyn base::Wallet> = Arc::new(Wallet {
                 key,
                 factory: self.clone(),
@@ -57,24 +51,25 @@ impl base::WalletFactory for WalletFactory {
     }
 
     /// WIF of a compressed key of this network.
-    fn from_pk_text(&self, text: &str) -> Future<'_, anyhow::Result<Arc<dyn base::Wallet>>> {
+    fn from_pk_text(&self, text: &str) -> Future<'_, error::Result<Arc<dyn base::Wallet>>> {
         let secret = wif(text, self.native());
         Box::pin(async move { self.from_pk(secret?).await })
     }
 
     /// Any-case text of an address of this network; returns canonical text.
-    fn parse_address(&self, text: &str) -> anyhow::Result<Address> {
-        Ok(self.address(text)?.into())
+    fn parse_address(&self, text: &str) -> error::Result<Address> {
+        Ok(crate::Address::parse(text, self.native())?.into())
     }
 
     /// BTC only.
     fn transaction(&self, asset: &Asset) -> Result<Box<dyn base::Builder>, TransactionError> {
-        if *asset != Asset::native(self.native().into()) {
-            return Err(TransactionError::new(
+        error::ensure!(
+            *asset == Asset::native(self.native().into()),
+            TransactionError::new(
                 TransactionErrorKind::Unsupported,
-                "a Bitcoin wallet sends BTC only",
-            ));
-        }
+                "a Bitcoin wallet sends BTC only"
+            )
+        );
         Ok(Box::new(Builder {
             rpc: self.rpc.clone(),
             inputs: Arc::clone(&self.inputs),
@@ -130,17 +125,22 @@ impl base::Wallet for Wallet {
 }
 
 /// The 32-byte secret of `text`: WIF of a compressed key of `network`.
-fn wif(text: &str, network: Native) -> Result<SecretBytes, WalletError> {
-    let invalid = |message: &str| WalletError::new(WalletErrorKind::InvalidSecret, message);
-    let key =
-        bitcoin::PrivateKey::from_wif(text.trim()).map_err(|_| invalid("a Bitcoin key is WIF"))?;
-    if !key.compressed {
-        return Err(invalid(
-            "an uncompressed WIF key derives no SegWit or Taproot address",
-        ));
-    }
-    if key.network != bitcoin::NetworkKind::from(network.native()) {
-        return Err(invalid("the WIF key is of another network"));
-    }
+fn wif(text: &str, network: Native) -> error::Result<SecretBytes> {
+    // The cause may quote the key's text.
+    let key = bitcoin::PrivateKey::from_wif(text.trim()).map_err(|_| {
+        error::Error::invalid_argument("a Bitcoin key is WIF").with_reason("invalid_secret")
+    })?;
+    error::ensure!(
+        key.compressed,
+        InvalidArgument,
+        reason = "invalid_secret",
+        "an uncompressed WIF key derives no SegWit or Taproot address"
+    );
+    error::ensure!(
+        key.network == bitcoin::NetworkKind::from(network.native()),
+        InvalidArgument,
+        reason = "invalid_secret",
+        "the WIF key is of another network"
+    );
     Ok(SecretBytes::new(key.inner.secret_bytes()))
 }

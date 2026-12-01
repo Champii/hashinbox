@@ -2,10 +2,10 @@
 //! [`Balance`] and [`Fee`], and [`Arithmetic`] over any of them.
 
 use base::{Asset, Decimal, Future};
+use error::{Error, bail};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 
 use crate::{
-    error::{Class, Error},
     selection::{BalanceKind, Target},
     trigger::Context,
 };
@@ -17,7 +17,7 @@ pub trait Amount: Send + Sync {
         &'a self,
         on: &'a mut Context<'_>,
         asset: &'a Asset,
-    ) -> Future<'a, anyhow::Result<Option<Decimal>>>;
+    ) -> Future<'a, error::Result<Option<Decimal>>>;
 
     /// The rules it must keep to be stored.
     ///
@@ -45,7 +45,7 @@ impl Amount for Value {
         &'a self,
         on: &'a mut Context<'_>,
         asset: &'a Asset,
-    ) -> Future<'a, anyhow::Result<Option<Decimal>>> {
+    ) -> Future<'a, error::Result<Option<Decimal>>> {
         Box::pin(std::future::ready(on.atomic(asset, &self.0).map(Some)))
     }
 
@@ -78,7 +78,7 @@ impl Amount for Balance {
         &'a self,
         on: &'a mut Context<'_>,
         _asset: &'a Asset,
-    ) -> Future<'a, anyhow::Result<Option<Decimal>>> {
+    ) -> Future<'a, error::Result<Option<Decimal>>> {
         Box::pin(async move {
             let Some(wallets) = on.wallets(&self.of).await? else {
                 return Ok(None);
@@ -117,7 +117,7 @@ impl Amount for Fee {
         &'a self,
         on: &'a mut Context<'_>,
         _asset: &'a Asset,
-    ) -> Future<'a, anyhow::Result<Option<Decimal>>> {
+    ) -> Future<'a, error::Result<Option<Decimal>>> {
         Box::pin(async move {
             let Some(senders) = on.wallets(&self.of).await? else {
                 return Ok(None);
@@ -176,7 +176,7 @@ impl<A: Amount> Amount for Arithmetic<A> {
         &'a self,
         on: &'a mut Context<'_>,
         asset: &'a Asset,
-    ) -> Future<'a, anyhow::Result<Option<Decimal>>> {
+    ) -> Future<'a, error::Result<Option<Decimal>>> {
         Box::pin(async move {
             let (a, b, combine): (_, _, fn(Decimal, Decimal) -> Decimal) = match self {
                 Self::Term(one) => return one.atomic(on, asset).await,
@@ -198,10 +198,11 @@ impl<A: Amount> Amount for Arithmetic<A> {
     fn validate(&self) -> Result<(), Error> {
         match self {
             Self::Term(one) => one.validate(),
-            Self::Times(_, factor) if *factor <= Decimal::zero() => Err(Error::new(
-                Class::OutOfRange,
-                "an amount is multiplied by a positive factor",
-            )),
+            Self::Times(_, factor) if *factor <= Decimal::zero() => bail!(
+                OutOfRange,
+                reason = "out_of_range",
+                "an amount is multiplied by a positive factor"
+            ),
             Self::Times(one, _) => one.validate(),
             Self::Add(a, b) | Self::Sub(a, b) | Self::Min(a, b) | Self::Max(a, b) => {
                 a.validate()?;

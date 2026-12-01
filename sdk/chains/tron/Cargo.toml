@@ -11,7 +11,7 @@ default = []
 testing = ["base/testing", "rpc/testing"]
 
 [dependencies]
-anyhow.workspace = true
+error = { path = "../../../packages/error" }
 base = { path = "../../base" }
 crypto = { path = "../../../packages/crypto" }
 rpc = { path = "../../../packages/rpc" }

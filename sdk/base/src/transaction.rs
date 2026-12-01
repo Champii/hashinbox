@@ -116,6 +116,37 @@ impl fmt::Display for Error {
 
 impl StdError for Error {}
 
+/// Failed, Rejected and FeeCap are failed preconditions; Unsupported
+/// unimplemented; Unavailable unavailable; Expired aborted. The reason is
+/// its [`Reason`] (`fee_cap` for FeeCap).
+impl error::Classify for Error {
+    fn kind(&self) -> error::Kind {
+        match self.kind {
+            ErrorKind::Failed | ErrorKind::Rejected | ErrorKind::FeeCap => {
+                error::Kind::FailedPrecondition
+            }
+            ErrorKind::Unsupported => error::Kind::Unimplemented,
+            ErrorKind::Unavailable => error::Kind::Unavailable,
+            ErrorKind::Expired => error::Kind::Aborted,
+        }
+    }
+
+    fn reason(&self) -> Option<&'static str> {
+        if self.kind == ErrorKind::FeeCap {
+            return Some("fee_cap");
+        }
+        Some(match self.reason.as_ref()? {
+            Reason::InsufficientFunds => "insufficient_funds",
+            Reason::NonceUsed => "nonce_used",
+            Reason::FeeTooLow => "fee_too_low",
+            Reason::Expired => "expired",
+            Reason::Invalid => "invalid",
+            Reason::Reverted => "reverted",
+            Reason::Other(_) => "other",
+        })
+    }
+}
+
 /// Network-qualified transaction identity.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Id {

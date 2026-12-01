@@ -100,9 +100,9 @@ pub(crate) struct Block {
 /// A row as the header it was written from. Fails when a stored integer is
 /// negative.
 impl TryFrom<&Block> for BlockHeader {
-    type Error = anyhow::Error;
+    type Error = error::Error;
 
-    fn try_from(row: &Block) -> anyhow::Result<Self> {
+    fn try_from(row: &Block) -> error::Result<Self> {
         let parent = match (row.parent_position, &row.parent_hash) {
             (Some(position), Some(hash)) => Some(BlockParent {
                 position: uint(position)?,
@@ -124,9 +124,9 @@ impl TryFrom<&Block> for BlockHeader {
 /// reward (sorted by index), all mined in it; its parent not linked yet
 /// ([`db::save`] links it).
 impl TryFrom<&base::Block> for Block {
-    type Error = anyhow::Error;
+    type Error = error::Error;
 
-    fn try_from(block: &base::Block) -> anyhow::Result<Self> {
+    fn try_from(block: &base::Block) -> error::Result<Self> {
         let header = &block.header;
         let id = BlockId::new(&block.network, &header.hash)?;
         let position = int(header.position)?;
@@ -134,7 +134,7 @@ impl TryFrom<&base::Block> for Block {
             .transactions
             .iter()
             .map(Transaction::try_from)
-            .collect::<anyhow::Result<Vec<_>>>()?;
+            .collect::<error::Result<Vec<_>>>()?;
         transactions.sort_by_key(|transaction| transaction.order.unwrap_or(0));
         for transaction in &mut transactions {
             transaction.block = Some(id.clone());
@@ -148,7 +148,7 @@ impl TryFrom<&base::Block> for Block {
             .rewards
             .iter()
             .map(|reward| Leg::try_from((&id, reward)))
-            .collect::<anyhow::Result<Vec<_>>>()?;
+            .collect::<error::Result<Vec<_>>>()?;
         rewards.sort_by_key(|reward| reward.leg_index);
         for reward in &mut rewards {
             reward.position = Some(position);
@@ -302,7 +302,7 @@ pub(crate) mod db {
     ///
     /// When another block of its network is kept at its position, a value
     /// does not decode or a write fails.
-    pub(crate) async fn save(conn: &mut Conn, block: &mut Block) -> anyhow::Result<()> {
+    pub(crate) async fn save(conn: &mut Conn, block: &mut Block) -> error::Result<()> {
         let parent = block
             .parent_hash
             .clone()
@@ -327,7 +327,8 @@ pub(crate) mod db {
             Err(diesel::result::Error::DatabaseError(
                 diesel::result::DatabaseErrorKind::UniqueViolation,
                 _,
-            )) => anyhow::bail!(
+            )) => error::bail!(
+                AlreadyExists,
                 "{:?}: block {} conflicts with the kept one",
                 block.network(),
                 block.position

@@ -3,11 +3,11 @@
 
 use std::{sync::Arc, time::Duration};
 
-use anyhow::{Context as _, ensure};
 use base::{
     Asset, AssetInfo, AssetKind, Assets, Indexer, NetworkConfig, Service, Storage, Tracking,
     TransactionIndexer, WalletFactoryBroadcaster, WalletIndexer,
 };
+use error::{Context as _, Kind, ResultExt as _, Wrap as _, ensure};
 use serde::Deserialize;
 
 use crate::{
@@ -134,16 +134,25 @@ impl Config {
     ///
     /// For an invalid network, a zero interval or limit, or a `max_depth`
     /// below `confirmations`.
-    pub fn validate(&self) -> anyhow::Result<()> {
+    pub fn validate(&self) -> error::Result<()> {
         self.native().validate()?;
-        ensure!(self.interval_ms > 0, "Tron interval must be positive");
         ensure!(
-            self.limits.energy > 0 && self.limits.max_fee_limit > 0,
+            self.interval_ms != 0,
+            InvalidArgument,
+            reason = "invalid_config",
+            "Tron interval must be positive"
+        );
+        ensure!(
+            self.limits.energy != 0 && self.limits.max_fee_limit != 0,
+            InvalidArgument,
+            reason = "invalid_config",
             "Tron fee limits must be greater than zero"
         );
         ensure!(
             self.max_depth
                 .is_none_or(|depth| depth >= self.confirmations),
+            InvalidArgument,
+            reason = "invalid_config",
             "Tron max_depth must be at least its confirmations ({})",
             self.confirmations
         );
@@ -186,21 +195,29 @@ impl Config {
 }
 
 impl TryFrom<&NetworkConfig> for Config {
-    type Error = anyhow::Error;
+    type Error = error::Error;
 
     /// Its genesis id (`chain_id`), assets, confirmations and `max_depth`,
     /// and its knobs from `settings`.
-    fn try_from(config: &NetworkConfig) -> anyhow::Result<Self> {
-        let settings = Settings::deserialize(&config.settings).context("Tron settings")?;
-        let genesis = config
-            .chain_id
-            .as_deref()
-            .context("Tron needs a chain_id: its genesis block id")?;
+    fn try_from(config: &NetworkConfig) -> error::Result<Self> {
+        let settings = Settings::deserialize(&config.settings)
+            .wrap(Kind::InvalidArgument)
+            .with_reason("invalid_config")
+            .context("Tron settings")?;
+        let genesis = config.chain_id.as_deref().ok_or_else(|| {
+            error::Error::invalid_argument("Tron needs a chain_id: its genesis block id")
+                .with_reason("invalid_config")
+        })?;
         let mut tokens = Vec::new();
         let mut display_decimals = None;
         for asset in &config.assets {
             if asset.kind == AssetKind::Native {
-                ensure!(asset.decimals == TRX_DECIMALS, "TRX has 6 decimals");
+                ensure!(
+                    asset.decimals == TRX_DECIMALS,
+                    InvalidArgument,
+                    reason = "invalid_config",
+                    "TRX has 6 decimals"
+                );
                 display_decimals = asset.display_decimals;
                 continue;
             }
@@ -213,11 +230,16 @@ impl TryFrom<&NetworkConfig> for Config {
                 .with_context(|| format!("token contract {text}"))?;
             ensure!(
                 contract.to_string() == text,
+                InvalidArgument,
+                reason = "invalid_config",
                 "token contract must be its T… text"
             );
             tokens.push(Token {
                 contract,
-                decimals: u8::try_from(asset.decimals).context("token decimals")?,
+                decimals: u8::try_from(asset.decimals)
+                    .wrap(Kind::InvalidArgument)
+                    .with_reason("invalid_config")
+                    .context("token decimals")?,
                 ticker: Some(asset.ticker.clone()),
                 display_decimals: asset.display_decimals,
             });
@@ -237,6 +259,8 @@ impl TryFrom<&NetworkConfig> for Config {
         };
         ensure!(
             base::Network::from(&built.native()) == config.network,
+            InvalidArgument,
+            reason = "invalid_config",
             "not a Tron network"
         );
         Ok(built)
@@ -292,18 +316,14 @@ impl Factory {
 impl base::ServiceFactory for Factory {
     const CHAIN: base::Chain = CHAIN_NAME;
 
-    fn new(config: &NetworkConfig) -> anyhow::Result<Self> {
+    fn new(config: &NetworkConfig) -> error::Result<Self> {
         Ok(Config::try_from(config)?.into())
     }
 
     /// Validates, and the service over `storage`, every part of it reaching
     /// the nodes through `client`; asks no node. It reads no balance and
     /// confirms no transaction by id: an index is read block by block.
-    fn service(
-        &self,
-        storage: &Storage,
-        client: Arc<dyn ::rpc::Client>,
-    ) -> anyhow::Result<Service> {
+    fn service(&self, storage: &Storage, client: Arc<dyn ::rpc::Client>) -> error::Result<Service> {
         let config = &self.config;
         config.validate()?;
         let rpc = Client::new(Arc::clone(&client), config.native());

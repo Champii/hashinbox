@@ -12,9 +12,9 @@ default = []
 testing = ["rpc/testing"]
 
 [dependencies]
-anyhow.workspace = true
 crypto = { path = "../../packages/crypto" }
 decimal = { path = "../../packages/decimal" }
+error = { path = "../../packages/error" }
 tracing.workspace = true
 rpc = { path = "../../packages/rpc" }
 serde = { workspace = true, features = ["derive"] }

@@ -324,7 +324,7 @@ class CreateKeyRequest:
 @dataclass(frozen=True, kw_only=True)
 class CreateSessionRequest:
     """`POST /v1/session` body: `email` and `password` or `passphrase` (and
-    `totp`) log in; with `Authorization: Bearer his/…`, the key's session,
+    the `X-Totp` header) log in; with `Authorization: Bearer his/…`, the key's session,
     for `sub`.
     """
 
@@ -342,9 +342,7 @@ class CreateSessionRequest:
     # A key's session: who it is for (a customer); logged, grants
     # nothing.
     sub: str | None = None
-    # A login: the 6-digit two-factor code, when it is on.
-    totp: str | None = None
-    # Seconds it lasts, 1 to 86400; 43200 when absent.
+    # Seconds it lasts, 1 or more; 43200 when absent.
     ttl: int | None = None
 
     @classmethod
@@ -358,7 +356,6 @@ class CreateSessionRequest:
                 data.get("scopes"),
             ),
             sub=data.get("sub"),
-            totp=data.get("totp"),
             ttl=data.get("ttl"),
         )
 
@@ -374,8 +371,6 @@ class CreateSessionRequest:
             data["scopes"] = encode(self.scopes)
         if self.sub is not None:
             data["sub"] = self.sub
-        if self.totp is not None:
-            data["totp"] = self.totp
         if self.ttl is not None:
             data["ttl"] = self.ttl
         return data
@@ -532,34 +527,61 @@ class CreatedUser:
 
 
 @dataclass(frozen=True, kw_only=True)
-class Error:
-    """A failure: its kind, its message, and what a client acts on. The body of
-    every error response.
+class Details:
+    """What a client needs past the reason: the fields that failed their check
+    and string metadata (`{"scope": "…"}`). Each part is absent when empty.
     """
 
-    # What kind of failure: the response's status follows from it.
+    # The input fields that failed their check.
+    fields: list[Field] | None = None
+    # Metadata of the reason, as strings.
+    metadata: dict[str, str] | None = None
+
+    @classmethod
+    def from_json(cls, data: Any) -> Details:
+        return cls(
+            fields=optional(
+                lambda value: array(Field.from_json, value),
+                data.get("fields"),
+            ),
+            metadata=data.get("metadata"),
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        data: dict[str, Any] = {}
+        if self.fields is not None:
+            data["fields"] = encode(self.fields)
+        if self.metadata is not None:
+            data["metadata"] = self.metadata
+        return data
+
+
+@dataclass(frozen=True, kw_only=True)
+class Error:
+    """A failure: its kind, its message, what a client acts on, and its cause."""
+
+    # The fields that failed and the reason's metadata.
+    details: Details | None = None
+    # What kind of failure.
     kind: Kind
     # What went wrong, for people.
     message: str
-    # Details of the reason, as strings: `{"scope": "…"}`.
-    metadata: dict[str, str] | None = None
-    # A fixed machine string a client acts on: `wrong_credentials`,
-    # `totp_required`, `session_expired`, `missing_scope`.
+    # A fixed machine string a client acts on: `totp_required`.
     reason: str | None = None
 
     @classmethod
     def from_json(cls, data: Any) -> Error:
         return cls(
+            details=optional(Details.from_json, data.get("details")),
             kind=Kind(data["kind"]),
             message=data["message"],
-            metadata=data.get("metadata"),
             reason=data.get("reason"),
         )
 
     def to_json(self) -> dict[str, Any]:
         data: dict[str, Any] = {"kind": self.kind, "message": self.message}
-        if self.metadata is not None:
-            data["metadata"] = self.metadata
+        if self.details is not None:
+            data["details"] = encode(self.details)
         if self.reason is not None:
             data["reason"] = self.reason
         return data
@@ -576,6 +598,23 @@ class FeeLevel(StrEnum):
     LOW = "low"
     NORMAL = "normal"
     HIGH = "high"
+
+
+@dataclass(frozen=True, kw_only=True)
+class Field:
+    """One input field that failed its check."""
+
+    # The field's path in the input: `email`, `outputs.0.amount`.
+    field: str
+    # What is wrong with it, for people.
+    message: str
+
+    @classmethod
+    def from_json(cls, data: Any) -> Field:
+        return cls(field=data["field"], message=data["message"])
+
+    def to_json(self) -> dict[str, Any]:
+        return {"field": self.field, "message": self.message}
 
 
 class IndexState(StrEnum):
@@ -780,20 +819,24 @@ class KeyList:
 
 
 class Kind(StrEnum):
-    """What kind of failure an [`Error`] is: gRPC's status codes, each one
-    HTTP status.
-    """
+    """What kind of failure an [`Error`] is: gRPC's status codes but `OK`."""
 
+    CANCELLED = "cancelled"
+    UNKNOWN = "unknown"
     INVALID_ARGUMENT = "invalid_argument"
-    FAILED_PRECONDITION = "failed_precondition"
-    ALREADY_EXISTS = "already_exists"
+    DEADLINE_EXCEEDED = "deadline_exceeded"
     NOT_FOUND = "not_found"
-    UNAUTHENTICATED = "unauthenticated"
+    ALREADY_EXISTS = "already_exists"
     PERMISSION_DENIED = "permission_denied"
     RESOURCE_EXHAUSTED = "resource_exhausted"
-    DEADLINE_EXCEEDED = "deadline_exceeded"
-    UNAVAILABLE = "unavailable"
+    FAILED_PRECONDITION = "failed_precondition"
+    ABORTED = "aborted"
+    OUT_OF_RANGE = "out_of_range"
+    UNIMPLEMENTED = "unimplemented"
     INTERNAL = "internal"
+    UNAVAILABLE = "unavailable"
+    DATA_LOSS = "data_loss"
+    UNAUTHENTICATED = "unauthenticated"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -2831,21 +2874,6 @@ class TwoFactor:
 
     def to_json(self) -> dict[str, Any]:
         return {"confirmed_at": self.confirmed_at, "created_at": self.created_at}
-
-
-@dataclass(frozen=True, kw_only=True)
-class TwoFactorCode:
-    """A two-factor code."""
-
-    # The 6 digits the authenticator app shows.
-    code: str
-
-    @classmethod
-    def from_json(cls, data: Any) -> TwoFactorCode:
-        return cls(code=data["code"])
-
-    def to_json(self) -> dict[str, Any]:
-        return {"code": self.code}
 
 
 @dataclass(frozen=True, kw_only=True)

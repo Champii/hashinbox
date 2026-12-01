@@ -51,7 +51,7 @@ impl Mnemonic {
     ///
     /// # Errors
     ///
-    /// [`crate::ErrorKind::Random`] when the OS gives no random bytes.
+    /// An internal error when the OS gives no random bytes.
     pub fn generate() -> Result<Self, Error> {
         Ok(Self::from_entropy(random::<ENTROPY>()?))
     }

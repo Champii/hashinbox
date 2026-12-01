@@ -18,9 +18,10 @@ use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use error::{Error, bail};
+
 use crate::{
     api::AppState,
-    error::Error,
     models::{Caller, Client, User, UserKey, session::Amr, user_key::KeySecret},
     usecase::sessions::{self, Credential, Issued, Login, Packed},
 };
@@ -30,7 +31,7 @@ pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
 }
 
 /// `POST /v1/session` body: `email` and `password` or `passphrase` (and
-/// `totp`) log in; with `Authorization: Bearer his/…`, the key's session,
+/// the `X-Totp` header) log in; with `Authorization: Bearer his/…`, the key's session,
 /// for `sub`.
 #[derive(Deserialize, utoipa::ToSchema)]
 #[schema(as = CreateSessionRequest)]
@@ -49,10 +50,6 @@ struct CreateRequest {
     #[serde(default)]
     #[schema(nullable = false)]
     passphrase: Option<String>,
-    /// A login: the 6-digit two-factor code, when it is on.
-    #[serde(default)]
-    #[schema(nullable = false)]
-    totp: Option<String>,
     /// A key's session: who it is for (a customer); logged, grants
     /// nothing.
     #[serde(default)]
@@ -64,10 +61,46 @@ struct CreateRequest {
     #[serde(default)]
     #[schema(nullable = false, value_type = Option<std::collections::BTreeMap<String, scope::Group>>)]
     scopes: Option<Packed>,
-    /// Seconds it lasts, 1 to 86400; 43200 when absent.
+    /// Seconds it lasts, 1 or more; 43200 when absent.
+
     #[serde(default)]
-    #[schema(nullable = false, minimum = 1, maximum = 86400)]
+    #[schema(nullable = false, minimum = 1)]
     ttl: Option<i64>,
+}
+
+impl CreateRequest {
+    /// Checks what both a login and a key's session read: a `ttl` of 1
+    /// second or more, `scopes` this server knows.
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        sessions::check_ttl(self.ttl)?;
+        if let Some(scopes) = &self.scopes {
+            sessions::unpacked(scopes)?;
+        }
+        Ok(())
+    }
+
+    /// The login it asks for: an email, and a password or a passphrase,
+    /// exactly one; `totp` the two-factor code sent.
+    fn login(self, totp: Option<String>) -> Result<Login, Error> {
+        let credential = match (self.password, self.passphrase) {
+            (Some(password), None) => Credential::Password(password),
+            (None, Some(passphrase)) => Credential::Passphrase(passphrase),
+            _ => bail!(
+                InvalidArgument,
+                "a login needs a password or a passphrase, exactly one"
+            ),
+        };
+        let Some(email) = self.email else {
+            bail!(InvalidArgument, field = "email", "a login needs an email");
+        };
+        Ok(Login {
+            email,
+            credential,
+            totp,
+            scopes: self.scopes,
+            ttl: self.ttl,
+        })
+    }
 }
 
 /// A session issued.
@@ -99,6 +132,15 @@ impl CreateResponse {
     }
 }
 
+/// The request header carrying a two-factor code.
+const X_TOTP: &str = "x-totp";
+
+/// The two-factor code `headers` send (`X-Totp`), if they do.
+pub(super) fn totp_of(headers: &HeaderMap) -> Option<String> {
+    let code = headers.get(X_TOTP)?.to_str().ok()?.trim();
+    (!code.is_empty()).then(|| code.to_owned())
+}
+
 /// The key's secret `headers` send as the bearer, if they do.
 fn bearer_secret(headers: &HeaderMap) -> Option<KeySecret> {
     let header = headers.get(AUTHORIZATION)?.to_str().ok()?;
@@ -112,10 +154,11 @@ fn bearer_secret(headers: &HeaderMap) -> Option<KeySecret> {
     operation_id = "session_create",
     summary = "Log in, or sign a key's session",
     description = "With `email` and `password` or `passphrase` (the recovery passphrase, any \
-        user's email; and `totp` once two-factor is on) and no `Authorization`: a session of \
-        the user, its scopes or fewer, its `amr` `pwd` or `passphrase` (and `otp`). A wrong \
-        email, password, passphrase or code answers the same 401; the rest right without the \
-        code answers 401 `totp_required`. With `Authorization: Bearer his/…`: a session of \
+        user's email; and the 6-digit code as header `X-Totp` once two-factor is on) and no \
+        `Authorization`: a session of the user, its scopes or fewer, its `amr` `pwd` or \
+        `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used \
+        already) answers the same 401 `wrong_credentials`; the rest right without `X-Totp` \
+        answers 401 `totp_required`. With `Authorization: Bearer his/…`: a session of \
         the key, signed here, for a caller that cannot sign (`sub`, `scopes` covered by the \
         key's).",
     request_body = CreateRequest,
@@ -137,6 +180,7 @@ async fn create(
     request: Result<Json<CreateRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<CreateResponse>), Error> {
     let Json(request) = request?;
+    request.validate()?;
     if let Some(key) = caller.and_then(|caller| caller.key) {
         let secret = bearer_secret(&headers).ok_or_else(|| {
             Error::invalid_argument("a key's session is signed here only for its bearer secret")
@@ -150,25 +194,7 @@ async fn create(
         )?;
         return Ok((StatusCode::CREATED, Json(CreateResponse::new(issued, None))));
     }
-    let credential = match (request.password, request.passphrase) {
-        (Some(password), None) => Credential::Password(password),
-        (None, Some(passphrase)) => Credential::Passphrase(passphrase),
-        _ => {
-            return Err(Error::invalid_argument(
-                "a login needs a password or a passphrase, exactly one",
-            ));
-        }
-    };
-    let Some(email) = request.email else {
-        return Err(Error::invalid_argument("a login needs an email"));
-    };
-    let login = Login {
-        email,
-        credential,
-        totp: request.totp,
-        scopes: request.scopes,
-        ttl: request.ttl,
-    };
+    let login = request.login(totp_of(&headers))?;
     let claim = dsql::with_conn(&state.db, async |c| sessions::claim(c, &login).await).await?;
     // The hash check holds no connection.
     let proven = claim.check(&login).await?;

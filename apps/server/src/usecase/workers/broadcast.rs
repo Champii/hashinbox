@@ -62,15 +62,17 @@
 //! sent: the only record. A rerun never builds again. Between checks a job
 //! blocks nobody, so the sender's next payment runs.
 
+use error::Wrap as _;
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
-use anyhow::{Context as _, ensure};
 use base::{
     Address, Asset, Chain, Decimal, Fee, FeeLevel, IntoIndex as _, Network, Reason, Signer,
     Tracking, TransactionError, TransactionErrorKind, TransactionIndex, TransactionIndexTarget,
-    TransactionStatus, Transfer, WalletError, WalletErrorKind, WalletFactory,
+    TransactionStatus, Transfer, WalletFactory,
 };
 use dsql::Conn;
+use error::{Context as _, bail};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tasks::{Ack, Context, Job, Policy, Topic, Worker, millis};
@@ -83,7 +85,9 @@ const RUN: Duration = Duration::from_secs(TIMEOUT.as_secs() - 5);
 use crate::{
     db::Db,
     models::{
-        Task as Row, block, int, network_index, task, transaction,
+        Task as Row, block, int, network_index, task,
+        task_job::{Outcome, Progress},
+        transaction,
         transaction::{Transaction, TransactionId},
         transaction_index,
         transaction_index::Why,
@@ -117,55 +121,6 @@ pub(crate) struct SendIntent {
     pub(crate) fee: FeeLevel,
 }
 
-/// How far a job got: its state, once its transaction is recorded.
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct Progress {
-    /// The current version's id (txid).
-    pub(crate) txid: String,
-    /// Whether it was sent: a node accepted it, or may hold it.
-    pub(crate) sent: bool,
-    /// The versions it replaced, oldest first.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) replaced: Vec<String>,
-    /// The replacements it sent, refused ones too.
-    #[serde(default)]
-    pub(crate) bumps: u32,
-    /// What the current version's builder chose (`base::Builder::save`):
-    /// what a bump loads. `None` for a job queued before it was kept: it is
-    /// watched, never bumped.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) builder: Option<Value>,
-    /// The versions that are cancels (txids), oldest first.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) cancels: Vec<String>,
-    /// How it ended; `None` while it runs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) outcome: Option<Outcome>,
-    /// Why it failed, as the job's reason.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) reason: Option<String>,
-}
-
-/// How a payment was resolved: a terminal state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Outcome {
-    /// A version of the payment is in a final block: done.
-    Final,
-    /// A version is in a final block, reverted: only its fee paid.
-    Reverted,
-    /// Every version expired (Solana) and no new one could be recorded: no
-    /// bump left, or not signable or fundable.
-    #[serde(alias = "dead")]
-    Expired,
-    /// Every node refused it when first sent.
-    Refused,
-    /// A cancel is in a final block: the payment never will be.
-    Cancelled,
-    /// Its index was given up or its row forgotten (a jump read past it).
-    Forgotten,
-}
-
 impl SendIntent {
     /// The sending wallet's address.
     pub(crate) fn sender(&self) -> Address {
@@ -179,16 +134,6 @@ impl SendIntent {
             network: self.sender().network,
             id: self.asset.clone(),
         }
-    }
-}
-
-impl Progress {
-    /// The id of each version sent on `network`, the current one last.
-    fn ids(&self, network: &Network) -> anyhow::Result<Vec<TransactionId>> {
-        let versions = self.replaced.iter().chain(std::iter::once(&self.txid));
-        Ok(versions
-            .map(|txid| TransactionId::new(network, txid))
-            .collect::<Result<_, _>>()?)
     }
 }
 
@@ -207,15 +152,15 @@ enum Stop {
     Fail(String),
 }
 
-impl From<anyhow::Error> for Stop {
-    fn from(error: anyhow::Error) -> Self {
+impl From<error::Error> for Stop {
+    fn from(error: error::Error) -> Self {
         Self::Retry(format!("{error:#}"))
     }
 }
 
-impl Stop {
-    /// A builder's failure: transient ones retry, the rest fail.
-    fn built(error: TransactionError) -> Self {
+/// A builder's failure: transient ones retry, the rest fail.
+impl From<TransactionError> for Stop {
+    fn from(error: TransactionError) -> Self {
         if error.kind.retryable() {
             Self::Retry(error.message)
         } else {
@@ -319,7 +264,7 @@ impl Broadcast {
             transaction_indexes::record(tx, &mut pending, &index).await
         });
         if let Err(refused) = recorded.await? {
-            return Err(Stop::Fail(refused.to_string()));
+            bail!(Stop::Fail(refused.to_string()));
         }
         Ok(progress)
     }
@@ -330,16 +275,14 @@ impl Broadcast {
     ///
     /// `InvalidAddress` when `sender` is no kept wallet with a key; an
     /// unbuilt network; the database.
-    async fn keyed(&self, sender: &Address) -> anyhow::Result<(Arc<dyn WalletFactory>, Signer)> {
+    async fn keyed(&self, sender: &Address) -> error::Result<(Arc<dyn WalletFactory>, Signer)> {
         let factory = self.container.service(sender)?.wallets.factory.clone();
         let id = WalletId::of(sender)?;
         let signer = dsql::with_conn(&self.db, async |c| wallet::db::find_signer(c, &id).await)
             .await?
             .ok_or_else(|| {
-                WalletError::new(
-                    WalletErrorKind::InvalidAddress,
-                    "no keyed wallet of this address",
-                )
+                ::error::Error::invalid_argument("no keyed wallet of this address")
+                    .with_reason("invalid_address")
             })?;
         Ok((factory, signer))
     }
@@ -348,32 +291,31 @@ impl Broadcast {
     /// its fee level, and its builder's state.
     async fn sign(&self, intent: &SendIntent) -> Result<(base::Transaction, Value), Stop> {
         let sender = intent.sender();
-        let (factory, signer) = self.keyed(&sender).await.map_err(|error| {
-            match error.downcast_ref::<WalletError>() {
-                Some(wallet) if !wallet.kind.retryable() => {
-                    Stop::Fail(format!("invalid: {}", wallet.message))
+        let (factory, signer) = self
+            .keyed(&sender)
+            .await
+            .map_err(|error| match error.kind {
+                error::Kind::NotFound | error::Kind::InvalidArgument => {
+                    Stop::Fail(format!("invalid: {}", error.message))
                 }
                 _ => Stop::from(error),
-            }
-        })?;
+            })?;
         let amount = intent
             .amount
             .parse::<Decimal>()
             .map_err(|_| Stop::Fail("invalid: amount is not a decimal".into()))?;
         let to = Address::new(sender.network, intent.to.clone());
-        let mut builder = factory.transaction(&intent.asset()).map_err(Stop::built)?;
+        let mut builder = factory.transaction(&intent.asset())?;
         builder.with_default_source(signer);
-        builder
-            .from_transfer(Transfer::new(to, amount))
-            .map_err(Stop::built)?;
+        builder.from_transfer(Transfer::new(to, amount))?;
         builder.with_fee(Fee::Set(intent.fee));
-        let signed = builder.sign().await.map_err(Stop::built)?;
-        Ok((signed, builder.save().map_err(Stop::built)?))
+        let signed = builder.sign().await?;
+        Ok((signed, builder.save()?))
     }
 
     /// The index `signed` is watched with (085): from the tip now, until
     /// its `expires_height` when it has one.
-    async fn index(&self, signed: &base::Transaction) -> anyhow::Result<TransactionIndex> {
+    async fn index(&self, signed: &base::Transaction) -> error::Result<TransactionIndex> {
         let chain = self.container.service(&signed.id)?.indexer.chain();
         let target = TransactionIndexTarget::new(chain, signed.id.clone());
         let target = match signed.expires_height {
@@ -391,29 +333,36 @@ impl Broadcast {
         &self,
         task: &mut Context<'_, SendIntent, Progress>,
         progress: Progress,
-        write: impl AsyncFnOnce(&mut Conn) -> anyhow::Result<()>,
-    ) -> anyhow::Result<Result<(), transaction::Refused>> {
+        write: impl AsyncFnOnce(&mut Conn) -> error::Result<()>,
+    ) -> error::Result<Result<(), transaction::Refused>> {
         let job = task.job();
         let row = Row::try_from(&Job {
-            state: Some(serde_json::to_value(&progress)?),
+            state: Some(serde_json::to_value(&progress).wrap(error::Kind::Internal)?),
             ..job.clone()
         })?;
-        let (id, attempt) = (int(job.id.0)?, i32::try_from(job.attempts)?);
-        let now = i64::try_from(tasks::now())?;
+        let (id, attempt) = (
+            int(job.id.0)?,
+            i32::try_from(job.attempts).wrap(error::Kind::Internal)?,
+        );
+        let now = i64::try_from(tasks::now()).wrap(error::Kind::Internal)?;
         let mut conn = self.db.conn().await?;
         let recorded = dsql::begin(&mut conn, async |tx| {
             // A refusal rolls the write back: nothing recorded.
             write(tx).await?;
-            ensure!(
+            error::ensure!(
                 task::db::update(tx, id, attempt, &row, now).await?,
+                Aborted,
                 "the run has ended"
             );
-            Ok(())
+            Ok::<_, error::Error>(())
         })
         .await;
         drop(conn);
         if let Err(error) = recorded {
-            return error.downcast::<transaction::Refused>().map(Err);
+            return error::on!(error, {
+                transaction::Refused as refused => Ok(Err(refused.clone())),
+                _ => Err(error),
+            });
         }
         task.save(progress).await?;
         Ok(Ok(()))
@@ -421,7 +370,7 @@ impl Broadcast {
 
     /// Step 2: broadcasts recorded `txid` once; whether a node accepted it
     /// is the job's state (`sent`).
-    async fn send(&self, network: &Network, txid: &str) -> anyhow::Result<Sent> {
+    async fn send(&self, network: &Network, txid: &str) -> error::Result<Sent> {
         let Some(kept) = self.kept(network, txid).await? else {
             return Ok(Sent::Forgotten);
         };
@@ -454,7 +403,7 @@ impl Broadcast {
         network: &Network,
         progress: &Progress,
         tracking: Tracking,
-    ) -> anyhow::Result<Watched> {
+    ) -> error::Result<Watched> {
         let ids = progress.ids(network)?;
         let mut conn = self.db.conn().await?;
         let (indexes, height) = dsql::read(&mut conn, async |tx| {
@@ -469,7 +418,7 @@ impl Broadcast {
                 }
                 None => None,
             };
-            anyhow::Ok((indexes, height))
+            Ok::<_, error::Error>((indexes, height))
         })
         .await?;
         drop(conn);
@@ -532,7 +481,7 @@ impl Broadcast {
 
     /// Sends pending `txid` again; the answer decides nothing. `false` once
     /// it is no longer kept.
-    async fn resend(&self, network: &Network, txid: &str) -> anyhow::Result<bool> {
+    async fn resend(&self, network: &Network, txid: &str) -> error::Result<bool> {
         let Some(kept) = self.kept(network, txid).await? else {
             return Ok(false);
         };
@@ -557,7 +506,7 @@ impl Broadcast {
         network: &Network,
         progress: &Progress,
         tracking: Tracking,
-    ) -> anyhow::Result<Bumped> {
+    ) -> error::Result<Bumped> {
         let Some(state) = &progress.builder else {
             return Ok(Bumped::Stuck("no builder state to bump".into()));
         };
@@ -569,7 +518,7 @@ impl Broadcast {
         let bumped = loop {
             let (next, builder) = match self.replacement(task.input(), state, cancel).await {
                 Ok(next) => next,
-                Err(error) if error.kind.retryable() => return Err(error.into()),
+                Err(error) if error.kind.retryable() => bail!(error),
                 // At the fee cap, short of change, or a chain that cannot
                 // replace: cancelled instead.
                 Err(_) if !cancel => {
@@ -619,7 +568,10 @@ impl Broadcast {
             transaction_indexes::restore(tx, &mut current, &next).await
         });
         if let Err(refused) = undone.await? {
-            anyhow::bail!("{why}; its undoing is refused: {refused}");
+            error::bail!(
+                FailedPrecondition,
+                "{why}; its undoing is refused: {refused}"
+            );
         }
         Ok(Bumped::Refused(why))
     }
@@ -632,16 +584,14 @@ impl Broadcast {
         task: &mut Context<'_, SendIntent, Progress>,
         progress: &Progress,
         versions: Vec<TransactionId>,
-    ) -> anyhow::Result<()> {
+    ) -> error::Result<()> {
         if versions.is_empty() {
             return Ok(());
         }
         let dropped = self.record(task, progress.clone(), async |tx| {
             delete(tx, &versions).await
         });
-        if let Err(refused) = dropped.await? {
-            anyhow::bail!("{refused}");
-        }
+        dropped.await??;
         Ok(())
     }
 
@@ -657,12 +607,9 @@ impl Broadcast {
         expired: Vec<TransactionId>,
     ) -> Result<(), Stop> {
         let Some(state) = &progress.builder else {
-            return Err(Stop::Fail("expired".into()));
+            bail!(Stop::Fail("expired".into()));
         };
-        let (next, builder) = self
-            .replacement(task.input(), state, false)
-            .await
-            .map_err(Stop::built)?;
+        let (next, builder) = self.replacement(task.input(), state, false).await?;
         let index = self.index(&next).await?;
         let renewed = Progress {
             txid: next.id.id.clone(),
@@ -678,7 +625,7 @@ impl Broadcast {
             transaction_indexes::record(tx, &mut pending, &index).await
         });
         if let Err(refused) = recorded.await? {
-            return Err(Stop::Fail(refused.to_string()));
+            bail!(Stop::Fail(refused.to_string()));
         }
         Ok(())
     }
@@ -714,12 +661,10 @@ impl Broadcast {
                 let to = Address::new(sender.network, intent.to.clone());
                 replace.replace(Transfer::new(to, amount))?;
             }
-            None if cancel => {
-                return Err(TransactionError::new(
-                    TransactionErrorKind::Unsupported,
-                    "this chain does not cancel a payment",
-                ));
-            }
+            None if cancel => bail!(TransactionError::new(
+                TransactionErrorKind::Unsupported,
+                "this chain does not cancel a payment",
+            )),
             None => {}
         }
         let next = builder.sign().await?;
@@ -728,7 +673,7 @@ impl Broadcast {
 
     /// Transaction `txid` of `network` as kept, pending or mined; `None`
     /// once forgotten.
-    async fn kept(&self, network: &Network, txid: &str) -> anyhow::Result<Option<Transaction>> {
+    async fn kept(&self, network: &Network, txid: &str) -> error::Result<Option<Transaction>> {
         let id = TransactionId::new(network, txid)?;
         dsql::with_conn(&self.db, async |c| transaction::db::get(c, &id).await).await
     }
@@ -747,7 +692,7 @@ impl Broadcast {
         let network = task.input().sender().network;
         let ids = match progress.ids(&network) {
             Ok(ids) => ids,
-            Err(error) => return Ack::Retry(format!("{error:#}")),
+            Err(error) => return Ack::from(error),
         };
         let ended = Progress {
             outcome: Some(outcome),
@@ -778,7 +723,7 @@ impl Broadcast {
                 ack
             }
             Ok(Err(refused)) => Ack::Retry(refused.to_string()),
-            Err(error) => Ack::Retry(format!("{error:#}")),
+            Err(error) => Ack::from(error),
         }
     }
 }
@@ -859,7 +804,6 @@ impl Broadcast {
     async fn payment(&self, task: &mut Context<'_, SendIntent, Progress>) -> Ack {
         let network = task.input().sender().network;
         let tracking = self.tracking(&network);
-        let retry = |error: anyhow::Error| Ack::Retry(format!("{error:#}"));
         let again = |why: Option<String>| Ack::Again(next_check(tracking.check), why);
 
         // No node to call: waits, never fails for it.
@@ -926,7 +870,7 @@ impl Broadcast {
                     let ack = Ack::Fail("forgotten".into());
                     return self.end(task, progress, Outcome::Forgotten, ack).await;
                 }
-                Err(error) => return retry(error),
+                Err(error) => return Ack::from(error),
             };
             progress.sent = true;
             if let Err(error) = task.save(progress).await {
@@ -1016,7 +960,7 @@ impl Broadcast {
 /// Deletes versions `ids` in the caller's write: each one's pending row
 /// with its legs (the `transaction` model; a mined one stays) and its
 /// index (the `transaction_index` model).
-async fn delete(conn: &mut Conn, ids: &[TransactionId]) -> anyhow::Result<()> {
+async fn delete(conn: &mut Conn, ids: &[TransactionId]) -> error::Result<()> {
     transaction::db::delete_pending(conn, ids).await?;
     for id in ids {
         transaction_index::db::delete(conn, id).await?;
@@ -1027,18 +971,6 @@ async fn delete(conn: &mut Conn, ids: &[TransactionId]) -> anyhow::Result<()> {
 /// When the next check is due, `check` from now.
 fn next_check(check: Duration) -> u64 {
     tasks::now().saturating_add(millis(check))
-}
-
-/// A broadcast's recorded transaction (txid), once recorded, and whether it
-/// was sent; `None` and `false` for other kinds.
-pub(crate) fn progress(state: Option<&Value>) -> (Option<String>, bool) {
-    let Some(progress) = state
-        .cloned()
-        .and_then(|state| serde_json::from_value::<Progress>(state).ok())
-    else {
-        return (None, false);
-    };
-    (Some(progress.txid), progress.sent)
 }
 
 /// A refusal as a job's reason: `refused: {reason}: {node's text}`, e.g.

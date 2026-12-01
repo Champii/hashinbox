@@ -289,6 +289,7 @@ async fn wallets_balance_legs_and_sends() {
         let body = json!({ "destination": "bob", "amount": amount });
         let (status, body) = call(&router, Method::POST, &from, Some(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{amount}: {body}");
+        assert_eq!(body["details"]["fields"][0]["field"], "amount", "{body}");
     }
     let (status, accepted) = call(&router, Method::POST, &from, Some(send)).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
@@ -305,8 +306,13 @@ async fn wallets_balance_legs_and_sends() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(listed["jobs"][0]["id"], job["id"]);
-    let (status, _) = call(&router, Method::GET, "/v1/jobs?limit=0", None).await;
+    let (status, body) = call(&router, Method::GET, "/v1/jobs?limit=0", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["message"], "jobs: limit must be between 1 and 500",
+        "{body}"
+    );
+    assert_eq!(body["details"]["fields"][0]["field"], "limit", "{body}");
 
     let (status, assets) = call(&router, Method::GET, "/v1/assets", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -376,7 +382,8 @@ async fn wallets_balance_legs_and_sends() {
         "https://u:p@b.invalid:8443/v2/K?key=1&header.x-api-key=K&rpc.max_batch=1"
     ]);
     let nodes = serde_json::from_value(stored.clone()).unwrap();
-    let nodes = crate::models::RpcEndpoints::new(nodes).unwrap();
+    let nodes = crate::models::RpcEndpoints::new(nodes);
+    nodes.validate().unwrap();
     let network = base::Network::new(base::Chain::new("bitcoin"), "regtest");
     crate::models::endpoint::db::replace(&mut db.conn().await.unwrap(), &network, &nodes)
         .await
@@ -1301,7 +1308,8 @@ async fn stored(
     urls: Vec<String>,
 ) -> Vec<i64> {
     let nodes = urls.into_iter().map(rpc::Endpoint::new).collect();
-    let nodes = crate::models::RpcEndpoints::new(nodes).unwrap();
+    let nodes = crate::models::RpcEndpoints::new(nodes);
+    nodes.validate().unwrap();
     let mut conn = db.conn().await.unwrap();
     crate::models::endpoint::db::replace(&mut conn, &network(), &nodes)
         .await
@@ -1559,8 +1567,8 @@ async fn a_429_passes_through_and_is_no_record() {
     let ids = stored(&container, &db, vec![limiting]).await;
     let transport = container.transport(&network()).unwrap();
     let failed = transport.request(rpc::Request::new("m", json!([]))).await;
-    let kind = failed.unwrap_err().kind();
-    assert_eq!(kind, Some(rpc::ErrorKind::HttpStatus(429)), "untouched");
+    let error = failed.unwrap_err();
+    assert!(matches!(error, rpc::Error::HttpStatus(429, _)), "untouched");
     let calls = vec![
         rpc::Call::new("a", json!([])),
         rpc::Call::new("a", json!([])),
@@ -1914,8 +1922,12 @@ async fn kept_logs_go_to_the_table_list_newest_first_and_prune() {
     let both = "/v1/logs?target=api,index.reorg";
     let (_, targeted) = call(&router, Method::GET, both, None).await;
     assert_eq!(count(&targeted), Some(2));
-    let (status, _) = call(&router, Method::GET, "/v1/logs?level=loud", None).await;
+    let (status, body) = call(&router, Method::GET, "/v1/logs?level=loud", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["details"]["fields"],
+        json!([{"field": "level", "message": "not error, warn, info, debug or trace"}])
+    );
     let (status, _) = call(&router, Method::GET, "/v1/logs?network=regtest", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 

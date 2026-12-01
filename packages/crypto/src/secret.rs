@@ -24,15 +24,17 @@ impl SecretBytes {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::InvalidKey`](crate::ErrorKind::InvalidKey) for text that
-    /// is not hexadecimal. The message quotes nothing back.
+    /// An invalid argument for text that is not hexadecimal. The message quotes
+    /// nothing back.
     pub fn from_hex(text: &str) -> Result<Self, crate::Error> {
-        hex::decode(text).map(Self::new).map_err(|_| {
-            crate::Error::new(
-                crate::ErrorKind::InvalidKey,
-                "secret key text is not an even number of hexadecimal digits",
-            )
-        })
+        let Ok(bytes) = hex::decode(text) else {
+            error::bail!(
+                InvalidArgument,
+                reason = "invalid_key",
+                "secret key text is not an even number of hexadecimal digits"
+            );
+        };
+        Ok(Self::new(bytes))
     }
 }
 
@@ -43,18 +45,17 @@ impl SecretBytes {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::InvalidKey`](crate::ErrorKind::InvalidKey) for text that
-    /// is not Base58. The message quotes nothing back.
+    /// An invalid argument for text that is not Base58. The message quotes
+    /// nothing back.
     pub fn from_base58(text: &str) -> Result<Self, crate::Error> {
-        bs58::decode(text.trim())
-            .into_vec()
-            .map(Self::new)
-            .map_err(|_| {
-                crate::Error::new(
-                    crate::ErrorKind::InvalidKey,
-                    "secret key text is not Base58",
-                )
-            })
+        let Ok(bytes) = bs58::decode(text.trim()).into_vec() else {
+            error::bail!(
+                InvalidArgument,
+                reason = "invalid_key",
+                "secret key text is not Base58"
+            );
+        };
+        Ok(Self::new(bytes))
     }
 }
 

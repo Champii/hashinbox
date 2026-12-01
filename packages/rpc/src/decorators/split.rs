@@ -87,7 +87,7 @@ mod tests {
 
     use super::Split;
     use crate::{
-        Batch, Call, Client, ErrorKind,
+        Batch, Call, Client, Error,
         testing::{Fault, Faults, Reply, Script},
     };
 
@@ -136,9 +136,9 @@ mod tests {
     fn a_failing_chunk_fails_the_batch() {
         let script = Script::new(replies(2));
         let (split, switch) = split(&script, 2);
-        switch.limit(Some(1), Fault::Transport(ErrorKind::HttpStatus(429)));
+        switch.limit(Some(1), Fault::HttpStatus(429));
         let error = block_on(split.batch(Batch::new(calls(4)).unwrap())).unwrap_err();
-        assert_eq!(error.kind(), Some(ErrorKind::HttpStatus(429)));
+        assert!(matches!(error, Error::HttpStatus(429, _)));
         script.exhausted();
     }
 

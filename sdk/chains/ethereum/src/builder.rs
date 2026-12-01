@@ -6,13 +6,14 @@ use std::sync::Arc;
 use alloy_consensus::TxEip1559;
 use base::{
     Addressed as _, Asset, Decimal, Fee, FeeRule as _, Future, Output, Signer, TransactionError,
-    Transfer,
+    TransactionErrorKind, Transfer,
 };
+use error::{bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     Address, Client, KeyPair,
-    fee::{fee_cap, max_fee},
+    fee::max_fee,
     fee_estimator::Estimator,
     transaction::{Transaction, request, signed},
 };
@@ -68,20 +69,19 @@ impl base::Builder for Builder {
         let Transfer { to, amount, from } = transfer;
         let address =
             Address::parse(&to.value, self.rpc.network()).map_err(TransactionError::failed)?;
-        if *address.address() != to {
-            return Err(TransactionError::failed(
-                "not a canonical address of this Ethereum network",
-            ));
-        }
-        if amount
-            .to_atomic_be_bytes::<32>(0)
-            .ok()
-            .is_none_or(|word| word == [0; 32])
-        {
-            return Err(TransactionError::failed(
-                "Ethereum amount must be a positive 256-bit number of atomic units",
-            ));
-        }
+        ensure!(
+            *address.address() == to,
+            TransactionError::failed("not a canonical address of this Ethereum network")
+        );
+        ensure!(
+            amount
+                .to_atomic_be_bytes::<32>(0)
+                .ok()
+                .is_some_and(|word| word != [0; 32]),
+            TransactionError::failed(
+                "Ethereum amount must be a positive 256-bit number of atomic units"
+            )
+        );
         let output = Output {
             address,
             asset: self.asset.clone(),
@@ -101,20 +101,19 @@ impl base::Builder for Builder {
     fn sign(&mut self) -> Future<'_, Result<base::Transaction, TransactionError>> {
         Box::pin(async move {
             let Some((output, from)) = &self.payment else {
-                return Err(TransactionError::failed("no transfer to sign"));
+                bail!(TransactionError::failed("no transfer to sign"));
             };
             let Some(signer) = from.as_ref().or(self.default.as_ref()) else {
-                return Err(TransactionError::failed("the transfer has no source"));
+                bail!(TransactionError::failed("the transfer has no source"));
             };
             let network = self.rpc.network();
             let key = KeyPair::from_signer(signer, network)?;
             let sender = key.native_address();
             let old = self.state.as_ref();
-            if old.is_some_and(|old| old.source != key.address().value) {
-                return Err(TransactionError::failed(
-                    "the payment continued is not the source's",
-                ));
-            }
+            ensure!(
+                old.is_none_or(|old| old.source == key.address().value),
+                TransactionError::failed("the payment continued is not the source's")
+            );
             let mut native = request(output, self.contract).map_err(TransactionError::failed)?;
             let rates = &self.fees.rates;
             let (nonce, gas_limit, now) = match old {
@@ -127,7 +126,9 @@ impl base::Builder for Builder {
             };
             let rate = self.fee.rate(now, old.map(|old| old.rate));
             let rate = old.map_or(rate, |old| rate.higher(old.rate.times(1.1)));
-            self.fees.limits.total(gas_limit, rate).map_err(fee_cap)?;
+            self.fees.limits.total(gas_limit, rate).map_err(|error| {
+                TransactionError::new(TransactionErrorKind::FeeCap, format!("{error:#}"))
+            })?;
             native.chain_id = network.chain_id;
             native.nonce = nonce;
             native.gas_limit = gas_limit;
@@ -151,7 +152,7 @@ impl base::Builder for Builder {
 
     fn save(&self) -> Result<serde_json::Value, TransactionError> {
         let Some(state) = &self.state else {
-            return Err(TransactionError::failed("nothing signed to save"));
+            bail!(TransactionError::failed("nothing signed to save"));
         };
         serde_json::to_value(state).map_err(TransactionError::failed)
     }
@@ -184,7 +185,7 @@ impl base::Replace for Builder {
     /// at its nonce, checked as [`Self::from_transfer`] does.
     fn replace(&mut self, transfer: Transfer) -> Result<(), TransactionError> {
         let Some(state) = &self.state else {
-            return Err(TransactionError::failed("nothing loaded to replace"));
+            bail!(TransactionError::failed("nothing loaded to replace"));
         };
         let network = self.rpc.network();
         let parse = |text: &str| Address::parse(text, network).map_err(TransactionError::failed);
@@ -193,11 +194,10 @@ impl base::Replace for Builder {
         if to_source && transfer.amount == Decimal::zero() {
             return self.cancel();
         }
-        if cancelled {
-            return Err(TransactionError::failed(
-                "a cancel is replaced only by a cancel",
-            ));
-        }
+        ensure!(
+            !cancelled,
+            TransactionError::failed("a cancel is replaced only by a cancel")
+        );
         let state = self.state.take();
         let checked = base::Builder::from_transfer(self, transfer);
         self.state = state;
@@ -210,7 +210,7 @@ impl Builder {
     /// at its nonce and gas limit, a token's too.
     fn cancel(&mut self) -> Result<(), TransactionError> {
         let Some(state) = &mut self.state else {
-            return Err(TransactionError::failed("nothing loaded to cancel"));
+            bail!(TransactionError::failed("nothing loaded to cancel"));
         };
         let network = self.rpc.network();
         let source = Address::parse(&state.source, network).map_err(TransactionError::failed)?;

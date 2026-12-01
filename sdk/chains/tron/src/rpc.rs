@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use ::rpc::{Answer, Batch, Client as _, RawJson, Request};
 use alloy_primitives::hex;
-use anyhow::{Context as _, bail, ensure};
 use base::{
     Block, BlockHash, BlockHeader, BlockParent, Blocks, InfoClient as _, NotServed, Reason, Tips,
     TransactionError, TransactionErrorKind, Transactions,
 };
+use error::{Context as _, Kind, ResultExt as _, Wrap as _, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -54,7 +54,7 @@ impl Client {
     /// # Errors
     ///
     /// A node failure.
-    pub async fn tips(&self) -> anyhow::Result<Tips> {
+    pub async fn tips(&self) -> error::Result<Tips> {
         Ok(Tips {
             position: self.0.node.tip().await?,
         })
@@ -77,7 +77,7 @@ impl Client {
         end: u64,
         tokens: &Tokens,
         confirmations: u64,
-    ) -> anyhow::Result<Blocks> {
+    ) -> error::Result<Blocks> {
         let network = self.network();
         let mut run = Blocks::new(network.into());
         for position in start..=end {
@@ -89,6 +89,8 @@ impl Client {
             };
             ensure!(
                 wire.head.number() == position,
+                Unavailable,
+                reason = "invalid_response",
                 "Tron node returned another block for {position}"
             );
             let infos: Vec<Value> = if wire.transactions.is_empty() {
@@ -98,13 +100,16 @@ impl Client {
                     .await?
             };
             if infos.is_empty() && !wire.transactions.is_empty() {
-                if position <= self.tips().await?.confirmed(confirmations) {
-                    return Err(NotServed { position }.into());
-                }
+                ensure!(
+                    position > self.tips().await?.confirmed(confirmations),
+                    NotServed { position }
+                );
                 break;
             }
             ensure!(
                 infos.len() == wire.transactions.len(),
+                Unavailable,
+                reason = "invalid_response",
                 "Tron block {position} has {} infos for {} transactions; retry",
                 infos.len(),
                 wire.transactions.len()
@@ -112,7 +117,12 @@ impl Client {
             let header = BlockHeader {
                 position,
                 height: position,
-                hash: BlockHash(hex::decode(id).context("Tron block id")?),
+                hash: BlockHash(
+                    hex::decode(id)
+                        .wrap(Kind::Unavailable)
+                        .with_reason("invalid_response")
+                        .context("Tron block id")?,
+                ),
                 parent: position.checked_sub(1).map(|parent| BlockParent {
                     position: parent,
                     hash: BlockHash(
@@ -127,7 +137,7 @@ impl Client {
                 .map(|(order, (listed, info))| {
                     Transaction::from_block(listed, info, order, network, tokens).map(Into::into)
                 })
-                .collect::<anyhow::Result<_>>()
+                .collect::<error::Result<_>>()
                 .with_context(|| format!("Tron block {position}"))?;
             let block = Block {
                 network: network.into(),
@@ -135,9 +145,12 @@ impl Client {
                 transactions: Transactions(transactions),
                 rewards: Vec::new(),
             };
-            if !run.push(block) {
-                bail!("Tron block {position} does not link; retry");
-            }
+            ensure!(
+                run.push(block),
+                Aborted,
+                reason = "unlinked",
+                "Tron block {position} does not link; retry"
+            );
         }
         Ok(run)
     }
@@ -147,11 +160,19 @@ impl Client {
     /// # Errors
     ///
     /// A node failure, or a block the node does not hold yet.
-    pub async fn time(&self, position: u64) -> anyhow::Result<u64> {
+    pub async fn time(&self, position: u64) -> error::Result<u64> {
         let head = self.0.node.head(GET_BLOCK, Some(position)).await?;
-        let head = head.with_context(|| format!("Tron block {position} is not available yet"))?;
+        let Some(head) = head else {
+            bail!(
+                OutOfRange,
+                reason = "not_yet",
+                "Tron block {position} is not available yet"
+            );
+        };
         ensure!(
             head.number() == position,
+            Unavailable,
+            reason = "invalid_response",
             "Tron node returned another block for {position}"
         );
         Ok(head.time())
@@ -181,7 +202,7 @@ impl Client {
     /// # Errors
     ///
     /// A node failure, or a price it does not list.
-    pub(crate) async fn prices(&self) -> anyhow::Result<Prices> {
+    pub(crate) async fn prices(&self) -> error::Result<Prices> {
         let listed: Parameters = self.call("getchainparameters", json!({})).await?;
         let price = |key: &str| {
             listed
@@ -215,7 +236,7 @@ impl Client {
             Ok(()) => return Ok(()),
             Err(::rpc::Error::Remote(failure)) => failure,
             Err(error) => {
-                return Err(TransactionError::unavailable(format!(
+                bail!(TransactionError::unavailable(format!(
                     "Tron broadcasthex: {error}"
                 )));
             }
@@ -257,7 +278,7 @@ impl Client {
         &self,
         method: &str,
         body: Value,
-    ) -> anyhow::Result<T> {
+    ) -> error::Result<T> {
         self.0.node.call(method, body).await
     }
 }

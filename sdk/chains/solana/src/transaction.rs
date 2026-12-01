@@ -3,12 +3,12 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Context as _, anyhow, ensure};
 use base::{
     Addressed as _, Asset, Decimal, Leg, Networked as _, Output, Reason, Transacted, TransactionId,
     TransactionState,
 };
 use crypto::PrivateKey as _;
+use error::{Context as _, Error, Kind, ResultExt as _, Wrap as _, ensure};
 use serde::Deserialize;
 use serde_json::Value;
 use solana_hash::Hash;
@@ -84,8 +84,11 @@ impl Transaction {
         order: u64,
         network: &Network,
         tokens: &Tokens,
-    ) -> anyhow::Result<Self> {
-        let wire = Wire::deserialize(transaction).context("Solana transaction")?;
+    ) -> error::Result<Self> {
+        let wire = Wire::deserialize(transaction)
+            .wrap(Kind::Unavailable)
+            .with_reason("invalid_response")
+            .context("Solana transaction")?;
         let id = wire
             .transaction
             .signatures
@@ -139,26 +142,30 @@ impl Transaction {
     ///
     /// For a mined transaction, one `key` does not pay for, or a failed
     /// signature.
-    pub fn sign(&mut self, key: &KeyPair) -> anyhow::Result<()> {
+    pub fn sign(&mut self, key: &KeyPair) -> error::Result<()> {
         let message = self
             .native
             .as_ref()
             .context("a mined Solana transaction cannot be signed again")?;
         ensure!(
             message.account_keys.first() == Some(key.native_address().as_native()),
+            InvalidArgument,
+            reason = "wrong_key",
             "Solana transaction does not belong to the signing key"
         );
         let signature: [u8; 64] = key
             .key
             .sign(&message.serialize())?
             .try_into()
-            .map_err(|_| anyhow!("Solana signature is not 64 bytes"))?;
+            .map_err(|_| Error::internal("Solana signature is not 64 bytes"))?;
         let signature = Signature::from(signature);
         let signed = solana_transaction::Transaction {
             signatures: vec![signature],
             message: message.clone(),
         };
-        self.base.bytes = bincode::serialize(&signed).context("Solana transaction encoding")?;
+        self.base.bytes = bincode::serialize(&signed)
+            .wrap(Kind::Internal)
+            .context("Solana transaction encoding")?;
         self.base.id.id = signature.to_string();
         Ok(())
     }
@@ -203,12 +210,13 @@ pub(crate) fn message(
     output: &Output<Address>,
     blockhash: &Hash,
     priority: Priority,
-) -> anyhow::Result<Message> {
+) -> error::Result<Message> {
     let from = from.as_native();
     let units = output
         .amount
         .to_atomic_u64(0)
-        .map_err(|error| anyhow!("Solana amount: {}", error.message))?;
+        .with_reason("invalid_amount")
+        .context("Solana amount")?;
     let to = output.address.as_native();
     let budget = |tag: u8, value: &[u8]| Instruction {
         program_id: COMPUTE_BUDGET,
@@ -241,9 +249,10 @@ pub(crate) fn message(
 }
 
 /// A random 32-byte token in Base58, the memo's exact data.
-fn memo() -> anyhow::Result<Vec<u8>> {
+fn memo() -> error::Result<Vec<u8>> {
     let mut bytes = [0_u8; 32];
-    getrandom::fill(&mut bytes).map_err(|_| anyhow!("no randomness for a Solana memo"))?;
+    getrandom::fill(&mut bytes)
+        .map_err(|error| Error::unavailable(format!("no randomness for a Solana memo: {error}")))?;
     Ok(bs58::encode(bytes).into_string().into_bytes())
 }
 
@@ -310,7 +319,7 @@ fn legs(
     meta: Meta,
     network: &Network,
     tokens: &Tokens,
-) -> anyhow::Result<Vec<Leg>> {
+) -> error::Result<Vec<Leg>> {
     let network = base::Network::from(network);
     let address = |text: &str| base::Address::new(network.clone(), text);
     let sol = Asset::native(network.clone());
@@ -331,6 +340,8 @@ fn legs(
     }
     ensure!(
         meta.pre_balances.len() == keys.len() && meta.post_balances.len() == keys.len(),
+        Unavailable,
+        reason = "invalid_response",
         "Solana balances do not match the resolved accounts"
     );
     let balances = meta.pre_balances.iter().zip(&meta.post_balances);

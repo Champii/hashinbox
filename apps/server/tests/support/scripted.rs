@@ -4,13 +4,13 @@
 
 use std::{cell::RefCell, sync::Arc, time::Duration};
 
-use anyhow::Context as _;
 use base::{
     Asset, AssetInfo, Assets, Chain, Future, Indexer, Line, Network, NetworkConfig, Networked,
     Service, Tracking, TransactionError, TransactionIndexer, WalletFactoryBroadcaster,
     WalletIndexer,
     testing::{Broadcasts, Keys, Served, Unasked, fixtures},
 };
+use error::Context as _;
 
 /// The scripted network.
 pub(crate) fn network() -> Network {
@@ -91,7 +91,7 @@ impl Networked for Hung {
 }
 
 impl base::Chained for Hung {
-    fn tips(&self) -> Future<'_, anyhow::Result<base::Tips>> {
+    fn tips(&self) -> Future<'_, ::error::Result<base::Tips>> {
         Box::pin(std::future::pending())
     }
 
@@ -99,7 +99,7 @@ impl base::Chained for Hung {
         0
     }
 
-    fn block(&self, _: u64) -> Future<'_, anyhow::Result<Option<base::Block>>> {
+    fn block(&self, _: u64) -> Future<'_, ::error::Result<Option<base::Block>>> {
         Box::pin(std::future::pending())
     }
 }
@@ -136,7 +136,7 @@ struct Scripted {
 impl base::ServiceFactory for Scripted {
     const CHAIN: Chain = Chain::from_static("bitcoin");
 
-    fn new(config: &NetworkConfig) -> anyhow::Result<Self> {
+    fn new(config: &NetworkConfig) -> ::error::Result<Self> {
         Ok(Self {
             script: SCRIPT.take().context("no script is set")?,
             max_depth: config.max_depth,
@@ -147,7 +147,7 @@ impl base::ServiceFactory for Scripted {
         &self,
         storage: &base::Storage,
         client: Arc<dyn rpc::Client>,
-    ) -> anyhow::Result<Service> {
+    ) -> ::error::Result<Service> {
         let chain = match (&self.script.chain, self.max_depth) {
             (Some(chain), _) => chain.clone(),
             (None, Some(_)) => days(),
@@ -210,22 +210,22 @@ impl base::ServiceFactory for Scripted {
 struct Priced(Keys);
 
 impl base::WalletFactory for Priced {
-    fn generate(&self) -> Future<'_, anyhow::Result<crypto::SecretBytes>> {
+    fn generate(&self) -> Future<'_, ::error::Result<crypto::SecretBytes>> {
         self.0.generate()
     }
 
     fn from_pk(
         &self,
         secret: crypto::SecretBytes,
-    ) -> Future<'_, anyhow::Result<Arc<dyn base::Wallet>>> {
+    ) -> Future<'_, ::error::Result<Arc<dyn base::Wallet>>> {
         self.0.from_pk(secret)
     }
 
-    fn from_pk_text(&self, text: &str) -> Future<'_, anyhow::Result<Arc<dyn base::Wallet>>> {
+    fn from_pk_text(&self, text: &str) -> Future<'_, ::error::Result<Arc<dyn base::Wallet>>> {
         self.0.from_pk_text(text)
     }
 
-    fn parse_address(&self, text: &str) -> anyhow::Result<base::Address> {
+    fn parse_address(&self, text: &str) -> ::error::Result<base::Address> {
         self.0.parse_address(text)
     }
 

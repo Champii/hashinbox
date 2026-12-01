@@ -2,6 +2,7 @@
 //! store contracts, and the balance read. Offline and
 //! deterministic.
 
+use error::Wrap as _;
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex},
@@ -29,7 +30,7 @@ use crate::{db::Db, models::transaction_index::Why, usecase::sdk::Stores};
 
 /// The signed balance of `address` in `asset` over every live block, as the
 /// balance route reads it.
-async fn balance(db: &Db, address: &Address, asset: &Asset) -> anyhow::Result<Decimal> {
+async fn balance(db: &Db, address: &Address, asset: &Asset) -> error::Result<Decimal> {
     let id = String::from(crate::models::wallet_index::WalletIndexId::of(
         address, asset,
     )?);
@@ -1245,8 +1246,10 @@ async fn totals_hold(db: &Db, directory: &tempfile::TempDir, names: &[&str], tip
             )
             .bind::<diesel::sql_types::Text, _>(network.chain.as_str())
             .bind::<diesel::sql_types::Text, _>(&network.name)
-            .bind::<diesel::sql_types::BigInt, _>(i64::try_from(tip)?)
-            .bind::<diesel::sql_types::BigInt, _>(i64::try_from(confirmed)?);
+            .bind::<diesel::sql_types::BigInt, _>(i64::try_from(tip).wrap(error::Kind::Internal)?)
+            .bind::<diesel::sql_types::BigInt, _>(
+                i64::try_from(confirmed).wrap(error::Kind::Internal)?,
+            );
             dsql::prelude::RunQueryDsl::execute(set, tx).await?;
             let wallets = Page {
                 after: None,
@@ -1262,7 +1265,7 @@ async fn totals_hold(db: &Db, directory: &tempfile::TempDir, names: &[&str], tip
                 };
                 legs.push(crate::models::leg::db::find_page(tx, id, page).await?);
             }
-            anyhow::Ok((found, legs))
+            Ok::<_, error::Error>((found, legs))
         })
         .await
         .unwrap();
@@ -1782,7 +1785,7 @@ async fn blocks_and_transactions_read_with_their_children() {
         }
         let block = block::db::find_page(tx, &network, first(10)).await?;
         let id = block[0].id.clone();
-        anyhow::Ok((
+        Ok::<_, error::Error>((
             block.clone(),
             block::db::find_by_position(tx, &network, 0).await?,
             transaction::db::find_by_block_page(tx, &id, first(100)).await?,
@@ -1824,7 +1827,7 @@ async fn blocks_and_transactions_read_with_their_children() {
         network: &Network,
         id: &crate::models::block::BlockId,
         list: &str,
-    ) -> anyhow::Result<Vec<String>> {
+    ) -> error::Result<Vec<String>> {
         use crate::models::transaction;
         let mut txids = Vec::new();
         let mut after = None;
@@ -1854,7 +1857,7 @@ async fn blocks_and_transactions_read_with_their_children() {
             limit: 10,
         };
         let below = block::db::find_page(tx, &network, after).await?;
-        anyhow::Ok((
+        Ok::<_, error::Error>((
             walk(tx, &network, &id, "all").await?,
             walk(tx, &network, &id, "pending").await?,
             walk(tx, &network, &id, "block").await?,
@@ -1902,7 +1905,7 @@ async fn the_network_index_is_fresh_only_when_its_tip_moves_and_counts_up() {
                     .await?,
             );
         }
-        anyhow::Ok(rows)
+        Ok::<_, error::Error>(rows)
     })
     .await
     .unwrap();
@@ -1949,7 +1952,7 @@ async fn the_network_index_moves_back_only_on_a_reorg() {
                     .await?,
             );
         }
-        anyhow::Ok(rows)
+        Ok::<_, error::Error>(rows)
     })
     .await
     .unwrap();
@@ -2093,11 +2096,12 @@ async fn reads(
             };
             indexes.push((
                 wallet_index::db::find_at_tip(tx, &id).await?,
-                serde_json::to_value(leg::db::find_page(tx, &id, page).await?)?,
+                serde_json::to_value(leg::db::find_page(tx, &id, page).await?)
+                    .wrap(error::Kind::Internal)?,
             ));
         }
         let unspent = leg::db::find_unspent(tx, &network(), names).await?;
-        anyhow::Ok((indexes, unspent))
+        Ok::<_, error::Error>((indexes, unspent))
     })
     .await
     .unwrap()

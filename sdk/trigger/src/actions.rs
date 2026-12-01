@@ -4,15 +4,12 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::Context as _;
 use base::{Assets, Future, Network};
+use error::{Context as _, Error, Kind, ResultExt as _, Wrap as _, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
-use crate::{
-    error::{Class, Error},
-    trigger::Context,
-};
+use crate::trigger::Context;
 
 /// What a trigger does once its check holds: effects of type `E` for its
 /// caller to carry out after the round is written, never effects of its own
@@ -41,7 +38,7 @@ pub trait Action<E>: Send + Sync + 'static {
         &'a self,
         input: &'a Self::Input,
         on: &'a mut Context<'_>,
-    ) -> Future<'a, anyhow::Result<Vec<E>>>;
+    ) -> Future<'a, error::Result<Vec<E>>>;
 }
 
 /// A stored call to an action: `{"name": "send", "input": {…}}`.
@@ -94,7 +91,12 @@ impl<E: 'static> Registry<E> {
     /// refusal.
     pub fn validate(&self, call: &Call, network: &Network, assets: &Assets) -> Result<(), Error> {
         let Some(action) = self.actions.get(call.name.as_str()) else {
-            return Err(unknown(&call.name));
+            bail!(
+                InvalidArgument,
+                reason = "unknown_action",
+                "unknown action {}",
+                call.name
+            );
         };
         action.validate(&call.input, network, assets)
     }
@@ -109,19 +111,19 @@ impl<E: 'static> Registry<E> {
         &'a self,
         call: &'a Call,
         on: &'a mut Context<'_>,
-    ) -> Future<'a, anyhow::Result<Vec<E>>> {
+    ) -> Future<'a, error::Result<Vec<E>>> {
         Box::pin(async move {
             let Some(action) = self.actions.get(call.name.as_str()) else {
-                return Err(unknown(&call.name).into());
+                bail!(
+                    InvalidArgument,
+                    reason = "unknown_action",
+                    "unknown action {}",
+                    call.name
+                );
             };
             action.run(&call.input, on).await
         })
     }
-}
-
-/// No action `name` is registered.
-fn unknown(name: &str) -> Error {
-    Error::new(Class::UnknownAction, format!("unknown action {name}"))
 }
 
 /// An action behind its JSON input.
@@ -132,7 +134,7 @@ trait Erased<E>: Send + Sync {
         &'a self,
         input: &'a Value,
         on: &'a mut Context<'_>,
-    ) -> Future<'a, anyhow::Result<Vec<E>>>;
+    ) -> Future<'a, error::Result<Vec<E>>>;
 }
 
 /// An action that decodes its own input.
@@ -141,7 +143,9 @@ struct Typed<A>(A);
 impl<E, A: Action<E>> Erased<E> for Typed<A> {
     fn validate(&self, input: &Value, network: &Network, assets: &Assets) -> Result<(), Error> {
         let input = A::Input::deserialize(input)
-            .map_err(|error| Error::new(Class::BadInput, format!("{} input: {error}", A::NAME)))?;
+            .wrap(Kind::InvalidArgument)
+            .with_reason("bad_input")
+            .with_context(|| format!("{} input", A::NAME))?;
         self.0.validate(&input, network, assets)
     }
 
@@ -149,10 +153,11 @@ impl<E, A: Action<E>> Erased<E> for Typed<A> {
         &'a self,
         input: &'a Value,
         on: &'a mut Context<'_>,
-    ) -> Future<'a, anyhow::Result<Vec<E>>> {
+    ) -> Future<'a, error::Result<Vec<E>>> {
         Box::pin(async move {
-            let input =
-                A::Input::deserialize(input).with_context(|| format!("{} input", A::NAME))?;
+            let input = A::Input::deserialize(input)
+                .wrap(error::Kind::InvalidArgument)
+                .with_context(|| format!("{} input", A::NAME))?;
             self.0.run(&input, on).await
         })
     }

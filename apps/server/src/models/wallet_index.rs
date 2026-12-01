@@ -4,7 +4,6 @@
 use std::collections::BTreeSet;
 
 use ::trigger::selection::{Index, Selector};
-use anyhow::{Context as _, bail, ensure};
 use base::{Address, Addressed, Asset, Chain, Decimal, Network, Networked, Progress};
 use diesel::{
     deserialize::FromSqlRow,
@@ -14,6 +13,7 @@ use diesel::{
     sql_types::{BigInt, Nullable, Text},
     sqlite::Sqlite,
 };
+use error::{Context as _, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -189,7 +189,7 @@ impl WalletIndex {
     /// # Errors
     ///
     /// When a stored amount does not decode.
-    pub(crate) fn spendable(&self) -> anyhow::Result<Decimal> {
+    pub(crate) fn spendable(&self) -> error::Result<Decimal> {
         self.balance_confirmed_spendable
             .as_deref()
             .unwrap_or("0")
@@ -203,7 +203,7 @@ impl WalletIndex {
     /// # Errors
     ///
     /// When a stored amount does not decode.
-    pub(crate) fn index(self) -> anyhow::Result<Index> {
+    pub(crate) fn index(self) -> error::Result<Index> {
         Ok(Index {
             confirmed: self.spendable()?,
             pending: self
@@ -247,7 +247,7 @@ pub(crate) mod db {
         /// # Errors
         ///
         /// When a stored value does not decode.
-        pub(crate) fn progress(self) -> anyhow::Result<base::WalletIndex> {
+        pub(crate) fn progress(self) -> error::Result<base::WalletIndex> {
             Ok(base::WalletIndex {
                 asset: Asset {
                     network: self.id.network().clone(),
@@ -298,9 +298,9 @@ pub(crate) mod db {
 
     /// The row as its index.
     impl TryFrom<IndexRow> for WalletIndex {
-        type Error = anyhow::Error;
+        type Error = error::Error;
 
-        fn try_from(row: IndexRow) -> anyhow::Result<Self> {
+        fn try_from(row: IndexRow) -> error::Result<Self> {
             Ok(Self {
                 asset: Asset {
                     network: row.id.network().clone(),
@@ -337,7 +337,7 @@ pub(crate) mod db {
     pub(crate) async fn find_at_tip(
         conn: &mut Conn,
         id: impl AsRef<str>,
-    ) -> anyhow::Result<Option<WalletIndex>> {
+    ) -> error::Result<Option<WalletIndex>> {
         diesel::sql_query(
             "
             SELECT
@@ -367,12 +367,12 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// For a code no writer stores.
-    pub(crate) fn state(code: i32) -> anyhow::Result<base::IndexState> {
+    pub(crate) fn state(code: i32) -> error::Result<base::IndexState> {
         Ok(match code {
             0 => base::IndexState::Indexing,
             1 => base::IndexState::Paused,
             2 => base::IndexState::NoData,
-            _ => bail!("a stored index state {code} is unknown"),
+            _ => bail!(Internal, "a stored index state {code} is unknown"),
         })
     }
 
@@ -396,7 +396,7 @@ pub(crate) mod db {
     ///
     /// When its birthday is out of range, its wallet is not kept, or the
     /// write fails.
-    pub(crate) async fn insert(conn: &mut Conn, index: &base::WalletIndex) -> anyhow::Result<()> {
+    pub(crate) async fn insert(conn: &mut Conn, index: &base::WalletIndex) -> error::Result<()> {
         let id = WalletIndexId::of(&index.address, &index.asset)?;
         let row = Row {
             wallet_id: id.wallet.clone(),
@@ -496,7 +496,7 @@ pub(crate) mod db {
     pub(crate) async fn find_all(
         conn: &mut Conn,
         network: &Network,
-    ) -> anyhow::Result<Vec<base::WalletIndex>> {
+    ) -> error::Result<Vec<base::WalletIndex>> {
         let rows: Vec<Row> = wallet_index::table
             .inner_join(wallet::table)
             .filter(wallet::chain.eq(network.chain.as_str()))
@@ -523,7 +523,7 @@ pub(crate) mod db {
         network: &Network,
         below: i64,
         limit: i64,
-    ) -> anyhow::Result<Vec<base::WalletIndex>> {
+    ) -> error::Result<Vec<base::WalletIndex>> {
         let rows: Vec<Row> = wallet_index::table
             .inner_join(wallet::table)
             .filter(wallet::chain.eq(network.chain.as_str()))
@@ -640,7 +640,7 @@ pub(crate) mod db {
         conn: &mut Conn,
         index: &base::WalletIndex,
         start: u64,
-    ) -> anyhow::Result<()> {
+    ) -> error::Result<()> {
         diesel::update(
             wallet_index::table
                 .filter(wallet_index::id.eq(WalletIndexId::of(&index.address, &index.asset)?))
@@ -664,7 +664,7 @@ pub(crate) mod db {
         asset: Option<&str>,
         state: base::IndexState,
         reason: Option<&str>,
-    ) -> anyhow::Result<usize> {
+    ) -> error::Result<usize> {
         let changes = (
             wallet_index::state.eq(code(state)),
             wallet_index::reason.eq(reason),
@@ -750,7 +750,7 @@ pub(crate) mod db {
         conn: &mut Conn,
         id: impl AsRef<str>,
         birthday: u64,
-    ) -> anyhow::Result<()> {
+    ) -> error::Result<()> {
         diesel::update(wallet_index::table.find(id.as_ref()))
             .set((
                 wallet_index::birthday.eq(int(birthday)?),
@@ -813,7 +813,7 @@ pub(crate) mod db {
         network: &Network,
         selector: &Selector,
         confirmed: i64,
-    ) -> anyhow::Result<Vec<Index>> {
+    ) -> error::Result<Vec<Index>> {
         read(conn, network, selector, confirmed, true)
             .await?
             .into_iter()
@@ -832,11 +832,11 @@ pub(crate) mod db {
         network: &Network,
         wanted: &[(Address, Asset)],
         confirmed: i64,
-    ) -> anyhow::Result<Vec<Index>> {
+    ) -> error::Result<Vec<Index>> {
         let ids = wanted
             .iter()
             .map(|(address, asset)| Ok(String::from(WalletIndexId::of(address, asset)?)))
-            .collect::<anyhow::Result<_>>()?;
+            .collect::<error::Result<_>>()?;
         select(conn, network, &Selector::Ids(ids), confirmed).await
     }
 
@@ -863,7 +863,7 @@ pub(crate) mod db {
         /// # Errors
         ///
         /// When a stored amount does not decode.
-        pub(crate) fn can_spend(&self, takes: Decimal) -> anyhow::Result<bool> {
+        pub(crate) fn can_spend(&self, takes: Decimal) -> error::Result<bool> {
             let spendable: Decimal = self
                 .balance_confirmed_spendable
                 .as_deref()
@@ -908,7 +908,7 @@ pub(crate) mod db {
         network: &Network,
         ids: &[impl AsRef<str>],
         confirmed: i64,
-    ) -> anyhow::Result<std::collections::BTreeMap<String, WalletIndex>> {
+    ) -> error::Result<std::collections::BTreeMap<String, WalletIndex>> {
         let picked = Selector::Ids(ids.iter().map(|id| id.as_ref().to_owned()).collect());
         let found = read(conn, network, &picked, confirmed, false).await?;
         Ok(found
@@ -927,7 +927,7 @@ pub(crate) mod db {
         selector: &Selector,
         confirmed: i64,
         fully_indexed: bool,
-    ) -> anyhow::Result<Vec<WalletIndex>> {
+    ) -> error::Result<Vec<WalletIndex>> {
         let mut binds = Vec::new();
         let picked = picked(selector, &mut binds);
         let indexed = if fully_indexed {
@@ -983,7 +983,7 @@ pub(crate) mod db {
                     .balance_confirmed
                     .as_deref()
                     .is_some_and(|total| total.starts_with('-'));
-                ensure!(!negative, "a confirmed balance is negative");
+                ensure!(!negative, Internal, "a confirmed balance is negative");
                 Ok(index)
             })
             .collect()

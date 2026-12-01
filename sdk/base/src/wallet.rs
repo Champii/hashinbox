@@ -1,11 +1,12 @@
 //! Wallets: the [`Wallet`] trait a chain implements, its [`Factory`], and
 //! [`Factories`], every configured network's factory and broadcaster.
-//! Handled failures are [`Error`]s inside an [`anyhow::Error`].
+//! Handled failures carry a reason: `unsupported`, `invalid_secret`,
+//! `invalid_address`, `invalid_start`.
 
-use std::{collections::BTreeMap, error, fmt, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
-use anyhow::Result;
 use crypto::{Curve, SecretBytes};
+use error::{Error, Result};
 
 use crate::{
     Address, Addressed, Asset, Broadcaster, Builder, Decimal, FeeEstimator, Future, Network,
@@ -40,7 +41,7 @@ pub trait Factory: Send + Sync {
     /// # Errors
     ///
     /// The chain's key generation failure.
-    fn generate(&self) -> Future<'_, anyhow::Result<SecretBytes>>;
+    fn generate(&self) -> Future<'_, Result<SecretBytes>>;
 
     /// The wallet of `secret`: 32 bytes of key material, which every
     /// supported chain writes as 64 hexadecimal characters and
@@ -48,13 +49,13 @@ pub trait Factory: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::InvalidSecret`] when the bytes are not a key
+    /// An `invalid_secret` error when the bytes are not a key
     /// of this chain's curve.
     #[allow(
         clippy::wrong_self_convention,
         reason = "constructs a wallet from a private key; the factory is the receiver"
     )]
-    fn from_pk(&self, secret: SecretBytes) -> Future<'_, anyhow::Result<Arc<dyn Wallet>>>;
+    fn from_pk(&self, secret: SecretBytes) -> Future<'_, Result<Arc<dyn Wallet>>>;
 
     /// The wallet of `text`, a raw private key in the chain's own import
     /// format (Ethereum hex, Solana Base58 secret or keypair, Bitcoin WIF),
@@ -62,22 +63,22 @@ pub trait Factory: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::InvalidSecret`] when `text` is not a key in that
+    /// An `invalid_secret` error when `text` is not a key in that
     /// format. The message quotes nothing back.
     #[allow(
         clippy::wrong_self_convention,
         reason = "constructs a wallet from a private key's text; the factory is the receiver"
     )]
-    fn from_pk_text(&self, text: &str) -> Future<'_, anyhow::Result<Arc<dyn Wallet>>>;
+    fn from_pk_text(&self, text: &str) -> Future<'_, Result<Arc<dyn Wallet>>>;
 
     /// The canonical [`Address`] of `text` in this factory's network, without
     /// I/O or a key; accepts every textual form the chain defines.
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::InvalidAddress`] when `text` is not an
+    /// An `invalid_address` error when `text` is not an
     /// address of this network.
-    fn parse_address(&self, text: &str) -> anyhow::Result<Address>;
+    fn parse_address(&self, text: &str) -> Result<Address>;
 
     /// A new transaction builder sending `asset`, with no default source:
     /// its transfer names its own `from`, or a default is set.
@@ -101,19 +102,19 @@ pub trait Factory: Send + Sync {
 /// A boxed factory is a factory, so a composition root can hold the
 /// factories of several chains as `Box<dyn Factory>`.
 impl<F: Factory + ?Sized> Factory for Box<F> {
-    fn generate(&self) -> Future<'_, anyhow::Result<SecretBytes>> {
+    fn generate(&self) -> Future<'_, Result<SecretBytes>> {
         (**self).generate()
     }
 
-    fn from_pk(&self, secret: SecretBytes) -> Future<'_, anyhow::Result<Arc<dyn Wallet>>> {
+    fn from_pk(&self, secret: SecretBytes) -> Future<'_, Result<Arc<dyn Wallet>>> {
         (**self).from_pk(secret)
     }
 
-    fn from_pk_text(&self, text: &str) -> Future<'_, anyhow::Result<Arc<dyn Wallet>>> {
+    fn from_pk_text(&self, text: &str) -> Future<'_, Result<Arc<dyn Wallet>>> {
         (**self).from_pk_text(text)
     }
 
-    fn parse_address(&self, text: &str) -> anyhow::Result<Address> {
+    fn parse_address(&self, text: &str) -> Result<Address> {
         (**self).parse_address(text)
     }
 
@@ -170,10 +171,10 @@ impl Factories {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Unsupported`] for a network without a factory.
+    /// An `unsupported` error for a network without a factory.
     pub fn get(&self, network: &Network) -> Result<&FactoryBroadcaster> {
         self.networks.get(network).ok_or_else(|| {
-            Error::new(ErrorKind::Unsupported, "no wallet factory for this network").into()
+            Error::not_found("no wallet factory for this network").with_reason("unsupported")
         })
     }
 
@@ -181,14 +182,14 @@ impl Factories {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Unsupported`] for a network without a factory;
-    /// [`ErrorKind::InvalidSecret`] when the bytes are not a key of
+    /// An `unsupported` error for a network without a factory;
+    /// An `invalid_secret` error when the bytes are not a key of
     /// this chain's curve.
     pub fn from_pk<'a>(
         &'a self,
         network: &Network,
         secret: SecretBytes,
-    ) -> Future<'a, anyhow::Result<Arc<dyn Wallet>>> {
+    ) -> Future<'a, Result<Arc<dyn Wallet>>> {
         let entry = self.get(network).cloned();
         Box::pin(async move { entry?.factory.from_pk(secret).await })
     }
@@ -198,12 +199,12 @@ impl Factories {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Unsupported`] for a network without a factory;
+    /// An `unsupported` error for a network without a factory;
     /// The chain's key generation failure.
     pub fn generate<'a>(
         &'a self,
         network: &Network,
-    ) -> Future<'a, anyhow::Result<(Arc<dyn Wallet>, SecretBytes)>> {
+    ) -> Future<'a, Result<(Arc<dyn Wallet>, SecretBytes)>> {
         let entry = self.get(network).cloned();
         Box::pin(async move {
             let factory = entry?.factory;
@@ -218,62 +219,9 @@ impl Factories {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Unsupported`] for a network without a factory;
-    /// [`ErrorKind::InvalidAddress`] from the factory's parse.
+    /// An `unsupported` error for a network without a factory;
+    /// An `invalid_address` error from the factory's parse.
     pub fn parse(&self, network: &Network, text: &str) -> Result<Address> {
         self.get(network)?.factory.parse_address(text)
     }
 }
-
-/// The wallet failures a caller handles differently, carried inside an
-/// [`anyhow::Error`] and found with `downcast_ref::<Error>()`. Every
-/// other failure (a store, a bug, key generation) is a plain `anyhow::Error`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ErrorKind {
-    /// No factory for the network or asset a request named.
-    Unsupported,
-    /// Imported secret material is not a valid key.
-    InvalidSecret,
-    /// Address text or network is wrong.
-    InvalidAddress,
-    /// A watch's start is older than the chain lets an index start.
-    InvalidStart,
-    /// A node or store is unavailable; retrying may succeed.
-    Unavailable,
-}
-
-impl ErrorKind {
-    /// Whether retrying the same request may succeed.
-    #[must_use]
-    pub const fn retryable(self) -> bool {
-        matches!(self, Self::Unavailable)
-    }
-}
-
-/// A handled wallet failure: its kind and a message without key material.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Error {
-    /// Stable classification.
-    pub kind: ErrorKind,
-    /// Human-readable detail; never contains key material.
-    pub message: String,
-}
-
-impl Error {
-    /// Builds an error of `kind`.
-    #[must_use]
-    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
-        Self {
-            kind,
-            message: message.into(),
-        }
-    }
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl error::Error for Error {}

@@ -6,8 +6,9 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-use anyhow::{Error, anyhow};
 use base::Decimal;
+use error::{Error, ensure};
+
 use serde_json::Value;
 
 use super::{
@@ -83,9 +84,7 @@ impl Market for CoinGecko {
 /// `{"bitcoin": {"usd": 64000.5}, ...}`, by the ticker of each of `coins`
 /// (`(id, ticker)`).
 fn parse(body: &Value, coins: &[(&str, &str)]) -> Result<BTreeMap<String, Decimal>, Error> {
-    if !body.is_object() {
-        return Err(anyhow!("not an object"));
-    }
+    ensure!(body.is_object(), Unavailable, "not an object");
     let mut prices = BTreeMap::new();
     for (id, ticker) in coins {
         let usd = &body[id]["usd"];

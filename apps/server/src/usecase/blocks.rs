@@ -40,7 +40,7 @@ pub(crate) async fn keep(
     conn: &mut Conn,
     run: &[BaseBlock],
     candles: &MarketCandles1hExchangeAssetMapCached,
-) -> anyhow::Result<Vec<Kept>> {
+) -> error::Result<Vec<Kept>> {
     let mut kept = Vec::with_capacity(run.len());
     for base in run {
         let mut block = Block::try_from(base)?;
@@ -70,7 +70,7 @@ async fn apply(
     conn: &mut Conn,
     mut block: Block,
     candles: &MarketCandles1hExchangeAssetMapCached,
-) -> anyhow::Result<Kept> {
+) -> error::Result<Kept> {
     let transactions = block.transactions.len();
     let ours = wallet_index::db::advance(conn, &block).await?;
     transaction_index::db::set_indexed_at(conn, &block).await?;
@@ -114,7 +114,7 @@ pub(crate) async fn delete_from(
     conn: &mut Conn,
     network: &Network,
     from: i64,
-) -> anyhow::Result<()> {
+) -> error::Result<()> {
     let to = from - 1;
     transaction::db::delete_unbroadcast_from(conn, network, from).await?;
     leg::db::delete_kind_from(conn, network, from, leg::ADJUSTMENT).await?;

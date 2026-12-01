@@ -243,7 +243,7 @@ function Password({
         close();
         onChanged(session.token);
       })
-      .catch((error: unknown) => setProblem(ApiError.from(error).message));
+      .catch((error: unknown) => setProblem(ApiError.wrap(error).message));
   };
 
   return (

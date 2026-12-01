@@ -58,6 +58,9 @@ def test_a_mistyped_secret_is_refused() -> None:
     assert VECTORS["secret"] not in repr(secret())
 
 
-def test_a_ttl_past_a_day_is_refused() -> None:
+def test_any_ttl_of_a_second_or_more_is_signed() -> None:
+    week = 7 * 24 * 60 * 60
+    session = secret().issue(ttl=week)
+    assert session.expires_at - session.issued_at == week
     with pytest.raises(ValueError):
-        secret().issue(ttl=24 * 60 * 60 + 1)
+        secret().issue(ttl=0)

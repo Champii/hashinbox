@@ -12,6 +12,7 @@ use base::{
     Addressed as _, Asset, Decimal, Fee, FeeRule as _, Future, Output, Signer, Spends,
     TransactionError, Transfer,
 };
+use error::{bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -69,11 +70,10 @@ impl base::Builder for Builder {
         let Transfer { to, amount, from } = transfer;
         let address =
             Address::parse(&to.value, self.rpc.network()).map_err(TransactionError::failed)?;
-        if *address.address() != to {
-            return Err(TransactionError::failed(
-                "not a canonical address of this Tron network",
-            ));
-        }
+        ensure!(
+            *address.address() == to,
+            TransactionError::failed("not a canonical address of this Tron network")
+        );
         let valid = match self.contract {
             None => amount
                 .to_atomic_u64(0)
@@ -82,11 +82,12 @@ impl base::Builder for Builder {
                 .to_atomic_be_bytes::<32>(0)
                 .is_ok_and(|word| word != [0; 32]),
         };
-        if !valid {
-            return Err(TransactionError::failed(
-                "Tron amount must be a positive number of atomic units within range",
-            ));
-        }
+        ensure!(
+            valid,
+            TransactionError::failed(
+                "Tron amount must be a positive number of atomic units within range"
+            )
+        );
         let output = Output {
             address,
             asset: self.asset.clone(),
@@ -106,24 +107,22 @@ impl base::Builder for Builder {
     fn sign(&mut self) -> Future<'_, Result<base::Transaction, TransactionError>> {
         Box::pin(async move {
             let Some((output, from)) = &self.payment else {
-                return Err(TransactionError::failed("no transfer to sign"));
+                bail!(TransactionError::failed("no transfer to sign"));
             };
             let Some(signer) = from.as_ref().or(self.default.as_ref()) else {
-                return Err(TransactionError::failed("the transfer has no source"));
+                bail!(TransactionError::failed("the transfer has no source"));
             };
-            if self.contract.is_none() && signer.address == *output.address.address() {
-                return Err(TransactionError::failed(
-                    "Tron cannot send TRX to its own sender",
-                ));
-            }
+            ensure!(
+                self.contract.is_some() || signer.address != *output.address.address(),
+                TransactionError::failed("Tron cannot send TRX to its own sender")
+            );
             let key = KeyPair::from_signer(signer, self.rpc.network())?;
             let sender = key.native_address();
             let old = self.state.as_ref();
-            if old.is_some_and(|old| old.source != key.address().value) {
-                return Err(TransactionError::failed(
-                    "the payment continued is not the source's",
-                ));
-            }
+            ensure!(
+                old.is_none_or(|old| old.source == key.address().value),
+                TransactionError::failed("the payment continued is not the source's")
+            );
             let prices = self.fees.prices().await?;
             let now = base::FeeRate {
                 base: prices.energy.into(),
@@ -172,7 +171,7 @@ impl base::Builder for Builder {
 
     fn save(&self) -> Result<serde_json::Value, TransactionError> {
         let Some(state) = &self.state else {
-            return Err(TransactionError::failed("nothing signed to save"));
+            bail!(TransactionError::failed("nothing signed to save"));
         };
         serde_json::to_value(state).map_err(TransactionError::failed)
     }

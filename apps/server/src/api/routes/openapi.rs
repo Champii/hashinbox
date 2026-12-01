@@ -4,7 +4,9 @@ use axum::{Extension, Json};
 use utoipa::openapi::OpenApi;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use crate::{api::AppState, error::Error};
+use error::{Context as _, Error, Kind, Wrap as _};
+
+use crate::api::AppState;
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
     OpenApiRouter::new().routes(routes!(read))
@@ -27,5 +29,6 @@ async fn read(
 ) -> Result<Json<serde_json::Value>, Error> {
     serde_json::to_value(contract.as_ref())
         .map(Json)
-        .map_err(|_| Error::internal("OpenAPI contract could not be encoded"))
+        .wrap(Kind::Internal)
+        .context("OpenAPI contract could not be encoded")
 }

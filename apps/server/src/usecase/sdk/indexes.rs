@@ -21,7 +21,7 @@ impl WalletIndexStore for Stores {
     fn insert<'a>(
         &'a self,
         index: &'a dyn IntoIndex<WalletIndex>,
-    ) -> Future<'a, anyhow::Result<()>> {
+    ) -> Future<'a, ::error::Result<()>> {
         Box::pin(async move {
             let index = index.index().await?;
             let mut conn = self.db.conn().await?;
@@ -38,7 +38,7 @@ impl WalletIndexStore for Stores {
         network: &'a Network,
         from: u64,
         through: Option<u64>,
-    ) -> Future<'a, anyhow::Result<Option<u64>>> {
+    ) -> Future<'a, ::error::Result<Option<u64>>> {
         Box::pin(async move {
             let from = int(from)?;
             // Above SQLite's range bounds nothing.
@@ -55,7 +55,7 @@ impl WalletIndexStore for Stores {
     fn find_all<'a>(
         &'a self,
         network: &'a Network,
-    ) -> Future<'a, anyhow::Result<Vec<WalletIndex>>> {
+    ) -> Future<'a, ::error::Result<Vec<WalletIndex>>> {
         Box::pin(async move {
             dsql::with_conn(&self.db, async |c| {
                 wallet_index::db::find_all(c, network).await
@@ -69,7 +69,7 @@ impl WalletIndexStore for Stores {
         network: &'a Network,
         below: u64,
         limit: usize,
-    ) -> Future<'a, anyhow::Result<Vec<WalletIndex>>> {
+    ) -> Future<'a, ::error::Result<Vec<WalletIndex>>> {
         // Above SQLite's range: every index is below it; take them all.
         let below = int(below).unwrap_or(i64::MAX);
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
@@ -85,7 +85,7 @@ impl WalletIndexStore for Stores {
         &'a self,
         index: &'a WalletIndex,
         start: u64,
-    ) -> Future<'a, anyhow::Result<()>> {
+    ) -> Future<'a, ::error::Result<()>> {
         Box::pin(async move {
             dsql::with_conn(&self.db, async |c| {
                 wallet_index::db::move_start(c, index, start).await
@@ -99,7 +99,7 @@ impl WalletIndexStore for Stores {
         index: &'a WalletIndex,
         state: IndexState,
         reason: Option<&'a str>,
-    ) -> Future<'a, anyhow::Result<()>> {
+    ) -> Future<'a, ::error::Result<()>> {
         Box::pin(async move {
             let (address, asset) = (&index.address, Some(index.asset.id.as_str()));
             dsql::with_conn(&self.db, async |c| {
@@ -119,7 +119,7 @@ impl WalletIndexStore for Stores {
         &'a self,
         index: &'a WalletIndex,
         holding: &'a Holding,
-    ) -> Future<'a, anyhow::Result<bool>> {
+    ) -> Future<'a, ::error::Result<bool>> {
         Box::pin(async move {
             let mut conn = self.db.conn().await?;
             let settled = dsql::begin(&mut conn, async |tx| {
@@ -130,7 +130,7 @@ impl WalletIndexStore for Stores {
                 if amount != base::Decimal::zero() {
                     let adjustment = Leg::adjustment(position, &id, 0, &amount)?;
                     if leg::db::is_kept(tx, &adjustment.id).await? {
-                        return anyhow::Ok(None);
+                        return Ok::<_, error::Error>(None);
                     }
                     leg::db::append(tx, &mut Legs::from(vec![adjustment]), position).await?;
                 }
@@ -166,7 +166,7 @@ impl WalletIndexStore for Stores {
         &'a self,
         index: &'a WalletIndex,
         birthday: u64,
-    ) -> Future<'a, anyhow::Result<()>> {
+    ) -> Future<'a, ::error::Result<()>> {
         Box::pin(async move {
             let mut conn = self.db.conn().await?;
             dsql::begin(&mut conn, async |tx| {
@@ -177,7 +177,7 @@ impl WalletIndexStore for Stores {
                 wallet_index::db::restart(tx, &id, birthday).await?;
                 let sent = transaction::db::find_sent(tx, &id).await?;
                 transactions::forget(tx, &sent, Why::Jump).await?;
-                Ok(())
+                Ok::<_, error::Error>(())
             })
             .await
         })

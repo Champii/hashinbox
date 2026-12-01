@@ -3,14 +3,7 @@
 // models.ts and operations.ts beside this; it never touches this file.
 
 import type * as models from "./models";
-import {
-  sessionCreate,
-  sessionDelete,
-  sessionGetOperation,
-} from "./operations";
-import { fill, Scopes, type Packed } from "./scope";
-import type { Secret } from "./secret";
-import { Session } from "./session";
+import { fill } from "./scope";
 
 /** An HTTP method. */
 export type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
@@ -55,7 +48,7 @@ export interface Client {
 
 /** Opens `operation` for `request` as a stream of events (see `events`). */
 export interface Streamer {
-  open<E>(
+  stream<E>(
     operation: Operation,
     request: object,
     signal?: AbortSignal,
@@ -91,58 +84,136 @@ export const Reason = {
   TotpRequired: "totp_required",
   /** The session is no longer accepted: log in again (401). */
   SessionExpired: "session_expired",
-  /** A scope is missing; metadata `scope` names it (403). */
+  /** A scope is missing; details' metadata `scope` names it (403). */
   MissingScope: "missing_scope",
 } as const;
 export type Reason = (typeof Reason)[keyof typeof Reason];
 
 /** Every `Kind`, to check an answer's. */
 const KINDS: Record<models.Kind, true> = {
+  cancelled: true,
+  unknown: true,
   invalid_argument: true,
-  failed_precondition: true,
-  already_exists: true,
+  deadline_exceeded: true,
   not_found: true,
-  unauthenticated: true,
+  already_exists: true,
   permission_denied: true,
   resource_exhausted: true,
-  deadline_exceeded: true,
-  unavailable: true,
+  failed_precondition: true,
+  aborted: true,
+  out_of_range: true,
+  unimplemented: true,
   internal: true,
+  unavailable: true,
+  data_loss: true,
+  unauthenticated: true,
 };
 
-/** How much of an answer's text an `ApiError` keeps. */
+/** How many characters (code points) of an answer's text an `ApiError` keeps. */
 const KEPT = 1024;
 
-/** `body` when it is the API's error (`Error`): a known kind, a message. */
+/** `body` when it is the API's error (`Error`): a known kind, a message, a
+ * string reason if set, `details` of that shape if set; nulls left out. */
 function errorOf(body: unknown): models.Error | undefined {
-  if (typeof body !== "object" || body === null) return undefined;
-  const error = body as Partial<Record<keyof models.Error, unknown>>;
-  if (typeof error.kind !== "string" || !Object.hasOwn(KINDS, error.kind))
-    return undefined;
-  if (typeof error.message !== "string") return undefined;
-  if (error.reason !== undefined && typeof error.reason !== "string")
-    return undefined;
-  return body as models.Error;
+  if (!isObject(body)) return undefined;
+  const { kind, message, reason = null, details = null } = body;
+  if (typeof kind !== "string" || !Object.hasOwn(KINDS, kind)) return undefined;
+  if (typeof message !== "string") return undefined;
+  if (reason !== null && typeof reason !== "string") return undefined;
+  const parsed = details === null ? {} : detailsOf(details);
+  if (!parsed) return undefined;
+  return {
+    kind: kind as models.Kind,
+    message,
+    ...(reason === null ? {} : { reason }),
+    details: parsed,
+  };
 }
 
-/** A non-2xx answer, its body read: what `ApiError.from` parses. */
-class Answer {
-  readonly status: number;
-  readonly text: string;
+/** `value` when it is `Details`: `fields` of a string field and message,
+ * `metadata` of strings; nulls left out. */
+function detailsOf(value: unknown): models.Details | undefined {
+  if (!isObject(value)) return undefined;
+  const { fields = null, metadata = null } = value;
+  const field = (f: unknown) =>
+    isObject(f) && typeof f.field === "string" && typeof f.message === "string";
+  if (fields !== null && !(Array.isArray(fields) && fields.every(field)))
+    return undefined;
+  if (
+    metadata !== null &&
+    !(
+      isObject(metadata) &&
+      Object.values(metadata).every((v) => typeof v === "string")
+    )
+  )
+    return undefined;
+  return {
+    ...(fields === null
+      ? {}
+      : {
+          fields: (fields as models.Field[]).map(({ field, message }) => ({
+            field,
+            message,
+          })),
+        }),
+    ...(metadata === null
+      ? {}
+      : { metadata: metadata as Record<string, string> }),
+  };
+}
 
-  constructor(status: number, text: string) {
-    this.status = status;
-    this.text = text;
+/** Whether `value` is a JSON object. */
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The kind of an answer of `status` whose body is not the API's error. */
+function kindOf(status: number): models.Kind {
+  switch (status) {
+    case 400:
+      return "invalid_argument";
+    case 401:
+      return "unauthenticated";
+    case 403:
+      return "permission_denied";
+    case 404:
+      return "not_found";
+    case 409:
+      return "already_exists";
+    case 422:
+      return "failed_precondition";
+    case 429:
+      return "resource_exhausted";
+    case 499:
+      return "cancelled";
+    case 501:
+      return "unimplemented";
+    case 503:
+      return "unavailable";
+    case 504:
+      return "deadline_exceeded";
   }
+  if (status >= 500) return "unavailable";
+  if (status >= 400) return "invalid_argument";
+  return "unknown";
 }
 
-/** An `ApiError`'s fields: `kind` `unavailable`, `status` 0, `metadata` empty unless set. */
+/** The kind of what `fetch` threw: a timeout, an abort, else a network error. */
+function fetchKind(error: unknown): models.Kind {
+  const name = (error as { name?: unknown } | null)?.name;
+  if (name === "TimeoutError") return "deadline_exceeded";
+  if (name === "AbortError") return "cancelled";
+  return "unavailable";
+}
+
+/** An `ApiError`'s fields: `kind` `unavailable`, `status` 0, `details` empty unless set. */
 export interface ApiErrorInit {
   kind?: models.Kind;
   message: string;
   /** What a client acts on: one of `Reason`. */
   reason?: string;
-  metadata?: Record<string, string>;
+  /** The fields that failed their check, and the reason's metadata. */
+  details?: models.Details;
   /** The answer's status; 0 when none came. */
   status?: number;
   cause?: unknown;
@@ -150,21 +221,22 @@ export interface ApiErrorInit {
 
 /**
  * Any failure as one error, the API's: `kind`, `message`, `reason`,
- * `metadata`, and the answer's `status` (0 when none came). A plain value;
- * `from` turns anything into one.
+ * `details`, and the answer's `status` (0 when none came). A plain value;
+ * `fromResponse` reads one from an answer, `wrap` turns anything into one.
  */
 export class ApiError extends Error {
   readonly status: number;
   readonly kind: models.Kind;
   /** What a client acts on: one of `Reason`. */
   readonly reason: string | undefined;
-  readonly metadata: Record<string, string>;
+  /** The fields that failed their check, and the reason's metadata. */
+  readonly details: models.Details;
 
   constructor({
     kind = "unavailable",
     message,
     reason,
-    metadata = {},
+    details = {},
     status = 0,
     cause,
   }: ApiErrorInit) {
@@ -173,25 +245,19 @@ export class ApiError extends Error {
     this.status = status;
     this.kind = kind;
     this.reason = reason;
-    this.metadata = metadata;
+    this.details = details;
   }
 
   /**
-   * `error` as an `ApiError`: itself when it is one; an answer in the API's
-   * error shape that error, with its status; any other answer (an HTML 502
-   * from a proxy, an empty body, other JSON, as `health_get`'s 503
-   * `Report`) `unavailable`, its status, its text's first 1024 characters
-   * as `metadata.response`; anything thrown (a network error, a timeout,
-   * an abort, anything else) `unavailable`, its message, `error` as `cause`.
+   * The error of a non-2xx `response`, its body read: in the API's error
+   * shape that error, with its status; any other body (an HTML 502 from a
+   * proxy, an empty body, other JSON, as `health_get`'s 503 `Report`) the
+   * kind of its status, its text's first 1024 characters as
+   * `details.metadata.response`.
    */
-  static from(error: unknown): ApiError {
-    if (error instanceof ApiError) return error;
-    if (!(error instanceof Answer))
-      return new ApiError({
-        message: error instanceof Error ? error.message : String(error),
-        cause: error,
-      });
-    const { status, text } = error;
+  static async fromResponse(response: Response): Promise<ApiError> {
+    const { status } = response;
+    const text = await response.text();
     let body: unknown;
     try {
       body = JSON.parse(text);
@@ -201,22 +267,44 @@ export class ApiError extends Error {
     const parsed = errorOf(body);
     if (parsed) return new ApiError({ ...parsed, status });
     return new ApiError({
+      kind: kindOf(status),
       message: `could not parse the response (HTTP ${status})`,
-      metadata: { response: text.slice(0, KEPT) },
+      details: {
+        metadata: { response: Array.from(text).slice(0, KEPT).join("") },
+      },
       status,
     });
   }
-}
 
-/** The server's 403 for a call `operation` lacking `scope`, refused here, unsent. */
-function missingScope(operation: string, scope: string): ApiError {
-  return new ApiError({
-    kind: "permission_denied",
-    message: `${operation} needs scope ${scope}`,
-    reason: Reason.MissingScope,
-    metadata: { scope, operation },
-    status: 403,
-  });
+  /** `error` as an `ApiError`: itself when it is one; else `kind`, its message, `error` as `cause`. */
+  static wrap(error: unknown, kind: models.Kind = "unknown"): ApiError {
+    if (error instanceof ApiError) return error;
+    return new ApiError({
+      kind,
+      message: error instanceof Error ? error.message : String(error),
+      cause: error,
+    });
+  }
+
+  /** `fn`'s value, or what it threw as an `ApiError`. */
+  static try<T>(fn: () => T): [T, undefined] | [undefined, ApiError] {
+    try {
+      return [fn(), undefined];
+    } catch (error) {
+      return [undefined, ApiError.wrap(error)];
+    }
+  }
+
+  /** `fn`'s value once it settles, or what it threw as an `ApiError`. */
+  static async tryAsync<T>(
+    fn: () => Promise<T>,
+  ): Promise<[T, undefined] | [undefined, ApiError]> {
+    try {
+      return [await fn(), undefined];
+    } catch (error) {
+      return [undefined, ApiError.wrap(error)];
+    }
+  }
 }
 
 /** `operation`'s path for `request`, each `{name}` its field, URI-encoded. */
@@ -241,18 +329,15 @@ export function body(request: object): string | undefined {
   return value === undefined ? undefined : JSON.stringify(value);
 }
 
-/** The scopes `operation` needs for `request`, each hole escaped. */
-export function scopes(operation: Operation, request: object): string[] {
-  return operation.templates.map((template) => fill(template, request));
-}
-
-/** Whether `granted` holds every scope `operation` needs for `request`. */
+/** Whether `granted` holds every scope `operation` needs for `request` (each hole escaped). */
 export function can(
   granted: Granted,
   operation: Operation,
   request: object,
 ): boolean {
-  return scopes(operation, request).every((scope) => granted.covers(scope));
+  return operation.templates.every((template) =>
+    granted.covers(fill(template, request)),
+  );
 }
 
 /**
@@ -280,10 +365,10 @@ function typedEvent<E>(operation: Operation, event: RawEvent): E | undefined {
   } as E;
 }
 
-/** Whether a failed connect is tried again: a network error, a 5xx or a 429. */
+/** Whether a failed connect is tried again: no answer (a network error), a 5xx or a 429. */
 function retried(error: unknown): boolean {
   if (!(error instanceof ApiError)) return true;
-  return error.status >= 500 || error.status === 429;
+  return error.status === 0 || error.status >= 500 || error.status === 429;
 }
 
 /** Waits `ms`, or until `signal` aborts. */
@@ -383,83 +468,65 @@ class Reconnecting<E> implements EventStream<E> {
   }
 }
 
-/** The 401 reasons that mean wrong input, not a lost session. */
-const WRONG_INPUT: readonly string[] = [
-  Reason.WrongCredentials,
-  Reason.TotpRequired,
-];
+/** A request about to be sent, as middleware sees and edits it. */
+export interface Sent {
+  operation: Operation;
+  /** The operation's request: its path, query and body fields. */
+  params: object;
+  url: string;
+  headers: Headers;
+  body?: string;
+  signal?: AbortSignal;
+}
 
-/** How long before its `exp` a self-signed session is replaced, seconds. */
-const REFRESH = 60;
+/**
+ * What an `HttpClient` runs around each request: every `before` in the
+ * order `use` added them (to edit the headers, or refuse it by throwing),
+ * then the request, then every `after` in that order, each handed the
+ * response the one before returned (to inspect it, keep what it says, or
+ * replace it). `retry(sent)` sends `sent` (edited or not) through the whole
+ * chain again and resolves to its final response; a middleware that
+ * retries guards against its own loops. A call resolves only once every
+ * hook of every attempt has.
+ */
+export interface Middleware {
+  before?(sent: Sent): Promise<void> | void;
+  after?(
+    sent: Sent,
+    response: Response,
+    retry: (sent: Sent) => Promise<Response>,
+  ): Promise<Response | void> | void;
+}
 
-/** `HashinboxClient`'s options. */
+/** `HttpClient`'s options. */
 export interface ClientOptions {
-  /** The session to send (a JWT from a login, or from a backend). */
-  session?: Session;
-  /**
-   * A key: the client signs its own sessions with it (its secret is never
-   * sent), anew within 60 s of their expiry or on a 401 `session_expired`.
-   */
-  secret?: Secret;
-  /** What a `secret`'s sessions hold; the key's own scopes (read once) by default. */
-  scopes?: Scopes | Packed | string;
-  /** A `secret`'s sessions' life, seconds: 600 by default, at most 86400. */
-  ttl?: number;
   fetch?: typeof fetch;
   /** Milliseconds a call may take (a stream: until it answers); none by default. */
   timeout?: number;
+  /** Headers sent with every request. */
+  headers?: HeadersInit;
   /** A stream's wait after a failed connect: 500 ms doubling up to 8 s by default. */
   backoff?: Backoff;
-  /** Called with each new session (a login, a self-signed one), and `undefined` once it is dropped. */
-  onSession?: (session: Session | undefined) => void;
-  /** Called when the server refuses the session sent (a 401 other than wrong input). */
-  onUnauthorized?: (error: ApiError) => void;
-  /** Refuse locally (the server's `missing_scope` `ApiError`, unsent) a call the session's scopes do not cover. */
-  checkScopes?: boolean;
-}
-
-/** What `login` sends. */
-export interface Login {
-  email: string;
-  password?: string;
-  /** The recovery passphrase, in place of `password`. */
-  passphrase?: string;
-  /** The two-factor code, once the server asks (`totp_required`). */
-  totp?: string;
 }
 
 /**
  * The hashinbox API over `fetch`: a `Client` and a `Streamer` for every
- * generated operation, with the session it sends.
+ * generated operation. Sessions are middleware (`use`): see `session`, `totp`, `token`.
  */
-export class HashinboxClient implements Client, Streamer {
+export class HttpClient implements Client, Streamer {
   readonly baseUrl: string;
-  #session: Session | undefined;
-  #secret: Secret | undefined;
-  #scopes: Scopes | undefined;
-  #signing: Promise<Session> | undefined;
-  #options: ClientOptions;
+  readonly #options: ClientOptions;
+  readonly #middleware: Middleware[] = [];
 
   constructor(baseUrl = "", options: ClientOptions = {}) {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
     this.#options = options;
-    this.#session = options.session;
-    this.#secret = options.secret;
-    const scopes = options.scopes;
-    this.#scopes =
-      scopes === undefined || scopes instanceof Scopes
-        ? scopes
-        : Scopes.parse(scopes);
   }
 
-  /** The session sent; setting it calls `onSession`. */
-  get session(): Session | undefined {
-    return this.#session;
-  }
-
-  set session(session: Session | undefined) {
-    this.#session = session;
-    this.#options.onSession?.(session);
+  /** Adds `middleware` after those added before. */
+  use(middleware: Middleware): this {
+    this.#middleware.push(middleware);
+    return this;
   }
 
   async send<T>(
@@ -467,27 +534,22 @@ export class HashinboxClient implements Client, Streamer {
     request: object,
     signal?: AbortSignal,
   ): Promise<T> {
-    const { response, done } = await this.#exchange(operation, request, signal);
+    const timer = this.#timer(signal);
     try {
-      const text = await response.text();
+      const sent = this.#prepare(operation, request, timer.signal);
+      const text = await (await this.#exchange(sent)).text();
       return (text === "" ? undefined : JSON.parse(text)) as T;
+    } catch (error) {
+      throw ApiError.wrap(error);
     } finally {
-      done();
+      timer.done();
     }
-  }
-
-  open<E>(
-    operation: Operation,
-    request: object,
-    signal?: AbortSignal,
-  ): EventStream<E> {
-    return this.stream<E>(operation, request, signal);
   }
 
   /**
    * `operation`'s server-sent events, raw or typed by `operation.events`,
    * window after window (see `EventStream`) until `stop()`, `signal`, or
-   * the stream's end.
+   * the stream's end; each connect runs the middleware.
    */
   stream<E = RawEvent>(
     operation: Operation,
@@ -499,194 +561,99 @@ export class HashinboxClient implements Client, Streamer {
       stopped: AbortSignal,
     ) => {
       const from = cursor === undefined ? request : { ...request, cursor };
-      const { response, done } = await this.#exchange(
-        operation,
-        from,
-        stopped,
-        "text/event-stream",
-      );
-      done();
-      return response.body;
+      const timer = this.#timer(stopped);
+      try {
+        const sent = this.#prepare(operation, from, timer.signal);
+        sent.headers.set("Accept", "text/event-stream");
+        return (await this.#exchange(sent)).body;
+      } catch (error) {
+        throw ApiError.wrap(error);
+      } finally {
+        timer.done();
+      }
     };
     const backoff = this.#options.backoff ?? BACKOFF;
     return new Reconnecting<E>(operation, connect, backoff, signal);
   }
 
-  /**
-   * Logs in (no `Authorization` sent): the session kept and handed to
-   * `onSession`. A wrong email, password, passphrase or code throws an
-   * `ApiError` with reason `wrong_credentials`; a missing code,
-   * `totp_required` (ask it, call again with `totp`).
-   */
-  async login(
-    login: Login,
-    signal?: AbortSignal,
-  ): Promise<models.IssuedSession> {
-    const issued = await sessionCreate(
-      {
-        send: <T>(op: Operation, request: object, sig?: AbortSignal) =>
-          this.#anonymous<T>(op, request, sig),
-      },
-      { body: login },
-      signal,
-    );
-    this.session = Session.parse(issued.token);
-    return issued;
-  }
-
-  /**
-   * Forgets the session; with `all`, first has the server refuse every
-   * session its issuer issued (its error then thrown).
-   */
-  async logout({ all = false } = {}, signal?: AbortSignal): Promise<void> {
-    try {
-      await sessionDelete(this, { all }, signal);
-    } catch (error) {
-      if (all) throw error;
-    } finally {
-      this.session = undefined;
-    }
-  }
-
-  /** `operation` sent with no `Authorization`, its 2xx body decoded. */
-  async #anonymous<T>(
-    operation: Operation,
-    request: object,
-    signal?: AbortSignal,
-  ): Promise<T> {
-    const { response, done } = await this.#exchange(
-      operation,
-      request,
-      signal,
-      undefined,
-      true,
-    );
-    try {
-      return (await response.json()) as T;
-    } finally {
-      done();
-    }
-  }
-
-  /**
-   * `operation` sent with the session (signed anew once on a
-   * `session_expired` when a `secret` signs them): the 2xx response, else
-   * its `ApiError` thrown.
-   */
-  async #exchange(
-    operation: Operation,
-    request: object,
-    signal: AbortSignal | undefined,
-    accept = "application/json",
-    anonymous = false,
-  ): Promise<{ response: Response; done: () => void }> {
-    for (let attempt = 0; ; attempt++) {
-      const session = anonymous ? undefined : await this.#current();
-      const missing =
-        session && this.#options.checkScopes !== false
-          ? scopes(operation, request).find(
-              (scope) => !session.scopes.covers(scope),
-            )
-          : undefined;
-      if (missing !== undefined) throw missingScope(operation.id, missing);
-      const sent = await this.#fetch(
-        operation,
-        request,
-        signal,
-        accept,
-        session,
-      );
-      if (sent.response.ok) return sent;
-      const text = await sent.response.text().finally(sent.done);
-      const error = ApiError.from(new Answer(sent.response.status, text));
-      const expired =
-        error.status === 401 && error.reason === Reason.SessionExpired;
-      if (expired && this.#secret && attempt === 0) {
-        this.#session = undefined;
-        continue;
-      }
-      const wrongInput = WRONG_INPUT.includes(error.reason ?? "");
-      if (error.status === 401 && session && !wrongInput)
-        this.#options.onUnauthorized?.(error);
-      throw error;
-    }
-  }
-
-  /** One request: its response once it answers, `done` ending its timeout. */
-  async #fetch(
-    operation: Operation,
-    request: object,
-    signal: AbortSignal | undefined,
-    accept: string,
-    session: Session | undefined,
-  ): Promise<{ response: Response; done: () => void }> {
+  /** `operation` for `request` as a request, middleware not run yet. */
+  #prepare(operation: Operation, request: object, signal?: AbortSignal): Sent {
     const pairs = query(operation, request);
     const search = pairs.length
       ? `?${new URLSearchParams(pairs).toString()}`
       : "";
-    const url = `${this.baseUrl}${path(operation, request)}${search}`;
-    const headers = new Headers({ Accept: accept });
+    const headers = new Headers(this.#options.headers);
+    headers.set("Accept", "application/json");
     const json = body(request);
     if (json !== undefined) headers.set("Content-Type", "application/json");
-    if (session) headers.set("Authorization", `Bearer ${session.token}`);
-    const timeout = new AbortController();
-    const timer =
-      this.#options.timeout === undefined
-        ? undefined
-        : setTimeout(
-            () => timeout.abort(new DOMException("timed out", "TimeoutError")),
-            this.#options.timeout,
-          );
-    const done = () => clearTimeout(timer);
-    const signals = signal ? [signal, timeout.signal] : [timeout.signal];
+    return {
+      operation,
+      params: request,
+      url: `${this.baseUrl}${path(operation, request)}${search}`,
+      headers,
+      ...(json === undefined ? {} : { body: json }),
+      ...(signal === undefined ? {} : { signal }),
+    };
+  }
+
+  /**
+   * `sent` through the middleware: the 2xx response, else its `ApiError`
+   * thrown (what `fetch` throws too).
+   */
+  async #exchange(sent: Sent): Promise<Response> {
+    const attempts: Promise<Response>[] = [];
+    const retry = (again: Sent) => {
+      const attempt = this.#attempt(again, retry);
+      attempts.push(attempt);
+      return attempt;
+    };
+    const response = await this.#attempt(sent, retry);
+    // Each retry, those started while waiting too.
+    for (const attempt of attempts) await attempt.catch(() => undefined);
+    if (!response.ok) throw await ApiError.fromResponse(response);
+    return response;
+  }
+
+  /** One attempt of `sent`: every `before`, the request, every `after`. */
+  async #attempt(
+    sent: Sent,
+    retry: (sent: Sent) => Promise<Response>,
+  ): Promise<Response> {
+    for (const middleware of this.#middleware) await middleware.before?.(sent);
+    let response: Response;
     try {
-      const response = await (this.#options.fetch ?? fetch)(url, {
-        method: operation.method,
-        headers,
-        body: json ?? null,
-        signal: AbortSignal.any(signals),
+      response = await (this.#options.fetch ?? fetch)(sent.url, {
+        method: sent.operation.method,
+        headers: sent.headers,
+        body: sent.body ?? null,
+        signal: sent.signal ?? null,
       });
-      return { response, done };
     } catch (error) {
-      done();
-      throw error;
+      throw ApiError.wrap(error, fetchKind(error));
     }
+    for (const middleware of this.#middleware)
+      response = (await middleware.after?.(sent, response, retry)) ?? response;
+    return response;
   }
 
-  /** The session to send: the one kept, or one the `secret` signs when it lapses within a minute. */
-  async #current(): Promise<Session | undefined> {
-    const kept = this.#session;
-    const secret = this.#secret;
-    if (!secret) return kept;
-    if (kept && kept.expiresAt - Date.now() / 1000 > REFRESH) return kept;
-    this.#signing ??= this.#sign(secret).finally(
-      () => (this.#signing = undefined),
+  /** `signal` with the timeout; `done` ends the timeout. */
+  #timer(signal: AbortSignal | undefined): {
+    signal: AbortSignal | undefined;
+    done: () => void;
+  } {
+    const timeout = this.#options.timeout;
+    if (timeout === undefined) return { signal, done: () => undefined };
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(new DOMException("timed out", "TimeoutError")),
+      timeout,
     );
-    return this.#signing;
-  }
-
-  /** A new session of `secret`: `scopes`, or the key's own, read with a scopeless session. */
-  async #sign(secret: Secret): Promise<Session> {
-    if (!this.#scopes) {
-      const probe = await secret.issue({ scopes: "", ttl: REFRESH });
-      const { response, done } = await this.#fetch(
-        sessionGetOperation,
-        {},
-        undefined,
-        "application/json",
-        probe,
-      );
-      const text = await response.text().finally(done);
-      if (!response.ok) throw ApiError.from(new Answer(response.status, text));
-      const read = JSON.parse(text) as models.SessionRead;
-      this.#scopes = Scopes.parse(read.key?.scopes ?? {});
-    }
-    const session = await secret.issue({
-      scopes: this.#scopes,
-      ttl: this.#options.ttl ?? 600,
-    });
-    this.session = session;
-    return session;
+    return {
+      signal: signal
+        ? AbortSignal.any([signal, controller.signal])
+        : controller.signal,
+      done: () => clearTimeout(timer),
+    };
   }
 }
 

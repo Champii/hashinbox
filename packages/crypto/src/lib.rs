@@ -6,7 +6,6 @@ pub mod base58;
 mod curve;
 mod digest;
 mod ed25519;
-mod error;
 pub mod mnemonic;
 pub mod password;
 mod random;
@@ -18,7 +17,7 @@ pub mod totp;
 pub use curve::Curve;
 pub use digest::{crc32, sha256};
 pub use ed25519::Ed25519;
-pub use error::{Error, ErrorKind};
+use error::Error;
 pub use random::random;
 pub use secp256k1_ecdsa::Secp256k1Ecdsa;
 pub use secp256k1_schnorr::Secp256k1Schnorr;
@@ -30,7 +29,7 @@ pub trait PrivateKey: Sized {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Random`] when the operating system random source is
+    /// An internal error when the operating system random source is
     /// unavailable.
     fn generate() -> Result<Self, Error>;
 
@@ -38,7 +37,7 @@ pub trait PrivateKey: Sized {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::InvalidKey`] for another length or an invalid scalar.
+    /// An invalid argument for another length or an invalid scalar.
     fn from_bytes(bytes: &[u8]) -> Result<Self, Error>;
 
     /// The 32 secret bytes [`Self::from_bytes`] imports.
@@ -50,7 +49,7 @@ pub trait PrivateKey: Sized {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Signing`] for a wrong digest length or a failed primitive.
+    /// An internal error for a wrong digest length or a failed primitive.
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, Error>;
 }
 
@@ -68,9 +67,5 @@ fn random_bytes() -> Result<zeroize::Zeroizing<[u8; KEY_LENGTH]>, Error> {
 fn digest(message: &[u8]) -> Result<[u8; 32], Error> {
     message
         .try_into()
-        .map_err(|_| Error::new(ErrorKind::Signing, "secp256k1 signs a 32-byte digest"))
-}
-
-fn invalid_key() -> Error {
-    Error::new(ErrorKind::InvalidKey, "secret key must be 32 valid bytes")
+        .map_err(|_| Error::internal("secp256k1 signs a 32-byte digest").with_reason("signing"))
 }

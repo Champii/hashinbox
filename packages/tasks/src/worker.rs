@@ -54,6 +54,13 @@ impl Ack {
     }
 }
 
+/// A failure to try again, saying what failed and why: `?` in a worker.
+impl From<error::Error> for Ack {
+    fn from(error: error::Error) -> Self {
+        Self::Retry(format!("{error:#}"))
+    }
+}
+
 /// How retries go: at most `attempts` executions, a retry after attempt `n`
 /// waiting `backoff × n`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

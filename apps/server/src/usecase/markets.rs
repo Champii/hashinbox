@@ -1,30 +1,21 @@
 //! The markets over the `market` and `market_candle_1h` models: each one
 //! with its last quote, turning its feed on or off, its hourly candles of
-//! an asset, and each asset's latest price.
+//! an asset.
 
-use std::collections::{BTreeMap, BTreeSet};
-
-use base::Decimal;
 use dsql::Conn;
 
+use error::Error;
+
 use crate::{
-    error::Error,
     models::{
-        market::{self, Market},
-        market_candle_1h::{self, MarketCandles1h, MarketCandles1hExchangeAssetMapCached},
+        market::{self, Quoted},
+        market_candle_1h::{self, MarketCandles1h},
     },
     usecase::now,
 };
 
 /// How far back candles are read, Unix seconds.
 const WEEK_S: i64 = 7 * 24 * 60 * 60;
-
-/// A market and when it last answered.
-pub(crate) struct Quoted {
-    pub(crate) market: Market,
-    /// Unix ms; `None`: no candle kept.
-    pub(crate) last_at: Option<i64>,
-}
 
 /// Every market, by name, each with its last quote.
 ///
@@ -39,21 +30,9 @@ pub(crate) async fn list(conn: &mut Conn) -> Result<Vec<Quoted>, Error> {
             let last_at = market_candle_1h::db::find_last_at(tx, &market.name).await?;
             quoted.push(Quoted { market, last_at });
         }
-        anyhow::Ok(quoted)
+        Ok::<_, error::Error>(quoted)
     });
-    Ok(quoted.await?)
-}
-
-/// Each asset's latest USD price in `candles`, by ticker
-/// ([`MarketCandles1h::close`]).
-pub(crate) fn prices(candles: &MarketCandles1hExchangeAssetMapCached) -> BTreeMap<String, Decimal> {
-    let candles = candles.collection();
-    let tickers: BTreeSet<&str> = candles.iter().map(|candle| candle.asset.as_str()).collect();
-    let prices = tickers.into_iter().filter_map(|ticker| {
-        let usd = candles.close(ticker)?;
-        Some((ticker.to_owned(), usd))
-    });
-    prices.collect()
+    quoted.await
 }
 
 /// Turns market `name`'s feed on (`feed`) or off; the market job reads it
@@ -65,7 +44,7 @@ pub(crate) fn prices(candles: &MarketCandles1hExchangeAssetMapCached) -> BTreeMa
 pub(crate) async fn set_feed(conn: &mut Conn, name: &str, feed: bool) -> Result<Quoted, Error> {
     let quoted = dsql::begin(conn, async |tx| {
         if market::db::set_feed(tx, name, feed, now()).await? == 0 {
-            return anyhow::Ok(None);
+            return Ok::<_, error::Error>(None);
         }
         let market = market::db::find(tx, name).await?;
         let last_at = market_candle_1h::db::find_last_at(tx, name).await?;
@@ -92,7 +71,7 @@ pub(crate) async fn candles(
     let from = after.unwrap_or(0).max(now() / 1000 - WEEK_S);
     let candles = dsql::read(conn, async |tx| {
         if market::db::find(tx, name).await?.is_none() {
-            return anyhow::Ok(None);
+            return Ok::<_, error::Error>(None);
         }
         let candles = market_candle_1h::db::find_of_market(tx, name, asset, from).await?;
         Ok(Some(candles))

@@ -7,7 +7,7 @@ use argon2::{
     Argon2, PasswordHash, PasswordHasher as _, PasswordVerifier as _, password_hash::SaltString,
 };
 
-use crate::{Error, ErrorKind, random};
+use crate::{Error, random};
 
 /// A hash of no one's password: what a login checks when no account has
 /// the name given, so a wrong name costs the same time as a wrong
@@ -19,10 +19,10 @@ pub static DECOY: LazyLock<String> =
 ///
 /// # Errors
 ///
-/// [`ErrorKind::Random`] when the OS gives no random bytes;
-/// [`ErrorKind::Hashing`] when argon2 refuses.
+/// An internal error when the OS gives no random bytes;
+/// An internal error when argon2 refuses.
 pub fn hash(password: &str) -> Result<String, Error> {
-    let refused = |_| Error::new(ErrorKind::Hashing, "argon2 refused the password");
+    let refused = |_| Error::internal("argon2 refused the password").with_reason("hashing");
     let salt = SaltString::encode_b64(&random::<16>()?).map_err(refused)?;
     let hash = Argon2::default()
         .hash_password(password.as_bytes(), &salt)

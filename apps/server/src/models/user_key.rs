@@ -29,7 +29,7 @@ const RANDOM_BYTES: usize = 32;
 /// # Errors
 ///
 /// When the OS gives no random bytes.
-pub(crate) fn new_id() -> anyhow::Result<String> {
+pub(crate) fn new_id() -> error::Result<String> {
     Ok(format!("{ID_PREFIX}{}", base58::encode(&random::<16>()?)))
 }
 
@@ -44,7 +44,7 @@ impl KeySecret {
     /// # Errors
     ///
     /// When the OS gives no random bytes.
-    pub(crate) fn generate() -> anyhow::Result<Self> {
+    pub(crate) fn generate() -> error::Result<Self> {
         let mut bytes = random::<RANDOM_BYTES>()?.to_vec();
         bytes.extend(crc32(&bytes).to_be_bytes());
         Ok(Self(format!("{SECRET_PREFIX}{}", base58::encode(&bytes))))
@@ -130,7 +130,7 @@ impl UserKey {
         expires_at: Option<i64>,
         secret: &KeySecret,
         now: i64,
-    ) -> anyhow::Result<Self> {
+    ) -> error::Result<Self> {
         Ok(Self {
             id: new_id()?,
             user_id,

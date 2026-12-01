@@ -79,7 +79,7 @@ impl Candles {
     /// # Errors
     ///
     /// When no connection is lent, or the read or the write fails.
-    pub(crate) async fn tick(&self, now: u64) -> anyhow::Result<()> {
+    pub(crate) async fn tick(&self, now: u64) -> error::Result<()> {
         let start = int(now / 1000 / 3600 * 3600)?;
         let empty = self.candles.is_empty();
         let mut conn = self.db.conn().await?;
@@ -90,7 +90,7 @@ impl Candles {
                 true => Some(market_candle_1h::db::find_of_hour(tx, start).await?),
                 false => None,
             };
-            anyhow::Ok((assets, feeds, kept))
+            Ok::<_, error::Error>((assets, feeds, kept))
         })
         .await?;
         drop(conn);
@@ -181,7 +181,7 @@ impl Worker for Candles {
     async fn run(&self, _cx: Context<'_, (), ()>) -> Ack {
         match self.tick(tasks::now()).await {
             Ok(()) => Ack::Again(tasks::now().saturating_add(millis(PERIOD)), None),
-            Err(error) => Ack::Retry(format!("{error:#}")),
+            Err(error) => Ack::from(error),
         }
     }
 

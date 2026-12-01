@@ -62,6 +62,13 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
+/// Text that is not a scope: invalid argument.
+impl error::Classify for ParseError {
+    fn kind(&self) -> error::Kind {
+        error::Kind::InvalidArgument
+    }
+}
+
 /// A request refused: the scope it needed and was not granted
 /// ([`require!`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,6 +101,26 @@ impl fmt::Display for Denied {
 
 impl std::error::Error for Denied {}
 
+/// Permission denied, reason `missing_scope`, metadata `scope` the scope it
+/// needed.
+impl error::Classify for Denied {
+    fn kind(&self) -> error::Kind {
+        error::Kind::PermissionDenied
+    }
+
+    fn reason(&self) -> Option<&'static str> {
+        Some("missing_scope")
+    }
+
+    fn details(&self) -> error::Details {
+        let mut details = error::Details::default();
+        details
+            .metadata
+            .insert("scope".to_owned(), self.needed.clone());
+        details
+    }
+}
+
 /// `id` escaped as a scope writes it between `[` and `]`: what
 /// [`require!`] puts in a template's `{name}`.
 #[doc(hidden)]
@@ -111,10 +138,26 @@ pub fn __escape_id(id: &str) -> String {
 #[doc(hidden)]
 pub fn __require(granted: &Scopes, text: String) -> Result<(), Denied> {
     let Ok(needed) = text.parse::<Scope>() else {
-        return Err(Denied { needed: text });
+        error::bail!(Denied { needed: text });
     };
-    if granted.covers(&needed) {
-        return Ok(());
+    error::ensure!(granted.covers(&needed), Denied::new(needed));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Denied, Scope};
+
+    #[test]
+    fn a_denied_scope_is_permission_denied_with_missing_scope_and_the_scope() {
+        let needed: Scope = "com.hashinbox.wallets:read".parse().unwrap();
+        let error = error::Error::from(Denied::new(needed));
+        assert_eq!(error.kind, error::Kind::PermissionDenied);
+        assert_eq!(error.reason.as_deref(), Some("missing_scope"));
+        assert_eq!(
+            error.details.metadata["scope"],
+            "com.hashinbox.wallets:read"
+        );
+        assert!(error.find::<Denied>().is_some());
     }
-    Err(Denied::new(needed))
 }

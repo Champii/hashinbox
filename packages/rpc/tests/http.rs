@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rpc::{Answer, Batch, Call, Client, Endpoint, Error, ErrorKind, Failure, Node, RawJson};
+use rpc::{Answer, Batch, Call, Client, Endpoint, Error, Failure, Node, RawJson};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -130,10 +130,10 @@ fn raw(text: &str) -> RawJson {
     RawJson::new(text.as_bytes().to_vec()).unwrap()
 }
 
-fn kind(outcome: Result<impl std::fmt::Debug, Error>) -> (ErrorKind, bool) {
+/// The failure's label ([`Error::label`]) and whether it is retryable.
+fn kind(outcome: Result<impl std::fmt::Debug, Error>) -> (String, bool) {
     let error = outcome.unwrap_err();
-    let kind = error.kind().expect("a transport error");
-    (kind, error.is_retryable())
+    (error.label(), error.is_retryable())
 }
 
 /// The error object `outcome` failed with.
@@ -293,7 +293,7 @@ async fn http_status_maps_to_kind_and_retryability() {
         let outcome = call(&format!("{url}/{status}")).await;
         assert_eq!(
             kind(outcome),
-            (ErrorKind::HttpStatus(status), retryable),
+            (format!("http_{status}"), retryable),
             "{status}"
         );
     }
@@ -309,7 +309,7 @@ async fn status_500_with_json_rpc_body_is_http_status() {
         )
     })
     .await;
-    assert_eq!(kind(call(&url).await), (ErrorKind::HttpStatus(500), false));
+    assert_eq!(kind(call(&url).await), ("http_500".to_owned(), false));
 }
 
 #[tokio::test]
@@ -324,7 +324,11 @@ async fn malformed_bodies_are_invalid_response() {
     .await;
     for case in ["invalid", "truncated", "empty", "wrong-id", "no-result"] {
         let outcome = call(&format!("{url}/{case}")).await;
-        assert_eq!(kind(outcome), (ErrorKind::InvalidResponse, false), "{case}");
+        assert_eq!(
+            kind(outcome),
+            ("invalid_response".to_owned(), false),
+            "{case}"
+        );
     }
 }
 
@@ -338,13 +342,19 @@ async fn batch_with_unknown_id_is_invalid_response() {
         ]))
     })
     .await;
-    assert_eq!(kind(batch(&url).await), (ErrorKind::InvalidResponse, false));
+    assert_eq!(
+        kind(batch(&url).await),
+        ("invalid_response".to_owned(), false)
+    );
 }
 
 #[tokio::test]
 async fn short_batch_is_invalid_response() {
     let (url, _) = node(|seen| ok(&json!([result(&items(seen)[0]["id"], json!(1))]))).await;
-    assert_eq!(kind(batch(&url).await), (ErrorKind::InvalidResponse, false));
+    assert_eq!(
+        kind(batch(&url).await),
+        ("invalid_response".to_owned(), false)
+    );
 }
 
 #[tokio::test]
@@ -354,7 +364,10 @@ async fn duplicate_batch_id_is_invalid_response() {
         ok(&json!([result(id, json!(1)), result(id, json!(2))]))
     })
     .await;
-    assert_eq!(kind(batch(&url).await), (ErrorKind::InvalidResponse, false));
+    assert_eq!(
+        kind(batch(&url).await),
+        ("invalid_response".to_owned(), false)
+    );
 }
 
 #[tokio::test]
@@ -363,7 +376,7 @@ async fn rpc_timeout_ms_is_applied_and_never_sent() {
     let http = connect(&format!("{url}/?key=K&rpc.timeout_ms=100"));
     let start = Instant::now();
     let outcome = http.request(rpc::Request::new("ping", json!([]))).await;
-    assert_eq!(kind(outcome), (ErrorKind::Timeout, true));
+    assert_eq!(kind(outcome), ("timeout".to_owned(), true));
     assert!(start.elapsed() < Duration::from_millis(500));
     let head = &seen.lock().unwrap()[0].head;
     assert!(head.starts_with("post /?key=k http/1.1"), "{head}");
@@ -375,12 +388,15 @@ async fn a_request_or_batch_times_out_at_its_own_limit() {
     let http = connect(&url);
     let start = Instant::now();
     let short = rpc::Request::new("ping", json!([])).with_timeout(Duration::from_millis(100));
-    assert_eq!(kind(http.request(short).await), (ErrorKind::Timeout, true));
+    assert_eq!(
+        kind(http.request(short).await),
+        ("timeout".to_owned(), true)
+    );
     let calls = vec![Call::new("ping", json!([]))];
     let short = Batch::new(calls)
         .unwrap()
         .with_timeout(Duration::from_millis(100));
-    assert_eq!(kind(http.batch(short).await), (ErrorKind::Timeout, true));
+    assert_eq!(kind(http.batch(short).await), ("timeout".to_owned(), true));
     assert!(
         start.elapsed() < Duration::from_secs(1),
         "not the node's 15 s"
@@ -399,7 +415,7 @@ async fn refused_connection_is_unavailable() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
-    assert_eq!(kind(call(&url).await), (ErrorKind::Unavailable, true));
+    assert_eq!(kind(call(&url).await), ("connect".to_owned(), true));
 }
 
 #[tokio::test]
@@ -413,7 +429,7 @@ async fn connection_cut_mid_response_is_unavailable() {
     .await;
     for case in ["reset", "closed"] {
         let outcome = call(&format!("{url}/{case}")).await;
-        assert_eq!(kind(outcome), (ErrorKind::Unavailable, true), "{case}");
+        assert_eq!(kind(outcome), ("connect".to_owned(), true), "{case}");
     }
 }
 
@@ -422,7 +438,7 @@ async fn oversized_response_is_too_large() {
     let (url, _) = node(|seen| ok(&result(&seen.body["id"], json!("x".repeat(1000))))).await;
     let http = connect(&format!("{url}/?rpc.max_response_bytes=256"));
     let outcome = http.request(rpc::Request::new("ping", json!([]))).await;
-    assert_eq!(kind(outcome), (ErrorKind::ResponseTooLarge, false));
+    assert_eq!(kind(outcome), ("too_large".to_owned(), false));
 }
 
 #[tokio::test]
@@ -432,7 +448,7 @@ async fn oversized_request_is_invalid_request() {
     let outcome = http
         .request(rpc::Request::new("ping", json!(["x".repeat(1000)])))
         .await;
-    assert_eq!(kind(outcome), (ErrorKind::InvalidRequest, false));
+    assert_eq!(kind(outcome), ("invalid_request".to_owned(), false));
     assert!(seen.lock().unwrap().is_empty());
 }
 
@@ -518,7 +534,7 @@ async fn a_failing_request_fails_the_split_batch() {
     })
     .await;
     let outcome = batch_of(&(url + "/?rpc.max_batch=2"), 4).await;
-    assert_eq!(kind(outcome), (ErrorKind::HttpStatus(429), true));
+    assert_eq!(kind(outcome), ("http_429".to_owned(), true));
 }
 
 #[tokio::test]
@@ -608,7 +624,7 @@ fn rpc_settings_are_read_and_checked() {
         "http://node.invalid/?rpc.rps=inf",
     ] {
         let error = Endpoint::new(bad).validate().unwrap_err();
-        assert_eq!(error.kind(), Some(ErrorKind::InvalidConfiguration), "{bad}");
+        assert!(matches!(error, Error::InvalidConfiguration(_)), "{bad}");
     }
     let endpoint = Endpoint::new(
         "http://node.invalid/?rpc.timeout_ms=20000&rpc.max_request_bytes=1&rpc.max_response_bytes=2&rpc.max_batch=3&rpc.rps=3.5",
@@ -635,13 +651,16 @@ fn rpc_settings_are_read_and_checked() {
         Some(3.0)
     );
     let rpc = url.params.namespace("rpc");
-    assert_eq!(rpc.get_int::<usize>("max_batch"), Ok(Some(3)));
-    assert_eq!(url.params.get_int::<usize>("rpc.max_batch"), Ok(Some(3)));
+    assert_eq!(rpc.get_int::<usize>("max_batch").ok(), Some(Some(3)));
+    assert_eq!(
+        url.params.get_int::<usize>("rpc.max_batch").ok(),
+        Some(Some(3))
+    );
     assert_eq!(rpc.get("absent"), None);
     let plain = Endpoint::new("http://node.invalid/").parse().unwrap();
     assert_eq!(
-        rpc::HttpParams::try_from(&plain),
-        Ok(rpc::HttpParams::default())
+        rpc::HttpParams::try_from(&plain).ok(),
+        Some(rpc::HttpParams::default())
     );
     assert_eq!(rpc::ThrottleParams::try_from(&plain).unwrap().rps, None);
 }

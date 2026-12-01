@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use anyhow::ensure;
 use base::{Asset, Decimal, FeeRateProvider, InputStore};
 use bitcoin::Script;
 
@@ -42,11 +41,13 @@ impl base::FeeEstimator for Estimator {
     fn estimate<'a>(
         &'a self,
         spends: &'a base::Spends,
-    ) -> base::Future<'a, anyhow::Result<Decimal>> {
+    ) -> base::Future<'a, error::Result<Decimal>> {
         Box::pin(async move {
             let native = Asset::native(self.network.clone());
-            ensure!(
+            error::ensure!(
                 spends.iter().all(|spend| spend.asset == native),
+                Unimplemented,
+                reason = "unsupported_asset",
                 "a Bitcoin estimate prices BTC only"
             );
             let addresses: Vec<base::Address> =
@@ -61,7 +62,7 @@ impl base::FeeEstimator for Estimator {
                     crate::Address::parse(&coin.address.value, self.rpc.network())
                         .map(|address| address.script_pubkey())
                 })
-                .collect::<anyhow::Result<Vec<_>>>()?;
+                .collect::<error::Result<Vec<_>>>()?;
             let output = Script::from_bytes(&WIDEST_OUTPUT);
             let rate = FeeRate::from(self.rates.rate().await?).max(self.floor);
             Ok(Decimal::from(

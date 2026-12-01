@@ -52,7 +52,7 @@ pub struct Stats {
 
 impl Stats {
     /// Counts `error` in `failures`; it is the last `error`.
-    fn fail(&mut self, error: &anyhow::Error) {
+    fn fail(&mut self, error: &error::Error) {
         self.failures += 1;
         self.error = Some(format!("{error:#}"));
     }
@@ -83,7 +83,7 @@ pub trait Indexes: Send + Sync {
         &'a self,
         from: u64,
         through: Option<u64>,
-    ) -> Future<'a, anyhow::Result<Option<u64>>>;
+    ) -> Future<'a, error::Result<Option<u64>>>;
 
     /// Closes the gaps of its items whose next block is below `line`, the
     /// chain's, `confirmed` its confirmed position ([`crate::Tips::confirmed`]).
@@ -91,7 +91,7 @@ pub trait Indexes: Send + Sync {
     /// # Errors
     ///
     /// When the chain or its store fails; the step goes on.
-    fn close<'a>(&'a self, line: u64, confirmed: u64) -> Future<'a, anyhow::Result<()>>;
+    fn close<'a>(&'a self, line: u64, confirmed: u64) -> Future<'a, error::Result<()>>;
 
     /// Moves its items stuck below `below`, behind a block the node no
     /// longer serves: an unstarted one starts at `start`, a started one is
@@ -100,7 +100,7 @@ pub trait Indexes: Send + Sync {
     /// # Errors
     ///
     /// When its store fails.
-    fn skip<'a>(&'a self, below: u64, start: u64) -> Future<'a, anyhow::Result<Skipped>>;
+    fn skip<'a>(&'a self, below: u64, start: u64) -> Future<'a, error::Result<Skipped>>;
 }
 
 /// Indexes one network: fetches blocks up to the produced tip and keeps them,
@@ -184,7 +184,7 @@ impl Indexer {
     /// When the chain or a store fails, the chain changes mid-fetch
     /// (retry), or the node no longer serves a block a started item or the
     /// network needs ([`NotServed`]); counted in [`Stats::failures`].
-    pub async fn next(&self) -> anyhow::Result<Next> {
+    pub async fn next(&self) -> error::Result<Next> {
         let (started, kept) = (Instant::now(), self.stats.get().blocks);
         let mut fetched = Fetched::default();
         let (next, tally) = rpc::Tally::of(self.step(&mut fetched)).await;
@@ -224,12 +224,12 @@ impl Indexer {
 
     /// [`Self::fetch`]; when the node no longer serves a block an item
     /// needs, [`Self::skip`] and, when every such item moved, fetch again.
-    async fn step(&self, fetched: &mut Fetched) -> anyhow::Result<Next> {
+    async fn step(&self, fetched: &mut Fetched) -> error::Result<Next> {
         match self.fetch(fetched).await {
-            Err(error) => match NotServed::find(&error) {
-                Some(gap) if self.skip(gap).await? => self.fetch(fetched).await,
+            Err(error) => error::on!(error, {
+                NotServed as gap if self.skip(*gap).await? => self.fetch(fetched).await,
                 _ => Err(error),
-            },
+            }),
             next => next,
         }
     }
@@ -245,7 +245,7 @@ impl Indexer {
     /// # Errors
     ///
     /// When the chain or a store fails.
-    async fn skip(&self, gap: NotServed) -> anyhow::Result<bool> {
+    async fn skip(&self, gap: NotServed) -> error::Result<bool> {
         let mut needs = false;
         for part in &self.parts {
             needs |= part
@@ -269,7 +269,7 @@ impl Indexer {
         Ok(skipped.moved && !skipped.stopped)
     }
 
-    async fn fetch(&self, fetched: &mut Fetched) -> anyhow::Result<Next> {
+    async fn fetch(&self, fetched: &mut Fetched) -> error::Result<Next> {
         let network = self.network();
         let last = self.blocks.find_last(network).await?;
         // The tip first: a network with nothing to index still shows it.
@@ -355,15 +355,17 @@ impl Indexer {
     /// checks the one below). With it, every leg kept below is final
     /// history. A node that no longer serves it ([`NotServed`], pruned
     /// history) counts as having it: it is far below the final tip.
-    async fn check(&self, line: u64, last: Option<&BlockHeader>) -> anyhow::Result<Option<Next>> {
+    async fn check(&self, line: u64, last: Option<&BlockHeader>) -> error::Result<Option<Next>> {
         let Some(last) = last.filter(|last| last.position < line) else {
             return Ok(None);
         };
         let span = tracing::info_span!("index.check", position = last.position);
         let gone = match self.chain.block(last.position).instrument(span).await {
             Ok(block) => block.is_none_or(|block| block.header != *last),
-            Err(error) if NotServed::find(&error).is_some() => false,
-            Err(error) => return Err(error),
+            Err(error) => error::on!(error, {
+                NotServed as _ => false,
+                _ => return Err(error),
+            }),
         };
         if !gone {
             return Ok(None);
@@ -373,7 +375,7 @@ impl Indexer {
 
     /// Deletes `last`, the last kept block, and above: the chain took it
     /// back.
-    async fn reorg(&self, last: &BlockHeader) -> anyhow::Result<Next> {
+    async fn reorg(&self, last: &BlockHeader) -> error::Result<Next> {
         self.blocks.delete(self.network(), last.position).await?;
         self.stats.get().reorgs += 1;
         tracing::info!(target: crate::events::INDEX_REORG, position = last.position);
@@ -389,10 +391,11 @@ impl Indexer {
 /// # Errors
 ///
 /// [`NotServed`] when not even the tip is served; a failed read.
-async fn first_served(chain: &dyn Chained, from: u64, tip: u64) -> anyhow::Result<u64> {
-    if tip <= from || !served(chain, tip).await? {
-        return Err(NotServed { position: tip }.into());
-    }
+async fn first_served(chain: &dyn Chained, from: u64, tip: u64) -> error::Result<u64> {
+    error::ensure!(
+        tip > from && served(chain, tip).await?,
+        NotServed { position: tip }
+    );
     // The block at `low` is not served; the one at `high` is.
     let (mut low, mut high) = (from, tip);
     while high - low > 1 {
@@ -407,12 +410,14 @@ async fn first_served(chain: &dyn Chained, from: u64, tip: u64) -> anyhow::Resul
 }
 
 /// Whether the node serves the block at `position` (a skipped one counts).
-async fn served(chain: &dyn Chained, position: u64) -> anyhow::Result<bool> {
+async fn served(chain: &dyn Chained, position: u64) -> error::Result<bool> {
     let span = tracing::info_span!("index.check", position);
     match chain.block(position).instrument(span).await {
         Ok(_) => Ok(true),
-        Err(error) if NotServed::find(&error).is_some() => Ok(false),
-        Err(error) => Err(error),
+        Err(error) => error::on!(error, {
+            NotServed as _ => Ok(false),
+            _ => Err(error),
+        }),
     }
 }
 
@@ -505,7 +510,10 @@ mod tests {
         watch(&chain, &memory, "b", 3).await;
         chain.prune(30);
         let error = indexer.next().await.unwrap_err();
-        assert_eq!(NotServed::find(&error), Some(NotServed { position: 3 }));
+        assert_eq!(
+            error.find::<NotServed>().copied(),
+            Some(NotServed { position: 3 })
+        );
         let (a, b) = (memory.wallet_index("a"), memory.wallet_index("b"));
         assert_eq!(a.progress.state, IndexState::NoData);
         assert_eq!(

@@ -1,6 +1,6 @@
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::{Error, ErrorKind};
+use crate::Error;
 
 /// An untyped JSON-RPC result retained until an adapter decodes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -9,9 +9,8 @@ pub struct RawJson(pub(crate) Vec<u8>);
 impl RawJson {
     /// Wraps bytes after checking they are one valid JSON value.
     pub fn new(bytes: Vec<u8>) -> std::result::Result<Self, Error> {
-        serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|_| {
-            Error::transport(ErrorKind::InvalidRequest, "raw JSON value is invalid")
-        })?;
+        serde_json::from_slice::<serde_json::Value>(&bytes)
+            .map_err(|_| Error::InvalidRequest("raw JSON value is invalid".into()))?;
         Ok(Self(bytes))
     }
 
@@ -20,24 +19,18 @@ impl RawJson {
     where
         T: Serialize + ?Sized,
     {
-        serde_json::to_vec(value).map(Self).map_err(|_| {
-            Error::transport(
-                ErrorKind::InvalidRequest,
-                "JSON-RPC value could not be serialized",
-            )
-        })
+        serde_json::to_vec(value)
+            .map(Self)
+            .map_err(|_| Error::InvalidRequest("JSON-RPC value could not be serialized".into()))
     }
 
-    /// Decodes into `T`; a mismatch is [`ErrorKind::InvalidResponse`].
+    /// Decodes into `T`; a mismatch is [`Error::InvalidResponse`].
     pub fn deserialize<T>(&self) -> std::result::Result<T, Error>
     where
         T: DeserializeOwned,
     {
         serde_json::from_slice(&self.0).map_err(|_| {
-            Error::transport(
-                ErrorKind::InvalidResponse,
-                "JSON-RPC result does not match the requested type",
-            )
+            Error::InvalidResponse("JSON-RPC result does not match the requested type".into())
         })
     }
 

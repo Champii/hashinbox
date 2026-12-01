@@ -6,9 +6,9 @@
 use std::{fmt, time::Duration};
 
 use ::rpc::{
-    Answer, Batch, BoxFuture, Client, Endpoint, Error, ErrorKind, Failure, HttpParams, RawJson,
-    Request, Url,
+    Answer, Batch, BoxFuture, Client, Endpoint, Error, Failure, HttpParams, RawJson, Request, Url,
 };
+use error::{bail, ensure};
 use serde_json::Value;
 
 /// The code of a node's refusal: JSON-RPC's generic server error.
@@ -60,7 +60,7 @@ impl Rest {
     ///
     /// # Errors
     ///
-    /// An invalid param ([`ErrorKind::InvalidConfiguration`]).
+    /// An invalid param ([`Error::InvalidConfiguration`]).
     pub fn new(url: &Url, endpoint: Endpoint) -> Result<Self, Error> {
         let params = HttpParams::try_from(url)?;
         let timeout = Duration::from_millis(params.timeout_ms);
@@ -69,10 +69,7 @@ impl Rest {
             .timeout(timeout)
             .build()
             .map_err(|_| {
-                transport(
-                    ErrorKind::InvalidConfiguration,
-                    "Tron HTTP client could not be built",
-                )
+                Error::InvalidConfiguration("Tron HTTP client could not be built".into())
             })?;
         let size = |bytes: u32| usize::try_from(bytes).unwrap_or(usize::MAX);
         Ok(Self {
@@ -91,24 +88,20 @@ impl Rest {
             .map_or(self.timeout, |t| t.min(self.timeout));
         let call = request.into_call();
         let Some(path) = path(&call.method) else {
-            return Err(transport(
-                ErrorKind::InvalidRequest,
-                format!("Tron HTTP API has no method `{}`", call.method),
-            ));
+            bail!(Error::InvalidRequest(format!(
+                "Tron HTTP API has no method `{}`",
+                call.method
+            )));
         };
-        if !call.params.is_object() {
-            return Err(transport(
-                ErrorKind::InvalidRequest,
-                "Tron HTTP API params must be an object",
-            ));
-        }
+        ensure!(
+            call.params.is_object(),
+            Error::InvalidRequest("Tron HTTP API params must be an object".into())
+        );
         let body = call.params.to_string().into_bytes();
-        if body.len() > self.max_request_bytes {
-            return Err(transport(
-                ErrorKind::InvalidRequest,
-                "Tron request exceeded its configured limit",
-            ));
-        }
+        ensure!(
+            body.len() <= self.max_request_bytes,
+            Error::InvalidRequest("Tron request exceeded its configured limit".into())
+        );
         let mut url = self.url.clone();
         url.set_path(&format!("{}{path}", url.path().trim_end_matches('/')));
         let mut response = self
@@ -121,21 +114,17 @@ impl Rest {
             .await
             .map_err(failed)?;
         let status = response.status();
-        if !status.is_success() {
-            return Err(transport(
-                ErrorKind::HttpStatus(status.as_u16()),
-                "Tron node rejected the request",
-            ));
-        }
+        ensure!(
+            status.is_success(),
+            Error::HttpStatus(status.as_u16(), "Tron node rejected the request".into())
+        );
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(failed)? {
             bytes.extend_from_slice(&chunk);
-            if bytes.len() > self.max_response_bytes {
-                return Err(transport(
-                    ErrorKind::ResponseTooLarge,
-                    "Tron response exceeded its configured limit",
-                ));
-            }
+            ensure!(
+                bytes.len() <= self.max_response_bytes,
+                Error::TooLarge("Tron response exceeded its configured limit".into())
+            );
         }
         answer(bytes)
     }
@@ -153,7 +142,7 @@ impl Rest {
             answers.push(match self.execute(request.with_timeout(timeout)).await {
                 Ok(raw) => Ok(raw),
                 Err(Error::Remote(failure)) if !failure.is_rate_limited() => Err(failure),
-                Err(error) => return Err(error),
+                Err(error) => bail!(error),
             });
         }
         Ok(answers)
@@ -176,12 +165,8 @@ impl Client for Rest {
 
 /// A body as the answer: JSON, unless the node refused ([`Rest`]).
 fn answer(bytes: Vec<u8>) -> Result<RawJson, Error> {
-    let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
-        transport(
-            ErrorKind::InvalidResponse,
-            "Tron node returned an invalid response",
-        )
-    })?;
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| Error::InvalidResponse("Tron node returned an invalid response".into()))?;
     let text = |key| value.get(key).and_then(Value::as_str).unwrap_or_default();
     let message = match (value.get("Error"), value.get("result")) {
         (Some(Value::String(error)), _) => error.clone(),
@@ -198,20 +183,10 @@ fn answer(bytes: Vec<u8>) -> Result<RawJson, Error> {
 /// What reqwest reports, as a transport [`Error`].
 fn failed(error: reqwest::Error) -> Error {
     if error.is_timeout() {
-        transport(ErrorKind::Timeout, "Tron request timed out")
+        Error::Timeout("Tron request timed out".into())
     } else if error.is_decode() || error.is_body() {
-        transport(
-            ErrorKind::InvalidResponse,
-            "Tron node returned an invalid response",
-        )
+        Error::InvalidResponse("Tron node returned an invalid response".into())
     } else {
-        transport(ErrorKind::Unavailable, "Tron node is unavailable")
-    }
-}
-
-fn transport(kind: ErrorKind, message: impl Into<String>) -> Error {
-    Error::Transport {
-        kind,
-        message: message.into(),
+        Error::Unreachable("Tron node is unavailable".into())
     }
 }

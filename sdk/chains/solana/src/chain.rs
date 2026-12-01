@@ -1,11 +1,11 @@
 //! [`Chain`]: Solana blocks as `base` blocks, confirmed `confirmations`
 //! slots below the tip.
 
-use anyhow::ensure;
 use base::{
     Addressed as _, Asset, Balances, Block, Blocks, Chained, Confirmed, Confirmer, Dated, Future,
     Holding, Line, Network, Networked, Tips, TransactionId,
 };
+use error::ensure;
 
 use crate::{Address, Client, Tokens};
 
@@ -56,7 +56,7 @@ impl Networked for Chain {
 }
 
 impl Chained for Chain {
-    fn tips(&self) -> Future<'_, anyhow::Result<Tips>> {
+    fn tips(&self) -> Future<'_, error::Result<Tips>> {
         Box::pin(self.rpc.tips())
     }
 
@@ -65,11 +65,11 @@ impl Chained for Chain {
     }
 
     /// `None` for a skipped slot.
-    fn block(&self, position: u64) -> Future<'_, anyhow::Result<Option<Block>>> {
+    fn block(&self, position: u64) -> Future<'_, error::Result<Option<Block>>> {
         Box::pin(async move { Ok(self.blocks(position, position).await?.first().cloned()) })
     }
 
-    fn blocks(&self, start: u64, end: u64) -> Future<'_, anyhow::Result<Blocks>> {
+    fn blocks(&self, start: u64, end: u64) -> Future<'_, error::Result<Blocks>> {
         Box::pin(self.rpc.blocks(start, end, &self.tokens))
     }
 
@@ -83,7 +83,7 @@ impl Chained for Chain {
 
 /// Finds blocks by time through header-only reads.
 impl Dated for Chain {
-    fn time(&self, position: u64) -> Future<'_, anyhow::Result<Option<u64>>> {
+    fn time(&self, position: u64) -> Future<'_, error::Result<Option<u64>>> {
         Box::pin(self.rpc.time(position))
     }
 }
@@ -97,11 +97,13 @@ impl Balances for Chain {
         address: &'a base::Address,
         asset: &'a Asset,
         at: u64,
-    ) -> Future<'a, anyhow::Result<Option<Holding>>> {
+    ) -> Future<'a, error::Result<Option<Holding>>> {
         Box::pin(async move {
             let owner = Address::parse(&address.value, self.rpc.network())?;
             ensure!(
                 owner.address() == address && asset.network == self.network,
+                InvalidArgument,
+                reason = "wrong_network",
                 "not an address or asset of this Solana network"
             );
             let mint = self.tokens.contract(asset)?;
@@ -119,10 +121,12 @@ impl Confirmer for Chain {
         &'a self,
         id: &'a TransactionId,
         at: u64,
-    ) -> Future<'a, anyhow::Result<Option<Confirmed>>> {
+    ) -> Future<'a, error::Result<Option<Confirmed>>> {
         Box::pin(async move {
             ensure!(
                 id.network == self.network,
+                InvalidArgument,
+                reason = "wrong_network",
                 "not a transaction of this Solana network"
             );
             let position = self.rpc.tips().await?.confirmed(self.confirmations);

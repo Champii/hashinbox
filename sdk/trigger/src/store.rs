@@ -13,13 +13,13 @@ use crate::selection::{Index, Selector};
 /// relative to), each with its balances at that position.
 pub trait Store: Send {
     /// The indexes `selector` picks.
-    fn select<'a>(&'a mut self, selector: &'a Selector) -> Future<'a, anyhow::Result<Vec<Index>>>;
+    fn select<'a>(&'a mut self, selector: &'a Selector) -> Future<'a, error::Result<Vec<Index>>>;
 
     /// Of `wanted`, the fully indexed ones; the rest are left out.
     fn find<'a>(
         &'a mut self,
         wanted: &'a [(Address, Asset)],
-    ) -> Future<'a, anyhow::Result<Vec<Index>>>;
+    ) -> Future<'a, error::Result<Vec<Index>>>;
 }
 
 /// A [`Store`] over another that answers each selector, and each set of
@@ -43,7 +43,7 @@ impl<'s> CachedStore<'s> {
 }
 
 impl Store for CachedStore<'_> {
-    fn select<'a>(&'a mut self, selector: &'a Selector) -> Future<'a, anyhow::Result<Vec<Index>>> {
+    fn select<'a>(&'a mut self, selector: &'a Selector) -> Future<'a, error::Result<Vec<Index>>> {
         Box::pin(async move {
             if let Some(found) = self.selected.get(selector) {
                 return Ok(found.clone());
@@ -57,7 +57,7 @@ impl Store for CachedStore<'_> {
     fn find<'a>(
         &'a mut self,
         wanted: &'a [(Address, Asset)],
-    ) -> Future<'a, anyhow::Result<Vec<Index>>> {
+    ) -> Future<'a, error::Result<Vec<Index>>> {
         Box::pin(async move {
             if let Some(found) = self.found.get(wanted) {
                 return Ok(found.clone());

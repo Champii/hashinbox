@@ -3,11 +3,11 @@
 //! them.
 
 use base::{Asset, Decimal, Future};
+use error::{Error, Wrap as _, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 
 use crate::{
     amounts::Amount,
-    error::{Class, Error},
     selection::{BalanceKind, Target},
     trigger::Context,
 };
@@ -16,7 +16,7 @@ use crate::{
 pub trait Condition: Send + Sync {
     /// Whether it holds. A term it cannot know (a sibling not fully indexed,
     /// no asset) is `false`; a read error stays an error.
-    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, anyhow::Result<bool>>;
+    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, error::Result<bool>>;
 
     /// The rules it must keep to be stored.
     ///
@@ -92,12 +92,22 @@ pub struct Compare<A> {
 
 impl<A: Amount> Compare<A> {
     /// A count: how many `of` names, against a whole number.
-    fn count(&self, many: usize) -> anyhow::Result<bool> {
+    fn count(&self, many: usize) -> error::Result<bool> {
         let Some(value) = self.value.constant() else {
-            anyhow::bail!("a count compares with a value");
+            bail!(
+                OutOfRange,
+                reason = "out_of_range",
+                "a count compares with a value"
+            );
         };
-        anyhow::ensure!(value.scale() == 0, "a count compares with a whole number");
-        let count = Decimal::from(u64::try_from(many)?);
+        ensure!(
+            value.scale() == 0,
+            OutOfRange,
+            reason = "out_of_range",
+            "a count compares with a whole number"
+        );
+        let count = u64::try_from(many).wrap(error::Kind::OutOfRange)?;
+        let count = Decimal::from(count);
         Ok(self.operator.holds(&count, value))
     }
 
@@ -113,7 +123,7 @@ impl<A: Amount> Compare<A> {
 }
 
 impl<A: Amount> Condition for Compare<A> {
-    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, anyhow::Result<bool>> {
+    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, error::Result<bool>> {
         Box::pin(async move {
             let Some(wallets) = on.wallets(&self.of).await? else {
                 return Ok(false);
@@ -145,12 +155,12 @@ impl<A: Amount> Condition for Compare<A> {
             .value
             .constant()
             .is_some_and(|value| value.scale() == 0);
-        if self.aggregate == Aggregate::Count && !whole {
-            return Err(Error::new(
-                Class::OutOfRange,
-                "a count compares with a whole number",
-            ));
-        }
+        ensure!(
+            self.aggregate != Aggregate::Count || whole,
+            OutOfRange,
+            reason = "out_of_range",
+            "a count compares with a whole number"
+        );
         Ok(())
     }
 
@@ -168,7 +178,7 @@ pub struct Since {
 }
 
 impl Condition for Since {
-    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, anyhow::Result<bool>> {
+    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, error::Result<bool>> {
         Box::pin(std::future::ready(self.passed(on)))
     }
 
@@ -182,14 +192,18 @@ impl Condition for Since {
 }
 
 impl Since {
-    fn passed(&self, on: &Context<'_>) -> anyhow::Result<bool> {
+    fn passed(&self, on: &Context<'_>) -> error::Result<bool> {
         let Some(last) = on.last_run() else {
             return Ok(true);
         };
         let wait = self.seconds.checked_mul(1000);
         let wait = wait.filter(|wait| i64::try_from(*wait).is_ok());
         let Some(wait) = wait else {
-            anyhow::bail!("a wait is out of range");
+            bail!(
+                OutOfRange,
+                reason = "out_of_range",
+                "a wait is out of range"
+            );
         };
         Ok(on.now().saturating_sub(last) >= wait)
     }
@@ -212,7 +226,7 @@ pub enum Logic<C> {
 
 impl<C: Condition> Condition for Logic<C> {
     /// An error stays an error, under `not` too.
-    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, anyhow::Result<bool>> {
+    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, error::Result<bool>> {
         Box::pin(async move {
             match self {
                 Self::One(one) => one.holds(on).await,
@@ -242,15 +256,15 @@ impl<C: Condition> Condition for Logic<C> {
     fn validate(&self) -> Result<(), Error> {
         match self {
             Self::One(one) => one.validate(),
-            Self::Any(any) if any.is_empty() => Err(Error::new(
-                Class::Impossible,
-                "an empty \"any of\" never holds",
-            )),
+            Self::Any(any) if any.is_empty() => {
+                Err(Error::invalid_argument("an empty \"any of\" never holds")
+                    .with_reason("impossible"))
+            }
             Self::All(many) | Self::Any(many) => many.iter().try_for_each(Self::validate),
-            Self::Not(one) if matches!(**one, Self::Not(_)) => Err(Error::new(
-                Class::Redundant,
+            Self::Not(one) if matches!(**one, Self::Not(_)) => Err(Error::invalid_argument(
                 "a \"not\" inside a \"not\" cancels out",
-            )),
+            )
+            .with_reason("redundant")),
             Self::Not(one) => one.validate(),
         }
     }

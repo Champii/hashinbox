@@ -8,12 +8,12 @@ use alloy_consensus::{
 };
 use alloy_eips::{Decodable2718 as _, Encodable2718 as _};
 use alloy_primitives::{B256, Bytes, Signature, TxKind, U64, U256, hex, keccak256};
-use anyhow::{Context as _, anyhow, bail, ensure};
 use base::{
     Addressed as _, Asset, Decimal, Leg, Networked as _, Output, Reason, Transacted, TransactionId,
     TransactionState,
 };
 use crypto::PrivateKey as _;
+use error::{Context as _, Error, Kind, ResultExt as _, Wrap as _, bail, ensure};
 use num_bigint::BigUint;
 use serde::Deserialize;
 use serde_json::Value;
@@ -86,9 +86,15 @@ impl Transaction {
         logs: &BTreeMap<B256, Vec<Log>>,
         network: &Network,
         tokens: &Tokens,
-    ) -> anyhow::Result<Self> {
-        let listed = Listed::deserialize(transaction).context("Ethereum transaction")?;
-        let receipt = Receipt::deserialize(receipt).context("Ethereum receipt")?;
+    ) -> error::Result<Self> {
+        let listed = Listed::deserialize(transaction)
+            .wrap(Kind::Unavailable)
+            .with_reason("invalid_response")
+            .context("Ethereum transaction")?;
+        let receipt = Receipt::deserialize(receipt)
+            .wrap(Kind::Unavailable)
+            .with_reason("invalid_response")
+            .context("Ethereum receipt")?;
         let succeeded = receipt.status == U64::from(1);
         let logs = logs.get(&listed.hash).map_or(&[][..], Vec::as_slice);
         let legs = legs(&listed, &receipt, logs, succeeded, network, tokens);
@@ -130,9 +136,13 @@ impl Transaction {
     ///
     /// For a mined transaction, one `key` does not pay for, or a failed
     /// signature.
-    pub fn sign(&mut self, key: &KeyPair) -> anyhow::Result<()> {
+    pub fn sign(&mut self, key: &KeyPair) -> error::Result<()> {
         let Some(native) = &self.native else {
-            bail!("a mined Ethereum transaction cannot be signed again");
+            bail!(
+                FailedPrecondition,
+                reason = "mined",
+                "a mined Ethereum transaction cannot be signed again"
+            );
         };
         let payer = self.base.legs.iter().find_map(|leg| match leg {
             Leg::Fee { address, .. } => Some(address),
@@ -140,11 +150,14 @@ impl Transaction {
         });
         ensure!(
             payer == Some(key.address()),
+            InvalidArgument,
+            reason = "wrong_key",
             "Ethereum transaction does not belong to the signing key"
         );
         let signature = key.key.sign(&native.signature_hash().0)?;
-        let signature = Signature::try_from(signature.as_slice())
-            .map_err(|_| anyhow!("Ethereum signature is not recoverable"))?;
+        let signature = Signature::try_from(signature.as_slice()).map_err(|error| {
+            Error::internal("Ethereum signature is not recoverable").caused_by(error)
+        })?;
         let envelope = TxEnvelope::from(native.clone().into_signed(signature));
         self.base.bytes = envelope.encoded_2718();
         self.base.id.id = hex::encode_prefixed(keccak256(&self.base.bytes));
@@ -186,11 +199,12 @@ impl From<Transaction> for base::Transaction {
 pub(crate) fn request(
     output: &Output<Address>,
     contract: Option<alloy_primitives::Address>,
-) -> anyhow::Result<TxEip1559> {
+) -> error::Result<TxEip1559> {
     let amount = output
         .amount
         .to_atomic_be_bytes::<32>(0)
-        .map_err(|error| anyhow!("Ethereum amount: {}", error.message))?;
+        .with_reason("invalid_amount")
+        .context("Ethereum amount")?;
     let amount = U256::from_be_bytes(amount);
     let recipient = *output.address.as_native();
     let (to, value, input) = match contract {
@@ -212,10 +226,13 @@ pub(crate) fn request(
 ///
 /// Bytes that do not decode to an EIP-1559 transaction, or a signature no
 /// sender recovers from.
-pub(crate) fn signed(bytes: &[u8]) -> anyhow::Result<(TxEip1559, alloy_primitives::Address)> {
-    let envelope = TxEnvelope::decode_2718_exact(bytes).context("Ethereum signed transaction")?;
+pub(crate) fn signed(bytes: &[u8]) -> error::Result<(TxEip1559, alloy_primitives::Address)> {
+    let envelope = TxEnvelope::decode_2718_exact(bytes)
+        .wrap(Kind::InvalidArgument)
+        .context("Ethereum signed transaction")?;
     let sender = envelope
         .recover_signer()
+        .wrap(Kind::InvalidArgument)
         .context("Ethereum transaction signer")?;
     let native = envelope
         .as_eip1559()

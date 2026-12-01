@@ -78,7 +78,7 @@ export function Keys({ held, resources }: { held: string[]; resources: Resources
         setProblem(null);
       })
       .catch((error: unknown) => {
-        const failure = ApiError.from(error);
+        const failure = ApiError.wrap(error);
         if (failure.reason === Reason.MissingScope) setProblem(failure.message);
         else fail(error);
       });
@@ -242,7 +242,7 @@ function Create({
     };
     keysCreate(api, { body })
       .then(onCreated)
-      .catch((error: unknown) => setProblem(ApiError.from(error).message))
+      .catch((error: unknown) => setProblem(ApiError.wrap(error).message))
       .finally(() => setBusy(false));
   };
 

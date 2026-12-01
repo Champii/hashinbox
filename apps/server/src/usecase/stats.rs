@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dsql::Conn;
 
-use crate::error::Error;
 use crate::models::{block, leg, task, transaction, trigger, trigger_run, wallet, wallet_index};
+use error::{Error, Kind, Wrap as _};
 
 /// How many hours a series covers, the current one last.
 const HOURS: usize = 24;
@@ -124,9 +124,9 @@ fn at<T>(hours: &mut [T], hour: i64) -> Option<&mut T> {
 pub(crate) async fn read(conn: &mut Conn) -> Result<Stats, Error> {
     let clock = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|error| Error::internal(error.to_string()))?
+        .wrap(Kind::Internal)?
         .as_secs();
-    let clock = i64::try_from(clock).map_err(|error| Error::internal(error.to_string()))?;
+    let clock = i64::try_from(clock).wrap(Kind::Internal)?;
     let stats = dsql::read(conn, async |tx| {
         let count = |value: i64| u64::try_from(value).unwrap_or_default();
         let blocks = block::db::count(tx).await?;
@@ -172,7 +172,7 @@ pub(crate) async fn read(conn: &mut Conn) -> Result<Stats, Error> {
             }
         }
 
-        anyhow::Ok(Stats {
+        Ok::<_, error::Error>(Stats {
             wallets: count(wallet::db::count_keyed(tx).await?),
             addresses: count(wallet_index::db::count_addresses(tx).await?),
             tags: count(wallet::db::count_tags(tx).await?),
@@ -188,7 +188,7 @@ pub(crate) async fn read(conn: &mut Conn) -> Result<Stats, Error> {
             server,
         })
     });
-    Ok(stats.await?)
+    stats.await
 }
 
 #[cfg(test)]

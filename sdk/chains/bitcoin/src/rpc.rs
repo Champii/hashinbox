@@ -4,12 +4,12 @@
 use std::sync::Arc;
 
 use ::rpc::{Answer, Batch, Call, Client as _, Failure, RawJson, Request};
-use anyhow::{Context as _, bail, ensure};
 use base::{
     Block, BlockHash, BlockHeader, BlockParent, Blocks, InfoClient as _, NotServed, Reason, Tips,
     TransactionError, TransactionErrorKind, Transactions,
 };
 use bitcoin::{Amount, Denomination, hashes::Hash as _, hex::DisplayHex as _};
+use error::{Context as _, Kind, ResultExt as _, Wrap as _, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -57,7 +57,7 @@ impl Client {
     /// # Errors
     ///
     /// A node failure.
-    pub async fn tips(&self) -> anyhow::Result<Tips> {
+    pub async fn tips(&self) -> error::Result<Tips> {
         let position: u64 = self.node.call("getblockcount", json!([])).await?;
         Ok(Tips { position })
     }
@@ -70,7 +70,7 @@ impl Client {
     /// A node failure, a block it pruned ([`NotServed`]), a block that does
     /// not parse or is not the one asked, or a run that does not link (the
     /// chain moved mid-fetch; retry).
-    pub async fn blocks(&self, start: u64, end: u64) -> anyhow::Result<Blocks> {
+    pub async fn blocks(&self, start: u64, end: u64) -> error::Result<Blocks> {
         let hashes = self.hashes(start, end).await?;
         let mut run = Blocks::new(self.network().into());
         if hashes.is_empty() {
@@ -81,25 +81,33 @@ impl Client {
             .await?;
         ensure!(
             replies.len() == hashes.len(),
+            Unavailable,
+            reason = "invalid_response",
             "Bitcoin getblock batch answered {} of {} calls",
             replies.len(),
             hashes.len()
         );
         for ((position, hash), reply) in (start..).zip(&hashes).zip(replies) {
-            if matches!(&reply, Err(failure) if failure.message.contains("pruned data")) {
-                return Err(NotServed { position }.into());
-            }
+            ensure!(
+                !matches!(&reply, Err(failure) if failure.message.contains("pruned data")),
+                NotServed { position }
+            );
             let wire: WireBlock = decode("getblock", reply)?;
             ensure!(
                 wire.hash == *hash && wire.height == position,
+                Unavailable,
+                reason = "invalid_response",
                 "Bitcoin node returned another block for {position}"
             );
             let block = self
                 .block(wire)
                 .with_context(|| format!("Bitcoin block {position}"))?;
-            if !run.push(block) {
-                bail!("Bitcoin block {position} does not link; retry");
-            }
+            ensure!(
+                run.push(block),
+                Aborted,
+                reason = "unlinked",
+                "Bitcoin block {position} does not link; retry"
+            );
         }
         Ok(run)
     }
@@ -110,7 +118,7 @@ impl Client {
     /// # Errors
     ///
     /// A node failure, or a height above the node's tip.
-    pub async fn time(&self, height: u64) -> anyhow::Result<u64> {
+    pub async fn time(&self, height: u64) -> error::Result<u64> {
         let hash: String = self.node.call("getblockhash", json!([height])).await?;
         let header: WireHeader = self
             .node
@@ -118,6 +126,8 @@ impl Client {
             .await?;
         ensure!(
             header.height == height,
+            Unavailable,
+            reason = "invalid_response",
             "Bitcoin node returned another header for {height}"
         );
         Ok(header.time)
@@ -129,7 +139,7 @@ impl Client {
     /// # Errors
     ///
     /// A node failure or an unreadable rate.
-    pub async fn fee_rate(&self, target: u16) -> anyhow::Result<Option<FeeRate>> {
+    pub async fn fee_rate(&self, target: u16) -> error::Result<Option<FeeRate>> {
         let reply: Value = self
             .node
             .call("estimatesmartfee", json!([target, "conservative"]))
@@ -138,6 +148,8 @@ impl Client {
             return Ok(None);
         };
         let rate = Amount::from_str_in(&rate.to_string(), Denomination::Bitcoin)
+            .wrap(Kind::Unavailable)
+            .with_reason("invalid_response")
             .context("Bitcoin fee rate")?;
         Ok(Some(FeeRate::from_sat_per_kvb(rate.to_sat())))
     }
@@ -148,13 +160,15 @@ impl Client {
     /// # Errors
     ///
     /// A node failure or an unreadable rate.
-    pub async fn mempool_minimum(&self) -> anyhow::Result<FeeRate> {
+    pub async fn mempool_minimum(&self) -> error::Result<FeeRate> {
         let reply: Value = self.node.call("getmempoolinfo", json!([])).await?;
         let rate = reply
             .get("mempoolminfee")
             .and_then(Value::as_number)
             .context("getmempoolinfo without mempoolminfee")?;
         let rate = Amount::from_str_in(&rate.to_string(), Denomination::Bitcoin)
+            .wrap(Kind::Unavailable)
+            .with_reason("invalid_response")
             .context("Bitcoin mempool minimum fee")?;
         Ok(FeeRate::from_sat_per_kvb(rate.to_sat()))
     }
@@ -181,7 +195,7 @@ impl Client {
     }
 
     /// The hashes at `start..=end`, in one batch, cut at the node's tip.
-    async fn hashes(&self, start: u64, end: u64) -> anyhow::Result<Vec<String>> {
+    async fn hashes(&self, start: u64, end: u64) -> error::Result<Vec<String>> {
         if start > end {
             return Ok(Vec::new());
         }
@@ -200,9 +214,13 @@ impl Client {
 
     /// `wire` with every leg of every transaction; no rewards (the coinbase
     /// is a transaction).
-    fn block(&self, wire: WireBlock) -> anyhow::Result<Block> {
-        let hash = |text: &str| -> anyhow::Result<BlockHash> {
-            let hash: bitcoin::BlockHash = text.parse().context("Bitcoin block hash")?;
+    fn block(&self, wire: WireBlock) -> error::Result<Block> {
+        let hash = |text: &str| -> error::Result<BlockHash> {
+            let hash = text
+                .parse::<bitcoin::BlockHash>()
+                .wrap(Kind::Unavailable)
+                .with_reason("invalid_response")
+                .context("Bitcoin block hash")?;
             Ok(BlockHash(hash.to_byte_array().to_vec()))
         };
         let parent = match (wire.height.checked_sub(1), &wire.previousblockhash) {
@@ -222,7 +240,7 @@ impl Client {
         let transactions = (0_u64..)
             .zip(&wire.tx)
             .map(|(order, json)| Ok(Transaction::from_core(json, self.network(), order)?.into()))
-            .collect::<anyhow::Result<_>>()?;
+            .collect::<error::Result<_>>()?;
         Ok(Block {
             network: self.network().into(),
             header,
@@ -236,7 +254,7 @@ impl Client {
         &self,
         method: &str,
         params: impl IntoIterator<Item = Value>,
-    ) -> anyhow::Result<Vec<Answer>> {
+    ) -> error::Result<Vec<Answer>> {
         let calls = params
             .into_iter()
             .map(|params| Call::new(method, params))
@@ -255,7 +273,7 @@ fn refusal(failure: &Failure) -> Result<(), TransactionError> {
         ALREADY_IN_CHAIN => return Ok(()),
         REJECTED if message.contains("already") => return Ok(()),
         code if code == WARMING_UP || failure.is_server_error() => {
-            return Err(TransactionError::new(
+            bail!(TransactionError::new(
                 TransactionErrorKind::Unavailable,
                 format!("Bitcoin node unavailable with code {code}"),
             ));

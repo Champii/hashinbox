@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-use anyhow::Context as _;
+use error::Context as _;
 use serde_json::json;
 
 use super::lock;
@@ -55,7 +55,7 @@ impl Balances for Held {
         address: &'a Address,
         _asset: &'a Asset,
         _at: u64,
-    ) -> Future<'a, anyhow::Result<Option<Holding>>> {
+    ) -> Future<'a, error::Result<Option<Holding>>> {
         let held = lock(&self.held).get(&address.value).cloned();
         Box::pin(async move { held.context("the node cannot read this balance") })
     }
@@ -102,7 +102,7 @@ impl Confirmer for Confirms {
         &'a self,
         id: &'a TransactionId,
         _at: u64,
-    ) -> Future<'a, anyhow::Result<Option<Confirmed>>> {
+    ) -> Future<'a, error::Result<Option<Confirmed>>> {
         let judged = lock(&self.judged).get(&id.id).cloned();
         Box::pin(async move { judged.context("the node cannot tell") })
     }
@@ -138,7 +138,7 @@ impl Holders {
 }
 
 impl Holdings for Holders {
-    fn holds<'a>(&'a self, spends: &'a Spends) -> Future<'a, anyhow::Result<Vec<bool>>> {
+    fn holds<'a>(&'a self, spends: &'a Spends) -> Future<'a, error::Result<Vec<bool>>> {
         let of = lock(&self.0).clone();
         let holds = |to: &Address| of.as_ref().is_none_or(|of| of.contains(&to.value));
         let held = spends
@@ -197,11 +197,11 @@ impl InfoClient for Unasked {
         Self(node)
     }
 
-    fn tip(&self) -> Future<'_, anyhow::Result<u64>> {
+    fn tip(&self) -> Future<'_, error::Result<u64>> {
         Box::pin(async { Ok(0) })
     }
 
-    fn info(&self) -> Future<'_, anyhow::Result<NodeInfo>> {
+    fn info(&self) -> Future<'_, error::Result<NodeInfo>> {
         let info = NodeInfo {
             chain_id: Self::CHAIN_ID.to_owned(),
             tip: 0,
@@ -215,14 +215,14 @@ impl InfoClient for TipInfo {
         Self(node)
     }
 
-    fn tip(&self) -> Future<'_, anyhow::Result<u64>> {
+    fn tip(&self) -> Future<'_, error::Result<u64>> {
         Box::pin(async move {
             let raw = self.0.request(rpc::Request::new("tip", json!([]))).await?;
             Ok(raw.deserialize()?)
         })
     }
 
-    fn info(&self) -> Future<'_, anyhow::Result<NodeInfo>> {
-        Box::pin(async { anyhow::bail!("TipInfo tells only its tip") })
+    fn info(&self) -> Future<'_, error::Result<NodeInfo>> {
+        Box::pin(async { Err(error::Error::unimplemented("TipInfo tells only its tip")) })
     }
 }

@@ -4,6 +4,7 @@ use std::{
     time::Duration,
 };
 
+use error::{bail, ensure};
 use http::{HeaderMap, HeaderName, HeaderValue};
 use jsonrpsee::{
     core::{
@@ -17,9 +18,7 @@ use jsonrpsee::{
 };
 use serde_json::{Value, value::RawValue};
 
-use crate::{
-    Answer, Batch, BoxFuture, Client, Endpoint, Error, ErrorKind, Failure, RawJson, Request, Url,
-};
+use crate::{Answer, Batch, BoxFuture, Client, Endpoint, Error, Failure, RawJson, Request, Url};
 
 /// What [`Http`] reads from a node's URL: by default 15 s, 10 MiB
 /// requests, 64 MiB responses and no headers.
@@ -56,14 +55,16 @@ impl TryFrom<&Url> for HttpParams {
         let default = Self::default();
         let mut headers = HeaderMap::new();
         for (name, value) in url.params.namespace("header").iter() {
-            let invalid = || crate::endpoint::invalid("JSON-RPC endpoint header is invalid");
-            let name = HeaderName::try_from(name).map_err(|_| invalid())?;
-            let value = HeaderValue::try_from(value).map_err(|_| invalid())?;
-            if headers.insert(name, value).is_some() {
-                return Err(crate::endpoint::invalid(
-                    "JSON-RPC endpoint names a header twice",
-                ));
-            }
+            let name = HeaderName::try_from(name).map_err(|_| {
+                Error::InvalidConfiguration("JSON-RPC endpoint header is invalid".into())
+            })?;
+            let value = HeaderValue::try_from(value).map_err(|_| {
+                Error::InvalidConfiguration("JSON-RPC endpoint header is invalid".into())
+            })?;
+            ensure!(
+                headers.insert(name, value).is_none(),
+                Error::InvalidConfiguration("JSON-RPC endpoint names a header twice".into())
+            );
         }
         Ok(Self {
             timeout_ms: rpc
@@ -111,8 +112,7 @@ impl Http {
             .request_timeout(Duration::from_millis(params.timeout_ms))
             .max_request_size(params.max_request_bytes)
             .max_response_size(params.max_response_bytes)
-            .build(url.node.as_str())
-            .map_err(translate)?;
+            .build(url.node.as_str())?;
         Ok(Self { client, endpoint })
     }
 
@@ -123,11 +123,8 @@ impl Http {
         let sent = self
             .client
             .request::<Box<RawValue>, _>(&call.method, params);
-        match within(limit, sent).await {
-            Ok(value) => Ok(RawJson(value.get().as_bytes().to_vec())),
-            Err(RpcError::Call(error)) => Err(Error::Remote(Failure::try_from(error)?)),
-            Err(source) => Err(translate(source)),
-        }
+        let value = within(limit, sent).await?;
+        Ok(RawJson(value.get().as_bytes().to_vec()))
     }
 
     /// `batch` as one JSON-RPC batch. Every call is serialized before the
@@ -141,24 +138,19 @@ impl Http {
             builder
                 .insert(call.method.as_str(), Params::new(call.params.clone())?)
                 .map_err(|_| {
-                    Error::transport(
-                        ErrorKind::InvalidRequest,
-                        "JSON-RPC parameters could not be serialized",
-                    )
+                    Error::InvalidRequest("JSON-RPC parameters could not be serialized".into())
                 })?;
         }
         let sent = self.client.batch_request::<Box<RawValue>>(builder);
-        let responses = within(Some(limit), sent).await.map_err(translate)?;
-        if responses.len() != calls.len() {
-            return Err(Error::transport(
-                ErrorKind::InvalidResponse,
-                format!(
-                    "a batch of {} calls was answered {} times",
-                    calls.len(),
-                    responses.len()
-                ),
-            ));
-        }
+        let responses = within(Some(limit), sent).await?;
+        ensure!(
+            responses.len() == calls.len(),
+            Error::InvalidResponse(format!(
+                "a batch of {} calls was answered {} times",
+                calls.len(),
+                responses.len()
+            ))
+        );
         // A call answered twice leaves another unanswered: nothing usable.
         let mut results = Vec::new();
         for entry in responses {
@@ -173,7 +165,7 @@ impl Http {
             .filter_map(|entry| entry.as_ref().err())
             .find(|failure| failure.is_rate_limited());
         if let Some(failure) = limited {
-            return Err(Error::Remote(failure.clone()));
+            bail!(failure.clone());
         }
         Ok(results)
     }
@@ -212,20 +204,15 @@ struct Params(Option<Box<RawValue>>);
 
 impl Params {
     fn new(value: Value) -> Result<Self, Error> {
-        if !matches!(value, Value::Array(_) | Value::Object(_)) {
-            return Err(Error::transport(
-                ErrorKind::InvalidRequest,
-                "JSON-RPC parameters must be an array or object",
-            ));
-        }
+        ensure!(
+            matches!(value, Value::Array(_) | Value::Object(_)),
+            Error::InvalidRequest("JSON-RPC parameters must be an array or object".into())
+        );
         serde_json::value::to_raw_value(&value)
             .map(Some)
             .map(Self)
             .map_err(|_| {
-                Error::transport(
-                    ErrorKind::InvalidRequest,
-                    "JSON-RPC parameters could not be serialized",
-                )
+                Error::InvalidRequest("JSON-RPC parameters could not be serialized".into())
             })
     }
 }
@@ -242,12 +229,10 @@ impl TryFrom<ErrorObjectOwned> for Failure {
     type Error = Error;
 
     fn try_from(error: ErrorObjectOwned) -> Result<Self, Error> {
-        if error.code() == 0 && error.message().is_empty() {
-            return Err(Error::transport(
-                ErrorKind::InvalidResponse,
-                "JSON-RPC answer left a call unanswered",
-            ));
-        }
+        ensure!(
+            error.code() != 0 || !error.message().is_empty(),
+            Error::InvalidResponse("JSON-RPC answer left a call unanswered".into())
+        );
         Ok(Self {
             code: error.code() as i64,
             message: error.message().to_owned(),
@@ -258,41 +243,37 @@ impl TryFrom<ErrorObjectOwned> for Failure {
     }
 }
 
-/// What jsonrpsee reports, as a transport [`Error`]. A call's error object
-/// is [`Error::Remote`] before this is asked; one answering a whole batch is
-/// an invalid response.
-fn translate(error: RpcError) -> Error {
-    match error {
-        RpcError::Call(error) => match Failure::try_from(error) {
-            Ok(failure) => Error::transport(ErrorKind::InvalidResponse, failure.to_string()),
-            Err(unanswered) => unanswered,
-        },
-        RpcError::RequestTimeout => {
-            Error::transport(ErrorKind::Timeout, "JSON-RPC request timed out")
+/// What jsonrpsee reports, as an [`Error`]: a call's error object is the
+/// node's answer ([`Error::Remote`]). No cause is kept: jsonrpsee's may name
+/// the endpoint's URL.
+impl From<RpcError> for Error {
+    fn from(error: RpcError) -> Self {
+        match error {
+            RpcError::Call(error) => match Failure::try_from(error) {
+                Ok(failure) => Error::Remote(failure),
+                Err(unanswered) => unanswered,
+            },
+            RpcError::RequestTimeout => Error::Timeout("JSON-RPC request timed out".into()),
+            RpcError::Transport(source) => match source.downcast_ref::<transport::Error>() {
+                Some(transport::Error::Rejected { status_code }) => Error::HttpStatus(
+                    *status_code,
+                    "JSON-RPC endpoint rejected the request".into(),
+                ),
+                Some(transport::Error::Http(HttpError::TooLarge)) => {
+                    Error::TooLarge("JSON-RPC response exceeded its configured limit".into())
+                }
+                Some(transport::Error::RequestTooLarge) => {
+                    Error::InvalidRequest("JSON-RPC request exceeded its configured limit".into())
+                }
+                Some(transport::Error::Http(HttpError::Malformed)) => {
+                    Error::InvalidResponse("JSON-RPC endpoint returned an invalid response".into())
+                }
+                _ => Error::Unreachable("JSON-RPC transport is unavailable".into()),
+            },
+            RpcError::ParseError(_) | RpcError::InvalidRequestId(_) => {
+                Error::InvalidResponse("JSON-RPC endpoint returned an invalid response".into())
+            }
+            _ => Error::InvalidResponse("JSON-RPC request failed".into()),
         }
-        RpcError::Transport(source) => match source.downcast_ref::<transport::Error>() {
-            Some(transport::Error::Rejected { status_code }) => Error::transport(
-                ErrorKind::HttpStatus(*status_code),
-                "JSON-RPC endpoint rejected the request",
-            ),
-            Some(transport::Error::Http(HttpError::TooLarge)) => Error::transport(
-                ErrorKind::ResponseTooLarge,
-                "JSON-RPC response exceeded its configured limit",
-            ),
-            Some(transport::Error::RequestTooLarge) => Error::transport(
-                ErrorKind::InvalidRequest,
-                "JSON-RPC request exceeded its configured limit",
-            ),
-            Some(transport::Error::Http(HttpError::Malformed)) => Error::transport(
-                ErrorKind::InvalidResponse,
-                "JSON-RPC endpoint returned an invalid response",
-            ),
-            _ => Error::transport(ErrorKind::Unavailable, "JSON-RPC transport is unavailable"),
-        },
-        RpcError::ParseError(_) | RpcError::InvalidRequestId(_) => Error::transport(
-            ErrorKind::InvalidResponse,
-            "JSON-RPC endpoint returned an invalid response",
-        ),
-        _ => Error::transport(ErrorKind::InvalidResponse, "JSON-RPC request failed"),
     }
 }

@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use ::rpc::{Answer, Batch, RawJson, Request};
 use alloy_primitives::U64;
-use anyhow::Context as _;
 use base::{InfoClient, NodeInfo};
+use error::Context as _;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -21,7 +21,7 @@ impl Info {
         &self,
         method: &str,
         params: Value,
-    ) -> anyhow::Result<T> {
+    ) -> error::Result<T> {
         let reply = self.transport.request(Request::new(method, params)).await;
         decode(method, reply)
     }
@@ -54,14 +54,14 @@ impl InfoClient for Info {
         Self { transport }
     }
 
-    fn tip(&self) -> base::Future<'_, anyhow::Result<u64>> {
+    fn tip(&self) -> base::Future<'_, error::Result<u64>> {
         Box::pin(async move {
             let tip: U64 = self.call("eth_blockNumber", json!([])).await?;
             Ok(tip.to())
         })
     }
 
-    fn info(&self) -> base::Future<'_, anyhow::Result<NodeInfo>> {
+    fn info(&self) -> base::Future<'_, error::Result<NodeInfo>> {
         Box::pin(async move {
             let chain_id: U64 = self.call("eth_chainId", json!([])).await?;
             Ok(NodeInfo {
@@ -76,7 +76,7 @@ impl InfoClient for Info {
 pub(crate) fn decode<T: DeserializeOwned>(
     method: &str,
     reply: Result<RawJson, ::rpc::Error>,
-) -> anyhow::Result<T> {
+) -> error::Result<T> {
     let raw = reply.with_context(|| format!("Ethereum {method}"))?;
     raw.deserialize()
         .with_context(|| format!("Ethereum {method} result"))

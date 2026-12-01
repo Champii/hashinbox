@@ -4,11 +4,11 @@
 
 use std::{sync::Arc, time::Duration};
 
-use anyhow::{Context as _, ensure};
 use base::{
     Addressed as _, Cache, Decimal, FeeRateProvider, Holdings, Spends, TransactionError,
     TransactionErrorKind,
 };
+use error::{Context as _, ensure};
 use solana_hash::Hash;
 use solana_message::Message;
 
@@ -121,15 +121,16 @@ impl Estimator {
         limit: u32,
     ) -> Result<Priority, TransactionError> {
         let price = u64::try_from(rate.tip).unwrap_or(u64::MAX).max(FLOOR);
-        if price > self.max_priority_fee {
-            return Err(TransactionError::new(
+        ensure!(
+            price <= self.max_priority_fee,
+            TransactionError::new(
                 TransactionErrorKind::FeeCap,
                 format!(
                     "Solana priority fee of {price} micro-lamports per compute unit exceeds the configured {}",
                     self.max_priority_fee
                 ),
-            ));
-        }
+            )
+        );
         Ok(Priority { limit, price })
     }
 }
@@ -146,7 +147,7 @@ impl base::FeeEstimator for Estimator {
     /// (kept for good) unless it holds the token (it has its account then);
     /// no recipient: a new address, which has none. Each spend checked to
     /// be of this network: a canonical sender, SOL or an allowlisted token.
-    fn estimate<'a>(&'a self, spends: &'a Spends) -> base::Future<'a, anyhow::Result<Decimal>> {
+    fn estimate<'a>(&'a self, spends: &'a Spends) -> base::Future<'a, error::Result<Decimal>> {
         Box::pin(async move {
             let held = self.holdings.holds(spends).await?;
             let per_signature = self.per_signature(None).await?;
@@ -156,6 +157,8 @@ impl base::FeeEstimator for Estimator {
                 let parsed = Address::parse(&spend.from.value, self.rpc.network())?;
                 ensure!(
                     *parsed.address() == spend.from,
+                    InvalidArgument,
+                    reason = "invalid_address",
                     "not a canonical address of this Solana network"
                 );
                 let token = self.tokens.contract(&spend.asset)?.is_some();

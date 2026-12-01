@@ -20,7 +20,8 @@ final class FakeTransport implements Transport
     public array $sent = [];
 
     /**
-     * @param Closure(Sent): array{int, string|list<string>} $answer the status, and the body or its chunks
+     * @param Closure(Sent): (array{int, string|list<string>}|array{int, string|list<string>, array<string, string>}) $answer
+     *     the status, the body or its chunks, and the headers (lower-case names)
      */
     public function __construct(private readonly Closure $answer) {}
 
@@ -28,10 +29,11 @@ final class FakeTransport implements Transport
     {
         $request = ['method' => $method, 'url' => $url, 'headers' => $headers, 'body' => $body, 'stream' => $stream];
         $this->sent[] = $request;
-        [$status, $answer] = ($this->answer)($request);
-        $chunks = is_string($answer) ? [$answer] : $answer;
+        $answer = ($this->answer)($request);
+        [$status, $body] = $answer;
+        $chunks = is_string($body) ? [$body] : $body;
         return new Reply($status, (static function () use ($chunks): Generator {
             yield from $chunks;
-        })());
+        })(), $answer[2] ?? []);
     }
 }

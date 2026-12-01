@@ -114,6 +114,9 @@ pub(crate) const AUTH_RECOVERY_REPLACED: &str = "auth.recovery.replaced";
 pub(crate) const AUTH_RECOVERY_REMOVED: &str = "auth.recovery.removed";
 /// A request refused for want of a scope.
 pub(crate) const AUTH_DENIED: &str = "auth.denied";
+/// A request failed on this side or a dependency (5xx): its kind, reason
+/// and cause.
+pub(crate) const API_ERROR: &str = "api.error";
 /// A setting written: its key, and its value when public.
 pub(crate) const SETTING_CHANGED: &str = "setting.changed";
 

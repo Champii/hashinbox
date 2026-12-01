@@ -91,7 +91,7 @@ fn picks(selector: &Selector, entry: &Entry) -> bool {
 }
 
 impl Store for Wallets {
-    fn select<'a>(&'a mut self, selector: &'a Selector) -> Future<'a, anyhow::Result<Vec<Index>>> {
+    fn select<'a>(&'a mut self, selector: &'a Selector) -> Future<'a, error::Result<Vec<Index>>> {
         let found = self.answer(|entry| picks(selector, entry));
         Box::pin(std::future::ready(Ok(found)))
     }
@@ -99,7 +99,7 @@ impl Store for Wallets {
     fn find<'a>(
         &'a mut self,
         wanted: &'a [(Address, Asset)],
-    ) -> Future<'a, anyhow::Result<Vec<Index>>> {
+    ) -> Future<'a, error::Result<Vec<Index>>> {
         let found = self.answer(|entry| {
             let one = &entry.index;
             wanted

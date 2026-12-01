@@ -23,7 +23,7 @@ pub use decorators::{
     Swap, Tally, Throttle, ThrottleParams, Traced,
 };
 pub use endpoint::{Endpoint, Params, Url};
-pub use error::{Error, ErrorKind, Failure};
+pub use error::{Error, Failure};
 pub use http::{Http, HttpParams};
 pub use node::{Node, node};
 pub use value::RawJson;

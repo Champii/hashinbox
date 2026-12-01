@@ -3,12 +3,12 @@
 //! from a node) and signed, or read from a block.
 
 use alloy_primitives::hex;
-use anyhow::{Context as _, bail, ensure};
 use base::{
     Addressed as _, Asset, Decimal, Leg, Networked as _, Output, Reason, Transacted, TransactionId,
     TransactionState,
 };
 use crypto::PrivateKey as _;
+use error::{Context as _, Kind, ResultExt as _, Wrap as _, bail, ensure};
 use num_bigint::BigUint;
 use serde::Deserialize;
 use serde_json::Value;
@@ -204,11 +204,19 @@ impl Transaction {
         order: u64,
         network: &Network,
         tokens: &Tokens,
-    ) -> anyhow::Result<Self> {
-        let listed = Listed::deserialize(listed).context("Tron transaction")?;
-        let info = Info::deserialize(info).context("Tron transaction info")?;
+    ) -> error::Result<Self> {
+        let listed = Listed::deserialize(listed)
+            .wrap(Kind::Unavailable)
+            .with_reason("invalid_response")
+            .context("Tron transaction")?;
+        let info = Info::deserialize(info)
+            .wrap(Kind::Unavailable)
+            .with_reason("invalid_response")
+            .context("Tron transaction info")?;
         ensure!(
             listed.id == info.id,
+            Unavailable,
+            reason = "invalid_response",
             "Tron transaction info is of another transaction; retry"
         );
         let succeeded = info.result.as_deref() != Some("FAILED");
@@ -253,9 +261,13 @@ impl Transaction {
     ///
     /// For a mined transaction, one `key` does not pay for, or a failed
     /// signature.
-    pub(crate) fn sign(&mut self, key: &KeyPair) -> anyhow::Result<()> {
+    pub(crate) fn sign(&mut self, key: &KeyPair) -> error::Result<()> {
         let Some(raw) = &self.raw else {
-            bail!("a mined Tron transaction cannot be signed again");
+            bail!(
+                FailedPrecondition,
+                reason = "already_mined",
+                "a mined Tron transaction cannot be signed again"
+            );
         };
         let payer = self.base.legs.iter().find_map(|leg| match leg {
             Leg::Fee { address, .. } => Some(address),
@@ -263,6 +275,8 @@ impl Transaction {
         });
         ensure!(
             payer == Some(key.address()),
+            InvalidArgument,
+            reason = "wrong_key",
             "Tron transaction does not belong to the signing key"
         );
         let id = crypto::sha256(raw);
@@ -372,7 +386,7 @@ fn legs(
     succeeded: bool,
     network: &Network,
     tokens: &Tokens,
-) -> anyhow::Result<Vec<Leg>> {
+) -> error::Result<Vec<Leg>> {
     let Some(contract) = listed.raw_data.contract.first() else {
         return Ok(Vec::new());
     };

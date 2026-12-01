@@ -13,7 +13,6 @@ mod api;
 mod auth;
 mod config;
 mod db;
-mod error;
 mod events;
 mod models;
 mod ui;
@@ -43,9 +42,8 @@ async fn main() -> Result<(), AnyError> {
             println!("{}", serde_json::to_string_pretty(&api::openapi())?);
             return Ok(());
         }
-        None => {
-            return Err("usage: hashinbox serve | --openapi (see --help)".into());
-        }
+        None => error::bail!("usage: hashinbox serve | --openapi (see --help)"),
+
         Some(Command::Serve(serve)) => serve,
     };
     let server = config.server()?;

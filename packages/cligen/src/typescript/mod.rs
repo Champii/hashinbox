@@ -267,7 +267,7 @@ impl Typescript {
                     "streamer",
                     "Streamer",
                     format!("EventStream<{event}>"),
-                    format!("streamer.open<{event}>"),
+                    format!("streamer.stream<{event}>"),
                 )
             }
         };

@@ -5,12 +5,12 @@
 use std::collections::BTreeSet;
 
 use base::{Address, Asset, Assets, Decimal, FeeEstimator, Network};
+use error::{Error, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     actions::{Call, Registry},
     conditions::{Condition, Logic},
-    error::{Class, Error},
     round::Stats,
     selection::{Selection, Selector, Target, This},
     store::Store,
@@ -78,7 +78,7 @@ impl<'r> Context<'r> {
     /// # Errors
     ///
     /// When a read fails.
-    pub async fn wallets(&mut self, target: &Target) -> anyhow::Result<Option<Selection>> {
+    pub async fn wallets(&mut self, target: &Target) -> error::Result<Option<Selection>> {
         match target {
             Target::This(This { asset: None }) => Ok(Some(self.this.clone())),
             Target::This(This { asset: Some(asset) }) => self.siblings(asset).await,
@@ -91,14 +91,14 @@ impl<'r> Context<'r> {
     /// # Errors
     ///
     /// When a read fails.
-    pub async fn select(&mut self, selector: &Selector) -> anyhow::Result<Selection> {
+    pub async fn select(&mut self, selector: &Selector) -> error::Result<Selection> {
         let found = self.store.select(selector).await?;
         Selection::of(self.network.clone(), found)
     }
 
     /// The `asset` index of each address of `this`, once; `None` when one
     /// is not fully indexed.
-    async fn siblings(&mut self, asset: &str) -> anyhow::Result<Option<Selection>> {
+    async fn siblings(&mut self, asset: &str) -> error::Result<Option<Selection>> {
         let asset = Asset {
             network: self.network.clone(),
             id: asset.to_owned(),
@@ -126,11 +126,16 @@ impl<'r> Context<'r> {
     ///
     /// When `asset` is not configured, or `value` is negative or has more
     /// decimals than it.
-    pub fn atomic(&self, asset: &Asset, value: &Decimal) -> anyhow::Result<Decimal> {
+    pub fn atomic(&self, asset: &Asset, value: &Decimal) -> error::Result<Decimal> {
         let Some(info) = self.assets.get(asset) else {
-            anyhow::bail!("asset {} is not configured", asset.id);
+            bail!(
+                NotFound,
+                reason = "not_configured",
+                "asset {} is not configured",
+                asset.id
+            );
         };
-        Ok(info.atomic(value)?)
+        info.atomic(value)
     }
 
     /// The network it decides on.
@@ -187,12 +192,12 @@ impl<F: Condition, C: Condition> Trigger<F, C> {
         self.selector.validate()?;
         if let Some(filter) = &self.filter {
             filter.validate()?;
-            if !filter.reads_this() {
-                return Err(Error::new(
-                    Class::FilterIgnoresWallet,
-                    "a filter that never looks at this wallet keeps all or none; put it under When",
-                ));
-            }
+            ensure!(
+                filter.reads_this(),
+                InvalidArgument,
+                reason = "filter_ignores_wallet",
+                "a filter that never looks at this wallet keeps all or none; put it under When"
+            );
         }
         self.check.validate()
     }
@@ -210,7 +215,7 @@ impl<F: Condition, C: Condition> Trigger<F, C> {
         actions: &Registry<E>,
         on: &mut Context<'_>,
         stats: &mut Stats,
-    ) -> anyhow::Result<Vec<E>> {
+    ) -> error::Result<Vec<E>> {
         let selected = on.select(&self.selector).await?;
         stats.selected = selected.len();
         let kept = self.keep(on, selected).await?;
@@ -224,7 +229,7 @@ impl<F: Condition, C: Condition> Trigger<F, C> {
     }
 
     /// The indexes of `selected` its filter keeps, each tested alone.
-    async fn keep(&self, on: &mut Context<'_>, selected: Selection) -> anyhow::Result<Selection> {
+    async fn keep(&self, on: &mut Context<'_>, selected: Selection) -> error::Result<Selection> {
         let Some(filter) = &self.filter else {
             return Ok(selected);
         };

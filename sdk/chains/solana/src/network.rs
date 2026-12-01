@@ -2,8 +2,8 @@
 
 use std::{fmt, str::FromStr};
 
-use anyhow::{Context as _, ensure};
 use base::Chain;
+use error::{Context as _, Error, Kind, ResultExt as _, Wrap as _, ensure};
 use solana_hash::Hash;
 
 /// The native currency's name.
@@ -42,9 +42,11 @@ impl Network {
     /// # Errors
     ///
     /// When the slug is blank.
-    pub fn validate(&self) -> anyhow::Result<()> {
+    pub fn validate(&self) -> error::Result<()> {
         ensure!(
             !self.slug.trim().is_empty(),
+            InvalidArgument,
+            reason = "invalid_config",
             "Solana network needs a non-empty slug"
         );
         Ok(())
@@ -63,15 +65,18 @@ impl From<&Network> for base::Network {
 pub struct GenesisHash(Hash);
 
 impl FromStr for GenesisHash {
-    type Err = anyhow::Error;
+    type Err = Error;
 
     /// Accepts only canonical Base58 of 32 bytes.
-    fn from_str(text: &str) -> anyhow::Result<Self> {
+    fn from_str(text: &str) -> error::Result<Self> {
         let hash = Hash::from_str(text)
-            .ok()
+            .wrap(Kind::InvalidArgument)
+            .with_reason("invalid_config")
             .context("Solana genesis hash must be Base58 of 32 bytes")?;
         ensure!(
             hash.to_string() == text,
+            InvalidArgument,
+            reason = "invalid_config",
             "Solana genesis hash is not canonical Base58"
         );
         Ok(Self(hash))

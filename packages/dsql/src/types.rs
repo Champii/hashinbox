@@ -1,6 +1,7 @@
 //! Column types stored the same on every backend: as text, or as a signed
 //! 64-bit integer.
 
+use error::{Context as _, Wrap as _};
 use std::fmt::Debug;
 
 use diesel::{
@@ -61,18 +62,23 @@ pub fn write_text(text: String, out: &mut Output<'_, '_, Backend>) -> serialize:
 ///
 /// # Errors
 ///
-/// When it is above `i64::MAX`.
-pub fn int(value: u64) -> anyhow::Result<i64> {
-    Ok(i64::try_from(value)?)
+/// Internal when it is above `i64::MAX`; a request's value is out of range
+/// (`.with_kind`).
+pub fn int(value: u64) -> error::Result<i64> {
+    i64::try_from(value)
+        .wrap(error::Kind::Internal)
+        .context("a value is above the database's integer range")
 }
 
-/// A stored integer as `u64`.
+/// A stored integer as the unsigned value it was written from.
 ///
 /// # Errors
 ///
-/// When it is negative.
-pub fn uint(value: i64) -> anyhow::Result<u64> {
-    Ok(u64::try_from(value)?)
+/// Internal when it is negative, which no writer stores.
+pub fn uint(value: i64) -> error::Result<u64> {
+    u64::try_from(value)
+        .wrap(error::Kind::Internal)
+        .context("a stored value is negative")
 }
 
 /// Stores a type as text on every backend, by its `Display` and `FromStr`.

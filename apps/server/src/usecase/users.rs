@@ -6,17 +6,17 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crypto::{password, random, totp};
-use dsql::{Conn, Page};
+use dsql::Conn;
 use scope::Scopes;
+
+use error::{Context as _, Error, Kind, Wrap as _, bail, ensure};
 
 use super::{
     now,
-    sessions::{self, Issued, Packed, narrowed},
+    sessions::{self, Issued, Packed, narrowed, reason},
 };
 use crate::{
-    auth,
-    error::{Error, reason},
-    events,
+    auth, events,
     models::{Session, User, User2fa, session::Amr, user, user_2fa},
 };
 
@@ -34,34 +34,43 @@ pub(crate) struct NewUser {
 }
 
 impl NewUser {
-    /// The user asked for, checked: an email with `@`, a name, a password
-    /// of 8 characters at least; the email and name trimmed.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::invalid_argument`], naming the field.
+    /// The user asked for, its email and name trimmed, unchecked
+    /// ([`NewUser::validate`]).
     pub(crate) fn new(
         email: &str,
         name: &str,
         password: Option<String>,
         scopes: Option<Packed>,
-    ) -> Result<Self, Error> {
-        let (email, name) = (email.trim(), name.trim());
-        if !(3..=254).contains(&email.len()) || !email.contains('@') {
-            return Err(Error::invalid_argument("email is not an email"));
-        }
-        if !(1..=128).contains(&name.chars().count()) {
-            return Err(Error::invalid_argument("name must be 1 to 128 characters"));
-        }
-        if let Some(password) = &password {
-            user::check_password(password)?;
-        }
-        Ok(Self {
-            email: email.to_owned(),
-            name: name.to_owned(),
+    ) -> Self {
+        Self {
+            email: email.trim().to_owned(),
+            name: name.trim().to_owned(),
             password,
             scopes,
-        })
+        }
+    }
+
+    /// Checks it, reading nothing: an email with `@`, a name, a password
+    /// of 8 characters at least, scopes this server knows.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::invalid_argument`], naming the field.
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        ensure!(
+            (3..=254).contains(&self.email.len()) && self.email.contains('@'),
+            InvalidArgument,
+            field = "email",
+            "not an email"
+        );
+        user::check_name(&self.name)?;
+        if let Some(password) = &self.password {
+            user::check_password(password)?;
+        }
+        if let Some(scopes) = &self.scopes {
+            sessions::unpacked(scopes)?;
+        }
+        Ok(())
     }
 }
 
@@ -73,11 +82,13 @@ pub(crate) struct UserChange {
     pub(crate) disabled: Option<bool>,
 }
 
-/// `password`'s argon2id hash, on a blocking thread.
-async fn hashed(password: String) -> Result<String, Error> {
+/// `password`'s argon2id hash, on a blocking thread; the caller checks
+/// it first ([`user::check_password`]).
+pub(crate) async fn hashed(password: String) -> Result<String, Error> {
     let hashed = tokio::task::spawn_blocking(move || password::hash(&password)).await;
-    let hashed = hashed.map_err(|_| Error::unavailable("the password hash did not finish"))?;
-    Ok(hashed?)
+    hashed
+        .wrap(Kind::Unavailable)
+        .context("the password hash did not finish")?
 }
 
 /// The user `new` asks for, holding `scopes`.
@@ -86,12 +97,12 @@ async fn user_of(new: NewUser, scopes: Scopes) -> Result<User, Error> {
         Some(password) => Some(hashed(password).await?),
         None => None,
     };
-    Ok(User::new(new.email, new.name, hash, scopes, now())?)
+    User::new(new.email, new.name, hash, scopes, now())
 }
 
 /// Keeps `user` on `conn`; already exists when it is the `root` and a
 /// user exists first, or when the email is taken.
-async fn insert_on(conn: &mut Conn, user: &User, root: bool) -> anyhow::Result<Result<(), Error>> {
+async fn insert_on(conn: &mut Conn, user: &User, root: bool) -> error::Result<Result<(), Error>> {
     if root && user::db::any(conn).await? {
         return Ok(Err(Error::already_exists("the root user exists already")));
     }
@@ -128,7 +139,7 @@ pub(crate) async fn root_of(new: NewUser) -> Result<User, Error> {
 /// # Errors
 ///
 /// Already exists when a user exists; the store.
-pub(crate) async fn insert_root(conn: &mut Conn, root: &User) -> anyhow::Result<Result<(), Error>> {
+pub(crate) async fn insert_root(conn: &mut Conn, root: &User) -> error::Result<Result<(), Error>> {
     insert_on(conn, root, true).await
 }
 
@@ -199,15 +210,6 @@ pub(crate) async fn create(conn: &mut Conn, creator: &User, user: User) -> Resul
     Ok(user)
 }
 
-/// A page of the users, by id.
-///
-/// # Errors
-///
-/// The store.
-pub(crate) async fn list_page(conn: &mut Conn, page: Page<String>) -> Result<Vec<User>, Error> {
-    Ok(user::db::find_page(conn, page).await?)
-}
-
 /// Changes user `id` as `change` asks, its scopes covered by `within`
 /// (the caller's session's).
 ///
@@ -239,18 +241,7 @@ pub(crate) async fn update(
     changed.ok_or_else(|| Error::not_found("no such user"))
 }
 
-/// The hash of `new`, a password checked as at signup: what
-/// [`set_password`] keeps.
-///
-/// # Errors
-///
-/// Invalid argument for a password too short; the hash.
-pub(crate) async fn password_hash(new: String) -> Result<String, Error> {
-    user::check_password(&new)?;
-    hashed(new).await
-}
-
-/// Sets `user`'s password hash to `hash` (from [`password_hash`]; the
+/// Sets `user`'s password hash to `hash` (from [`hashed`]; the
 /// current password is not asked), ending every other session:
 /// `invalidated_at` is now. The answer is a fresh session with `session`'s
 /// scopes and `amr`, issued the next second, so the invalidation (second
@@ -279,15 +270,6 @@ pub(crate) async fn set_password(
     ))
 }
 
-/// User `id`'s two-factor, if started.
-///
-/// # Errors
-///
-/// The store.
-pub(crate) async fn two_factor_of(conn: &mut Conn, id: &str) -> Result<Option<User2fa>, Error> {
-    Ok(user_2fa::db::find(conn, id).await?)
-}
-
 /// Starts `user`'s two-factor: a new secret, not on until its first code
 /// is confirmed; its `otpauth://` URI.
 ///
@@ -305,13 +287,13 @@ pub(crate) async fn start_two_factor(conn: &mut Conn, user: &User) -> Result<Str
     let uri = totp::uri(&row.secret, TOTP_ISSUER, &user.email);
     dsql::begin(conn, async |tx| {
         let kept = user_2fa::db::find(tx, &row.user_id).await?;
-        if kept.is_some_and(|kept| kept.confirmed_at.is_some()) {
-            return Err(Error::failed_precondition(
-                "two-factor is on: turn it off first",
-            ));
-        }
+        ensure!(
+            kept.is_none_or(|kept| kept.confirmed_at.is_none()),
+            FailedPrecondition,
+            "two-factor is on: turn it off first"
+        );
         user_2fa::db::replace(tx, &row).await?;
-        Ok(())
+        Ok::<_, Error>(())
     })
     .await?;
     Ok(uri)
@@ -327,11 +309,14 @@ async fn use_code(conn: &mut Conn, user: &User, code: String) -> Result<User2fa,
     let (id, at) = (&user.id, now());
     dsql::begin(conn, async |tx| {
         let Some(row) = user_2fa::db::find(tx, id).await? else {
-            return Err(Error::not_found("two-factor was not started"));
+            bail!(NotFound, "two-factor was not started");
         };
         let Some(step) = row.step_of(&code, at) else {
-            return Err(Error::unauthenticated("the code is wrong, or used already")
-                .reason(reason::WRONG_CREDENTIALS));
+            bail!(
+                Unauthenticated,
+                reason = reason::WRONG_CREDENTIALS,
+                "the code is wrong, or used already"
+            );
         };
         user_2fa::db::use_step(tx, id, step, at).await?;
         Ok(row)

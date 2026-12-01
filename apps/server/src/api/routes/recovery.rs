@@ -10,7 +10,13 @@ use axum::{Json, extract::State, http::StatusCode};
 use serde::Serialize;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use crate::{api::AppState, error::Error, models::Caller, usecase::recovery};
+use error::Error;
+
+use crate::{
+    api::AppState,
+    models::{Caller, setting},
+    usecase::recovery,
+};
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
     OpenApiRouter::new().routes(routes!(read, create, remove))
@@ -46,7 +52,10 @@ async fn read(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<ReadResponse>, Error> {
     scope::require!(caller, "com.hashinbox.recovery");
-    let created_at = dsql::with_conn(&state.db, recovery::set_at).await?;
+    let created_at = dsql::with_conn(&state.db, async |c| {
+        setting::db::updated_at(c, setting::RECOVERY_PASSPHRASE).await
+    })
+    .await?;
     let set = created_at.is_some();
     Ok(Json(ReadResponse { set, created_at }))
 }

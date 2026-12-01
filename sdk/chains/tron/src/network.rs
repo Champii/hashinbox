@@ -1,7 +1,7 @@
 //! [`Network`]: a Tron network's identity, and the native currency.
 
-use anyhow::ensure;
 use base::Chain;
+use error::ensure;
 
 /// The native currency's name.
 pub const TRX_NAME: &str = "Tron";
@@ -41,14 +41,18 @@ impl Network {
     /// # Errors
     ///
     /// When either is malformed.
-    pub fn validate(&self) -> anyhow::Result<()> {
+    pub fn validate(&self) -> error::Result<()> {
         let hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
         ensure!(
             self.genesis.len() == 64 && self.genesis.chars().all(hex),
+            InvalidArgument,
+            reason = "invalid_config",
             "Tron genesis id must be 64 lowercase hex digits"
         );
         ensure!(
             !self.slug.trim().is_empty(),
+            InvalidArgument,
+            reason = "invalid_config",
             "Tron network needs a non-empty slug"
         );
         Ok(())

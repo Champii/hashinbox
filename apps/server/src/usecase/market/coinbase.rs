@@ -5,8 +5,8 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Error, anyhow};
 use base::Decimal;
+use error::Error;
 use serde_json::Value;
 
 use super::{
@@ -65,7 +65,7 @@ impl Market for Coinbase {
 fn parse(body: &Value, assets: &[NetworkAsset]) -> Result<BTreeMap<String, Decimal>, Error> {
     let products = body["products"]
         .as_array()
-        .ok_or_else(|| anyhow!("no products"))?;
+        .ok_or_else(|| Error::unavailable("no products"))?;
     let mut prices = BTreeMap::new();
     for row in products {
         let Some(asset) = assets

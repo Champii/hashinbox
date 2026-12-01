@@ -436,7 +436,7 @@ final readonly class CreateKeyRequest
 
 /**
  * `POST /v1/session` body: `email` and `password` or `passphrase` (and
- * `totp`) log in; with `Authorization: Bearer his/…`, the key's session,
+ * the `X-Totp` header) log in; with `Authorization: Bearer his/…`, the key's session,
  * for `sub`.
  */
 final readonly class CreateSessionRequest
@@ -451,8 +451,7 @@ final readonly class CreateSessionRequest
      *     absent.
      * @param ?string $sub A key's session: who it is for (a customer); logged, grants
      *     nothing.
-     * @param ?string $totp A login: the 6-digit two-factor code, when it is on.
-     * @param ?int $ttl Seconds it lasts, 1 to 86400; 43200 when absent.
+     * @param ?int $ttl Seconds it lasts, 1 or more; 43200 when absent.
      */
     public function __construct(
         public ?string $email = null,
@@ -460,7 +459,6 @@ final readonly class CreateSessionRequest
         public ?string $password = null,
         public ?array $scopes = null,
         public ?string $sub = null,
-        public ?string $totp = null,
         public ?int $ttl = null,
     ) {}
 
@@ -475,7 +473,6 @@ final readonly class CreateSessionRequest
             password: isset($data['password']) ? Json::string($data['password']) : null,
             scopes: isset($data['scopes']) ? Json::map($data['scopes'], scopeGroupFromJson(...)) : null,
             sub: isset($data['sub']) ? Json::string($data['sub']) : null,
-            totp: isset($data['totp']) ? Json::string($data['totp']) : null,
             ttl: isset($data['ttl']) ? Json::int($data['ttl']) : null,
         );
     }
@@ -500,9 +497,6 @@ final readonly class CreateSessionRequest
         }
         if ($this->sub !== null) {
             $data['sub'] = $this->sub;
-        }
-        if ($this->totp !== null) {
-            $data['totp'] = $this->totp;
         }
         if ($this->ttl !== null) {
             $data['ttl'] = $this->ttl;
@@ -732,22 +726,62 @@ final readonly class CreatedUser
 }
 
 /**
- * A failure: its kind, its message, and what a client acts on. The body of
- * every error response.
+ * What a client needs past the reason: the fields that failed their check
+ * and string metadata (`{"scope": "…"}`). Each part is absent when empty.
+ */
+final readonly class Details
+{
+    /**
+     * @param list<Field>|null $fields The input fields that failed their check.
+     * @param array<string, string>|null $metadata Metadata of the reason, as strings.
+     */
+    public function __construct(public ?array $fields = null, public ?array $metadata = null) {}
+
+    /**
+     * @param array<string, mixed> $data
+     */
+    public static function fromJson(array $data): self
+    {
+        return new self(
+            fields: isset($data['fields']) ? Json::list(
+                $data['fields'],
+                static fn(mixed $v): Field => Field::fromJson(Json::object($v)),
+            ) : null,
+            metadata: isset($data['metadata']) ? Json::map($data['metadata'], Json::string(...)) : null,
+        );
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function toJson(): array
+    {
+        $data = [];
+        if ($this->fields !== null) {
+            $data['fields'] = array_map(static fn(Field $v): mixed => (object) $v->toJson(), $this->fields);
+        }
+        if ($this->metadata !== null) {
+            $data['metadata'] = (object) $this->metadata;
+        }
+        return $data;
+    }
+}
+
+/**
+ * A failure: its kind, its message, what a client acts on, and its cause.
  */
 final readonly class Error
 {
     /**
-     * @param Kind $kind What kind of failure: the response's status follows from it.
+     * @param Kind $kind What kind of failure.
      * @param string $message What went wrong, for people.
-     * @param array<string, string>|null $metadata Details of the reason, as strings: `{"scope": "…"}`.
-     * @param ?string $reason A fixed machine string a client acts on: `wrong_credentials`,
-     *     `totp_required`, `session_expired`, `missing_scope`.
+     * @param ?Details $details The fields that failed and the reason's metadata.
+     * @param ?string $reason A fixed machine string a client acts on: `totp_required`.
      */
     public function __construct(
         public Kind $kind,
         public string $message,
-        public ?array $metadata = null,
+        public ?Details $details = null,
         public ?string $reason = null,
     ) {}
 
@@ -757,9 +791,9 @@ final readonly class Error
     public static function fromJson(array $data): self
     {
         return new self(
+            details: isset($data['details']) ? Details::fromJson(Json::object($data['details'])) : null,
             kind: Kind::from(Json::string(Json::field($data, 'kind'))),
             message: Json::string(Json::field($data, 'message')),
-            metadata: isset($data['metadata']) ? Json::map($data['metadata'], Json::string(...)) : null,
             reason: isset($data['reason']) ? Json::string($data['reason']) : null,
         );
     }
@@ -770,8 +804,8 @@ final readonly class Error
     public function toJson(): array
     {
         $data = ['kind' => $this->kind->value, 'message' => $this->message];
-        if ($this->metadata !== null) {
-            $data['metadata'] = (object) $this->metadata;
+        if ($this->details !== null) {
+            $data['details'] = (object) $this->details->toJson();
         }
         if ($this->reason !== null) {
             $data['reason'] = $this->reason;
@@ -792,6 +826,37 @@ enum FeeLevel: string
     case Low = 'low';
     case Normal = 'normal';
     case High = 'high';
+}
+
+/**
+ * One input field that failed its check.
+ */
+final readonly class Field
+{
+    /**
+     * @param string $field The field's path in the input: `email`, `outputs.0.amount`.
+     * @param string $message What is wrong with it, for people.
+     */
+    public function __construct(public string $field, public string $message) {}
+
+    /**
+     * @param array<string, mixed> $data
+     */
+    public static function fromJson(array $data): self
+    {
+        return new self(
+            field: Json::string(Json::field($data, 'field')),
+            message: Json::string(Json::field($data, 'message')),
+        );
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function toJson(): array
+    {
+        return ['field' => $this->field, 'message' => $this->message];
+    }
 }
 
 /**
@@ -1069,21 +1134,26 @@ final readonly class KeyList
 }
 
 /**
- * What kind of failure an [`Error`] is: gRPC's status codes, each one
- * HTTP status.
+ * What kind of failure an [`Error`] is: gRPC's status codes but `OK`.
  */
 enum Kind: string
 {
+    case Cancelled = 'cancelled';
+    case Unknown = 'unknown';
     case InvalidArgument = 'invalid_argument';
-    case FailedPrecondition = 'failed_precondition';
-    case AlreadyExists = 'already_exists';
+    case DeadlineExceeded = 'deadline_exceeded';
     case NotFound = 'not_found';
-    case Unauthenticated = 'unauthenticated';
+    case AlreadyExists = 'already_exists';
     case PermissionDenied = 'permission_denied';
     case ResourceExhausted = 'resource_exhausted';
-    case DeadlineExceeded = 'deadline_exceeded';
-    case Unavailable = 'unavailable';
+    case FailedPrecondition = 'failed_precondition';
+    case Aborted = 'aborted';
+    case OutOfRange = 'out_of_range';
+    case Unimplemented = 'unimplemented';
     case Internal = 'internal';
+    case Unavailable = 'unavailable';
+    case DataLoss = 'data_loss';
+    case Unauthenticated = 'unauthenticated';
 }
 
 /**
@@ -4069,33 +4139,6 @@ final readonly class TwoFactor
     public function toJson(): array
     {
         return ['confirmed_at' => $this->confirmedAt, 'created_at' => $this->createdAt];
-    }
-}
-
-/**
- * A two-factor code.
- */
-final readonly class TwoFactorCode
-{
-    /**
-     * @param string $code The 6 digits the authenticator app shows.
-     */
-    public function __construct(public string $code) {}
-
-    /**
-     * @param array<string, mixed> $data
-     */
-    public static function fromJson(array $data): self
-    {
-        return new self(code: Json::string(Json::field($data, 'code')));
-    }
-
-    /**
-     * @return array<string, mixed>
-     */
-    public function toJson(): array
-    {
-        return ['code' => $this->code];
     }
 }
 

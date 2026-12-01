@@ -39,7 +39,7 @@ impl Reply {
         Self::result(method, Ok(raw))
     }
 
-    /// Replies with a server error object ([`Error::Remote`]).
+    /// Replies with a server error object ([`crate::Error::Remote`]).
     #[must_use]
     pub fn failure(method: &'static str, code: i64, message: &str) -> Self {
         let failure = Failure {
@@ -47,7 +47,7 @@ impl Reply {
             message: message.to_owned(),
             data: None,
         };
-        Self::result(method, Err(Error::Remote(failure)))
+        Self::result(method, Err(failure.into()))
     }
 
     /// Replies with any outcome, a transport [`Error`] included. In a batch,

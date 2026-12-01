@@ -6,22 +6,20 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ::trigger::{
-    Class,
     actions::{Call, Registry},
     conditions::Logic,
     selection::Selector,
 };
 use base::Container;
 use diesel::OptionalExtension as _;
-use dsql::{Conn, Page};
+use dsql::Conn;
 
 use super::Transport;
-use crate::error::Error;
 use crate::models::{
     self, Trigger,
     trigger::{self as triggers, Check, Filter},
-    trigger_run::{self, Run},
 };
+use error::{Error, Kind, Wrap as _, bail, ensure};
 
 /// A trigger as written: its rules on one network, and the id a create
 /// names it by.
@@ -58,22 +56,13 @@ impl Definition {
     }
 }
 
-/// A page of triggers in id order.
-///
-/// # Errors
-///
-/// The read.
-pub(crate) async fn list_page(conn: &mut Conn, page: Page<String>) -> Result<Vec<Trigger>, Error> {
-    Ok(triggers::db::find_page(conn, page).await?)
-}
-
 /// Stores `definitions` as one group, all or none: 1 to 16 triggers, each
-/// with its own id, all on one configured network.
+/// with its own id, all on one configured network (the batch validated by
+/// the caller).
 ///
 /// # Errors
 ///
-/// Invalid for a batch out of size, a trigger without an id, several
-/// networks, a repeated id, or a broken rule; not found for an unconfigured network or what
+/// Invalid for a broken rule; not found for an unconfigured network or what
 /// an action's input names; already exists for an id taken; the store.
 pub(crate) async fn create(
     container: &Container<Transport>,
@@ -82,29 +71,13 @@ pub(crate) async fn create(
     definitions: Vec<Definition>,
 ) -> Result<Vec<Trigger>, Error> {
     let now = now()?;
-    if definitions.is_empty() || definitions.len() > 16 {
-        return Err(Error::invalid_argument("a batch holds 1 to 16 triggers"));
-    }
     // One group for the whole batch, so it can be found (and removed) together.
     let group = uuid::Uuid::now_v7().to_string();
     let mut rows: Vec<Trigger> = Vec::with_capacity(definitions.len());
     for definition in definitions {
-        let Some(id) = definition.id.clone() else {
-            return Err(Error::invalid_argument(
-                "every trigger of a batch needs an id",
-            ));
-        };
-        if rows.iter().any(|row| row.id == id) {
-            return Err(Error::invalid_argument("a batch repeats a trigger id"));
-        }
-        if rows.first().is_some_and(|first| {
-            (first.chain.as_str(), first.network.as_str())
-                != (definition.chain.as_str(), definition.network.as_str())
-        }) {
-            return Err(Error::invalid_argument(
-                "every trigger of a batch is on one network",
-            ));
-        }
+        // A missing id is the request's to refuse; an empty one fails the
+        // trigger's own check.
+        let id = definition.id.clone().unwrap_or_default();
         let row = definition.trigger(id, group.clone(), now, now);
         check(container, actions, &row)?;
         rows.push(row);
@@ -117,7 +90,7 @@ pub(crate) async fn create(
                 .optional()?
                 .is_some()
             {
-                return anyhow::Ok(Some(row.id.clone()));
+                return Ok::<_, error::Error>(Some(row.id.clone()));
             }
         }
         triggers::db::insert(tx, rows.clone()).await?;
@@ -125,9 +98,7 @@ pub(crate) async fn create(
     })
     .await?;
     if let Some(taken) = taken {
-        return Err(Error::already_exists(format!(
-            "a trigger with id {taken} exists"
-        )));
+        bail!(AlreadyExists, "a trigger with id {taken} exists");
     }
     Ok(rows)
 }
@@ -144,12 +115,12 @@ pub(crate) async fn read(conn: &mut Conn, id: String) -> Result<Trigger, Error> 
         .ok_or_else(|| Error::not_found("no such trigger"))
 }
 
-/// Replaces trigger `id` with `definition`, keeping its id, creation time
-/// and group.
+/// Replaces trigger `id` with `definition` (naming no id, validated by the
+/// caller), keeping its id, creation time and group.
 ///
 /// # Errors
 ///
-/// Invalid for a definition naming an id, or a broken rule; not found for no
+/// Invalid for a broken rule; not found for no
 /// such trigger, an unconfigured network, or what an action's input names;
 /// the store.
 pub(crate) async fn replace(
@@ -159,9 +130,6 @@ pub(crate) async fn replace(
     id: String,
     definition: Definition,
 ) -> Result<Trigger, Error> {
-    if definition.id.is_some() {
-        return Err(Error::invalid_argument("a trigger's id never changes"));
-    }
     let kept = read(conn, id.clone()).await?;
     let definition = Definition {
         enabled: definition.enabled.or(Some(kept.enabled)),
@@ -170,9 +138,7 @@ pub(crate) async fn replace(
     let row = definition.trigger(id, kept.group_id, kept.created_at, now()?);
     check(container, actions, &row)?;
     let changed = triggers::db::update(conn, &row).await?;
-    if changed == 0 {
-        return Err(Error::not_found("no such trigger"));
-    }
+    ensure!(changed != 0, NotFound, "no such trigger");
     Ok(row)
 }
 
@@ -183,23 +149,8 @@ pub(crate) async fn replace(
 /// Not found for no such trigger; the store.
 pub(crate) async fn delete(conn: &mut Conn, id: String) -> Result<(), Error> {
     let deleted = triggers::db::delete(conn, &id).await?;
-    if deleted == 0 {
-        return Err(Error::not_found("no such trigger"));
-    }
+    ensure!(deleted != 0, NotFound, "no such trigger");
     Ok(())
-}
-
-/// A page of trigger `id`'s runs, latest first.
-///
-/// # Errors
-///
-/// The read.
-pub(crate) async fn runs_page(
-    conn: &mut Conn,
-    id: String,
-    page: Page<i64>,
-) -> Result<Vec<Run>, Error> {
-    Ok(trigger_run::db::find_page(conn, &id, page).await?)
 }
 
 /// `trigger` before it is ever kept: its network configured, then the
@@ -212,23 +163,13 @@ fn check(
 ) -> Result<(), Error> {
     let network = base::Network::new(base::Chain::new(&trigger.chain), trigger.network.clone());
     let assets = &container.service(&network)?.assets;
-    trigger.validate(actions, &network, assets).map_err(refused)
-}
-
-/// A broken rule: not found when an action's input names something not
-/// configured here, invalid for every other rule (an unknown action is a
-/// malformed body).
-fn refused(error: ::trigger::Error) -> Error {
-    match error.class {
-        Class::NotConfigured => Error::not_found(error.message()),
-        _ => Error::invalid_argument(error.message()),
-    }
+    trigger.validate(actions, &network, assets)
 }
 
 /// Unix ms.
 fn now() -> Result<i64, Error> {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|error| Error::internal(error.to_string()))?;
-    i64::try_from(elapsed.as_millis()).map_err(|error| Error::internal(error.to_string()))
+        .wrap(Kind::Internal)?;
+    i64::try_from(elapsed.as_millis()).wrap(Kind::Internal)
 }

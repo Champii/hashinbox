@@ -9,7 +9,7 @@ use super::Stores;
 use crate::models::wallet_index;
 
 impl Holdings for Stores {
-    fn holds<'a>(&'a self, spends: &'a Spends) -> Future<'a, anyhow::Result<Vec<bool>>> {
+    fn holds<'a>(&'a self, spends: &'a Spends) -> Future<'a, ::error::Result<Vec<bool>>> {
         Box::pin(async move {
             let wanted = spends.recipients();
             let held: BTreeSet<(Address, Asset)> = dsql::with_conn(&self.db, async |c| {

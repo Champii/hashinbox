@@ -13,6 +13,7 @@ runner = ["tokio/time", "tokio/macros"]
 testing = []
 
 [dependencies]
+error = { path = "../error" }
 # A worker's panic fails its job instead of leaving its topic locked.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { version = "=1.49.0", default-features = false, features = ["rt", "sync"] }

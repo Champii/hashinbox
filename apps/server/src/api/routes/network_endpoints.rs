@@ -22,16 +22,18 @@ use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use error::{Error, ensure};
+
 use crate::models::Caller;
 use crate::models::Session;
 
 use super::networks::NetworkPath;
+use crate::api::IndexParams;
 use crate::{
     api::AppState,
-    models::{Endpoint, EndpointFailure, EndpointFailures, Endpoints, NetworkName},
+    models::{Endpoint, EndpointFailure, EndpointFailures, Endpoints, NetworkName, RpcEndpoints},
     usecase::networks::{self, Nodes},
 };
-use crate::{api::IndexParams, error::Error};
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
     OpenApiRouter::new()
@@ -108,6 +110,18 @@ struct NodesRequest {
 }
 
 impl NodesRequest {
+    /// Checks an add, reading nothing: one node or more. A replace is
+    /// checked whole as the list it makes ([`RpcEndpoints::validate`]).
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        ensure!(
+            !self.endpoints.is_empty(),
+            InvalidArgument,
+            field = "endpoints",
+            "add 1 to 16 nodes at once"
+        );
+        Ok(())
+    }
+
     /// The nodes, in order.
     fn nodes(self) -> Vec<rpc::Endpoint> {
         self.endpoints.into_iter().map(rpc::Endpoint::new).collect()
@@ -142,6 +156,7 @@ async fn add(
 ) -> Result<Json<EndpointsResponse>, Error> {
     scope::require!(caller, "com.hashinbox.networks.endpoints");
     let Json(request) = request?;
+    request.validate()?;
     let (container, network) = (&state.container, path.network());
     let nodes = dsql::with_conn(&state.db, async |c| {
         networks::add_endpoints(container, c, &state.queue, &network, request.nodes()).await
@@ -181,9 +196,11 @@ async fn replace(
 ) -> Result<Json<EndpointsResponse>, Error> {
     scope::require!(caller, "com.hashinbox.networks.endpoints");
     let Json(request) = request?;
+    let nodes = RpcEndpoints::new(request.nodes());
+    nodes.validate()?;
     let (container, network) = (&state.container, path.network());
     let nodes = dsql::with_conn(&state.db, async |c| {
-        networks::replace_endpoints(container, c, &state.queue, &network, request.nodes()).await
+        networks::replace_endpoints(container, c, &state.queue, &network, nodes).await
     })
     .await?;
     Ok(Json(nodes.into()))
@@ -267,16 +284,24 @@ struct AddManyRequest {
 }
 
 impl AddManyRequest {
-    /// The nodes, each with its network, in order: 1 to 64.
-    fn nodes(self) -> Result<Vec<(base::Network, rpc::Endpoint)>, Error> {
-        if self.nodes.is_empty() || self.nodes.len() > 64 {
-            return Err(Error::invalid_argument("add 1 to 64 nodes at once"));
-        }
+    /// Checks it, reading nothing: 1 to 64 nodes.
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        ensure!(
+            (1..=64).contains(&self.nodes.len()),
+            InvalidArgument,
+            field = "nodes",
+            "add 1 to 64 nodes at once"
+        );
+        Ok(())
+    }
+
+    /// Each node with its network, in order.
+    fn nodes(self) -> Vec<(base::Network, rpc::Endpoint)> {
         let nodes = self.nodes.into_iter().map(|node| {
             let network = base::Network::new(base::Chain::new(node.chain), node.network);
             (network, rpc::Endpoint::new(node.endpoint))
         });
-        Ok(nodes.collect())
+        nodes.collect()
     }
 }
 
@@ -315,7 +340,8 @@ async fn add_many(
 ) -> Result<Json<AddManyResponse>, Error> {
     scope::require!(caller, "com.hashinbox.networks.endpoints");
     let Json(request) = request?;
-    let nodes = request.nodes()?;
+    request.validate()?;
+    let nodes = request.nodes();
     let changed = dsql::with_conn(&state.db, async |c| {
         networks::add_endpoints_each(&state.container, c, &state.queue, nodes).await
     });

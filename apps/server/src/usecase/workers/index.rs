@@ -87,10 +87,8 @@ impl Target {
     /// # Errors
     /// The read, as a store failure.
     pub(crate) async fn indexed(db: &Db) -> Result<Vec<Self>, StoreError> {
-        let backend = |error: anyhow::Error| StoreError::Backend(format!("{error:#}"));
-        let rows = dsql::with_conn(db, models::network::db::find_all)
-            .await
-            .map_err(backend)?;
+        let rows = dsql::with_conn(db, models::network::db::find_all).await?;
+
         let indexed = rows.iter().filter(|network| network.enabled);
         Ok(indexed.map(|network| Self::from(&network.key())).collect())
     }
@@ -220,7 +218,7 @@ impl Index {
                     models::network_index::db::save(c, &network, &step).await
                 });
                 if let Err(error) = saved.await {
-                    return Ack::Retry(format!("{error:#}"));
+                    return Ack::from(error);
                 }
             }
             let tip = after.tip;
@@ -237,7 +235,7 @@ impl Index {
                 }
                 // Its last node went during the step: stopped as above.
                 Err(_) if !self.container.has_node(&network) => return Ack::Idle,
-                Err(error) => return Ack::Retry(format!("{error:#}")),
+                Err(error) => return Ack::from(error),
             }
         }
         Ack::Again(now, closed)

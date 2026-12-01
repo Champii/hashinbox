@@ -76,7 +76,7 @@ pub trait IntoIndex<I>: Send + Sync {
     /// # Errors
     ///
     /// When the chain cannot answer, or refuses the target.
-    fn index(&self) -> Future<'_, anyhow::Result<I>>;
+    fn index(&self) -> Future<'_, error::Result<I>>;
 }
 
 /// What one kind's `skip` did ([`crate::Indexes::skip`]).

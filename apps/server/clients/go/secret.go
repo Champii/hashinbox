@@ -17,9 +17,6 @@ import (
 	"time"
 )
 
-// MaxTTL is the longest a session lasts: the server refuses more.
-const MaxTTL = 24 * time.Hour
-
 // defaultTTL is a signed session's life when none is asked.
 const defaultTTL = 10 * time.Minute
 
@@ -76,7 +73,7 @@ func WithSubject(subject string) IssueOption {
 	return func(i *issue) { i.subject = subject }
 }
 
-// WithTTL is how long the session lasts, whole seconds, 1 s to MaxTTL; 10
+// WithTTL is how long the session lasts, whole seconds, 1 s at least; 10
 // minutes when not given.
 func WithTTL(ttl time.Duration) IssueOption {
 	return func(i *issue) { i.ttl = ttl }
@@ -91,8 +88,8 @@ func (s Secret) Issue(opts ...IssueOption) (Session, error) {
 		opt(&i)
 	}
 	ttl := int64(i.ttl / time.Second)
-	if ttl < 1 || i.ttl > MaxTTL {
-		return Session{}, fmt.Errorf("hashinbox: a session lasts 1 s to %s, not %s", MaxTTL, i.ttl)
+	if ttl < 1 {
+		return Session{}, fmt.Errorf("hashinbox: a session lasts 1 s at least, not %s", i.ttl)
 	}
 	iat := now().Unix()
 	c := claims{Iss: s.ID, Sub: i.subject, Iat: iat, Exp: iat + ttl, Scopes: i.scopes.Pack()}

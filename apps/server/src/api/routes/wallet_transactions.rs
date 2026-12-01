@@ -14,12 +14,12 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::models::Caller;
 
-use crate::error::Error;
 use crate::{
     api::AppState,
     models::wallet::WalletId,
     usecase::wallets::{self, Transfer},
 };
+use error::Error;
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
     OpenApiRouter::new().routes(routes!(send))

@@ -1,13 +1,13 @@
 """Hand-written: what the generated operations (operations.py) and models
-(models.py) use, and the default `Client` over httpx. cligen (via
+(models.py) use, and `HttpClient`, the client over httpx. cligen (via
 apps/server/build.rs) writes those two files beside this; it never touches
 this file."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
-import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from types import TracebackType
@@ -16,17 +16,21 @@ from urllib.parse import quote
 
 import httpx
 
-from .scope import Scopes, escape_id, fill
+from .scope import escape_id, fill
 
 __all__ = [
     "ApiError",
     "Client",
     "Event",
     "Granted",
+    "HttpClient",
+    "Middleware",
     "Operation",
     "RawEvent",
     "Reason",
     "Request",
+    "Retry",
+    "Sent",
     "Stream",
     "Streamer",
     "can",
@@ -90,6 +94,13 @@ class Event(Generic[T]):
     event: str
     data: T
     id: str | None = None
+
+
+class Client(Protocol):
+    """Sends a request: its 2xx body decoded (None when empty), else an
+    `ApiError`."""
+
+    async def send(self, request: Request) -> Any: ...
 
 
 class Streamer(Protocol):
@@ -236,10 +247,8 @@ class Stream(Generic[T]):
             try:
                 response = await self._connect(self.cursor)
             except ApiError as error:
-                if error.status < 500 and error.status != 429:
+                if not _retried(error):
                     raise
-            except httpx.TransportError:
-                pass
             else:
                 delay = self.backoff
                 self._response = response
@@ -271,14 +280,18 @@ class Stream(Generic[T]):
             delay = min(delay * 2, self.max_backoff)
 
 
+def _retried(error: ApiError) -> bool:
+    """Whether a failed connect is tried again: no answer (a network
+    error), a 5xx or a 429."""
+    return error.status == 0 or error.status >= 500 or error.status == 429
+
+
 def _raw(raw: RawEvent) -> RawEvent:
     return raw
 
 
 # The models import the helpers above from this module, so these come after.
-from .models import CreateSessionRequest, IssuedSession, Kind
-from .secret import Secret
-from .session import Session
+from .models import Details, Kind
 
 
 class Reason:
@@ -288,21 +301,22 @@ class Reason:
     # password or the code of a two-factor change (401).
     WRONG_CREDENTIALS = "wrong_credentials"
     # The password was right and the user's two-factor code is needed: ask
-    # it, post again (401).
+    # it, send it as `X-Totp` (401).
     TOTP_REQUIRED = "totp_required"
     # A genuine session (or key) no longer accepted: expired, or invalidated
     # since it was issued (401). Log in again.
     SESSION_EXPIRED = "session_expired"
-    # The caller lacks a scope; metadata `scope` names it (403).
+    # The caller lacks a scope; details' metadata `scope` names it (403).
     MISSING_SCOPE = "missing_scope"
 
 
 class ApiError(Exception):
     """Any failure as the API's error: `kind`, `message`, `reason` (what a
     client acts on: `wrong_credentials`, `totp_required`,
-    `session_expired`, `missing_scope`), `metadata`, and the answer's
-    `status` (0 when none came). A plain value; `of` turns anything into
-    one."""
+    `session_expired`, `missing_scope`), `details` (the fields that failed
+    their check, the reason's metadata), and the answer's `status` (0 when
+    none came). A plain value; `from_response` reads one from an answer,
+    `wrap` turns anything into one."""
 
     def __init__(
         self,
@@ -310,7 +324,7 @@ class ApiError(Exception):
         *,
         kind: Kind = Kind.UNAVAILABLE,
         reason: str | None = None,
-        metadata: dict[str, str] | None = None,
+        details: Details | None = None,
         status: int = 0,
     ) -> None:
         super().__init__(message)
@@ -318,82 +332,125 @@ class ApiError(Exception):
         self.kind = kind
         self.message = message
         self.reason = reason
-        self.metadata = metadata or {}
+        self.details = details or Details()
 
     @classmethod
-    def of(cls, error: object) -> ApiError:
-        """Anything as an `ApiError`: itself when one; an answer (an
-        `httpx.Response`, read) in the API's error shape that error, with
-        its status; any other answer (an HTML 502 from a proxy, an empty
-        body, other JSON, as `health_get`'s 503 `Report`) `unavailable`,
-        its status, its text's first 1024 characters as
-        `metadata["response"]`; an exception `unavailable`, its message,
-        itself as `__cause__`; anything else `unavailable`, `str` of it."""
-        if isinstance(error, ApiError):
-            return error
-        if isinstance(error, httpx.Response):
-            return cls._answer(error.status_code, error.text)
-        wrapped = cls(str(error))
-        if isinstance(error, BaseException):
-            wrapped.__cause__ = error
-        return wrapped
-
-    @classmethod
-    def _answer(cls, status: int, text: str) -> ApiError:
-        """The error a `status` answer with body `text` is."""
+    async def from_response(cls, response: httpx.Response) -> ApiError:
+        """The error of a non-2xx `response`, its body read: in the API's
+        error shape that error, with its status; any other body (an HTML 502
+        from a proxy, an empty body, other JSON, as `health_get`'s 503
+        `Report`) the kind of its status (`_STATUS_KINDS`), its text's first
+        1024 characters as `details.metadata["response"]`."""
+        await response.aread()
+        status, text = response.status_code, response.text
         try:
             body: Any = json.loads(text)
         except ValueError:
             body = None
         error = body if isinstance(body, dict) else {}
         kind, message = error.get("kind"), error.get("message")
-        reason, metadata = error.get("reason"), error.get("metadata")
+        reason, details = error.get("reason"), error.get("details")
         if (
             kind not in list(Kind)
             or not isinstance(message, str)
             or not isinstance(reason, str | None)
-            or not isinstance(metadata, dict | None)
+            or not (details is None or _is_details(details))
         ):
             return cls(
                 f"could not parse the response (HTTP {status})",
-                metadata={"response": text[:1024]},
+                kind=_status_kind(status),
+                details=Details(metadata={"response": text[:1024]}),
                 status=status,
             )
         return cls(
-            message, kind=Kind(kind), reason=reason, metadata=metadata, status=status
+            message,
+            kind=Kind(kind),
+            reason=reason,
+            details=Details.from_json(details or {}),
+            status=status,
         )
 
+    @classmethod
+    def wrap(cls, error: object, kind: Kind = Kind.UNKNOWN) -> ApiError:
+        """`error` as an `ApiError`: itself when one; else `kind`, its
+        message (`str` of it), it as `__cause__`."""
+        if isinstance(error, ApiError):
+            return error
+        wrapped = cls(str(error), kind=kind)
+        if isinstance(error, BaseException):
+            wrapped.__cause__ = error
+        return wrapped
 
-def missing_scope(operation: str, scope: str) -> ApiError:
-    """The server's 403 for a call `operation` lacking `scope`, refused
-    here, unsent."""
-    return ApiError(
-        f"{operation} needs scope {scope}",
-        kind=Kind.PERMISSION_DENIED,
-        reason=Reason.MISSING_SCOPE,
-        metadata={"scope": scope, "operation": operation},
-        status=403,
+
+def _is_details(value: Any) -> bool:
+    """Whether `value` is the API's `Details`: an object, its `fields` (if
+    set) objects of a string `field` and `message`, its `metadata` (if set)
+    of strings."""
+    if not isinstance(value, dict):
+        return False
+    fields, metadata = value.get("fields"), value.get("metadata")
+    if fields is not None and not (
+        isinstance(fields, list)
+        and all(
+            isinstance(f, dict)
+            and isinstance(f.get("field"), str)
+            and isinstance(f.get("message"), str)
+            for f in fields
+        )
+    ):
+        return False
+    return metadata is None or (
+        isinstance(metadata, dict)
+        and all(isinstance(v, str) for v in metadata.values())
     )
 
 
-# How long before its `exp` a self-signed session is replaced, seconds.
-REFRESH = 60
+@dataclass(kw_only=True)
+class Sent:
+    """A request about to be sent, as middleware sees and edits it."""
+
+    operation: Operation
+    # The operation's request: its path, query and body.
+    request: Request
+    url: httpx.URL
+    headers: httpx.Headers
+    # The JSON body; None when none.
+    body: str | None = None
 
 
-class Client:
+# Sends a `Sent` (edited or not) through the whole chain again: its final
+# response.
+Retry = Callable[[Sent], Awaitable[httpx.Response]]
+
+
+class Middleware:
+    """What an `HttpClient` runs around each request: every `before` in the
+    order `use` added them (to edit the headers, or refuse it by raising),
+    then the request, then every `after` in that order, each handed the
+    response the one before returned (to inspect it, keep what it says, or
+    replace it: None keeps it). `retry(sent)` sends `sent` through the
+    whole chain again and resolves to its final response; a middleware that
+    retries guards against its own loops. A call returns only once every
+    hook of every attempt has. Both do nothing here: override either."""
+
+    async def before(self, sent: Sent) -> None:
+        return None
+
+    async def after(
+        self, sent: Sent, response: httpx.Response, retry: Retry
+    ) -> httpx.Response | None:
+        return None
+
+
+class HttpClient:
     """The hashinbox API over httpx: the `Client` and `Streamer` of every
-    generated operation, with the session it sends.
+    generated operation. Sessions are middleware (`use`): see `session`,
+    `totp`, `renew`, `token`.
 
-    - `session`: a JWT session to send (a login's, or one a backend issued).
-    - `secret`: a key; the client signs its own sessions with it (the secret
-      never goes over the wire): `scopes`, or the key's own (read once),
-      lasting `ttl` seconds, signed anew within 60 s of expiry or after a
-      401 `session_expired` (retried once). This machine's clock must be
-      within 60 s of the server's.
-    - `http`: an httpx.AsyncClient to send with (its transport, proxies);
-      not closed by this one.
-    - `check_scopes`: refuse locally, unsent, a call the session's scopes
-      do not cover: the server's 403 `missing_scope` `ApiError`.
+    - `http`: an httpx.AsyncClient to send with (its transport, proxies,
+      default headers); not closed by this one.
+    - `timeout`: seconds each phase of a call may take (a stream's reads
+      wait as long as it takes).
     - `backoff`, `max_backoff`: a stream's waits, seconds, before it
       reconnects after a failure (see `Stream`).
     """
@@ -402,27 +459,17 @@ class Client:
         self,
         base_url: str,
         *,
-        session: Session | None = None,
-        secret: Secret | None = None,
-        scopes: Scopes | str | None = None,
-        ttl: int = 600,
         http: httpx.AsyncClient | None = None,
         timeout: float = 30.0,
-        check_scopes: bool = True,
         backoff: float = 0.5,
         max_backoff: float = 8.0,
     ) -> None:
         self.base_url = base_url.rstrip("/")
-        self._session = session
-        self._secret = secret
-        self._scopes = Scopes.parse(scopes) if isinstance(scopes, str) else scopes
-        self._ttl = ttl
         self._owned = http is None
         self._http = http or httpx.AsyncClient()
         self._timeout = timeout
-        self._check_scopes = check_scopes
-        self._signing = asyncio.Lock()
         self._backoff = (backoff, max_backoff)
+        self._middleware: list[Middleware] = []
 
     async def __aenter__(self) -> Self:
         return self
@@ -440,27 +487,34 @@ class Client:
         if self._owned:
             await self._http.aclose()
 
-    @property
-    def session(self) -> Session | None:
-        """The session sent."""
-        return self._session
-
-    @session.setter
-    def session(self, session: Session | None) -> None:
-        self._session = session
+    def use(self, middleware: Middleware) -> Self:
+        """Adds `middleware` after those added before."""
+        self._middleware.append(middleware)
+        return self
 
     async def send(self, request: Request) -> Any:
-        """`request` sent with the session: its 2xx body decoded (None when
-        empty), else an `ApiError`."""
-        response = await self._exchange(request)
-        return response.json() if response.content else None
+        """`request` sent through the middleware: its 2xx body decoded (None
+        when empty), else an `ApiError`."""
+        try:
+            response = await self._exchange(request)
+            return response.json() if response.content else None
+        except ApiError:
+            raise
+        except Exception as error:
+            raise ApiError.wrap(error) from error
 
     def open(self, request: Request) -> Stream[RawEvent]:
         """`request`'s server-sent events, as read, reconnecting each window
-        until it is done or stopped (see `Stream`)."""
+        until it is done or stopped (see `Stream`); each connect runs the
+        middleware."""
 
-        def connect(cursor: str | None) -> Awaitable[httpx.Response]:
-            return self._exchange(request, stream=True, cursor=cursor)
+        async def connect(cursor: str | None) -> httpx.Response:
+            try:
+                return await self._exchange(request, stream=True, cursor=cursor)
+            except ApiError:
+                raise
+            except Exception as error:
+                raise ApiError.wrap(error) from error
 
         backoff, max_backoff = self._backoff
         return Stream(connect, _raw, backoff=backoff, max_backoff=max_backoff)
@@ -469,126 +523,78 @@ class Client:
         """`request`'s server-sent events, their data decoded from JSON."""
         return self.open(request).map(lambda raw: Event(raw.event, data(raw), raw.id))
 
-    async def login(
-        self,
-        email: str,
-        password: str | None = None,
-        passphrase: str | None = None,
-        totp: str | None = None,
-    ) -> IssuedSession:
-        """Logs in (no `Authorization` sent) and keeps the session. A wrong
-        email, password, passphrase or code raises an `ApiError` with reason
-        `wrong_credentials`; a missing code, `totp_required` (ask it, call
-        again with `totp`)."""
-        from .operations import SessionCreateRequest
-
-        body = CreateSessionRequest(
-            email=email, password=password, passphrase=passphrase, totp=totp
-        )
-        request = SessionCreateRequest(body=body)
-        response = await self._exchange(request, anonymous=True)
-        issued = IssuedSession.from_json(response.json())
-        self._session = Session.parse(issued.token)
-        return issued
-
-    async def logout(self, all: bool = False) -> None:
-        """Forgets the session; with `all`, first has the server refuse every
-        session its issuer issued until now."""
-        from .operations import SessionDeleteRequest
-
-        try:
-            if all:
-                await self.send(SessionDeleteRequest(all=True))
-        finally:
-            self._session = None
-
-    async def _exchange(
-        self,
-        request: Request,
-        *,
-        stream: bool = False,
-        anonymous: bool = False,
-        cursor: str | None = None,
-    ) -> httpx.Response:
-        """`request` sent with the session (signed anew once on a
-        `session_expired` when a secret signs them): its 2xx response, else
-        its `ApiError` raised."""
-        retry = self._secret is not None and not anonymous
-        while True:
-            session = None if anonymous else await self._current()
-            if session is not None and self._check_scopes:
-                for scope in scopes(request):
-                    if not session.scopes.covers(scope):
-                        raise missing_scope(request.operation().id, scope)
-            response = await self._fetch(request, session, stream, cursor)
-            if response.is_success:
-                return response
-            if stream:
-                await response.aread()
-                await response.aclose()
-            error = ApiError.of(response)
-            if retry and error.status == 401 and error.reason == "session_expired":
-                retry = False
-                self._session = None
-                continue
-            raise error
-
-    async def _fetch(
-        self,
-        request: Request,
-        session: Session | None,
-        stream: bool = False,
-        cursor: str | None = None,
-    ) -> httpx.Response:
-        """One request, its response once it answers; with `cursor`, that as
-        its query's `cursor` (in place of its own). A stream's reads wait as
-        long as it takes."""
-        headers = {"Accept": "text/event-stream" if stream else "application/json"}
+    def _prepare(self, request: Request, stream: bool, cursor: str | None) -> Sent:
+        """`request` as a `Sent`, middleware not run yet; with `cursor`, that
+        as its query's `cursor` (in place of its own)."""
         query = request.query()
         if cursor is not None:
             query = [pair for pair in query if pair[0] != "cursor"]
             query.append(("cursor", cursor))
-        if session is not None:
-            headers["Authorization"] = f"Bearer {session.token}"
+        headers = httpx.Headers(
+            {"Accept": "text/event-stream" if stream else "application/json"}
+        )
         content = request.content()
         if content is not None:
             headers["Content-Type"] = "application/json"
+        return Sent(
+            operation=request.operation(),
+            request=request,
+            url=httpx.URL(self.base_url + path(request), params=tuple(query)),
+            headers=headers,
+            body=content,
+        )
+
+    async def _exchange(
+        self, request: Request, *, stream: bool = False, cursor: str | None = None
+    ) -> httpx.Response:
+        """`request` through the middleware: its 2xx response, else its
+        `ApiError` raised."""
+        attempts: list[asyncio.Task[httpx.Response]] = []
+
+        def retry(again: Sent) -> Awaitable[httpx.Response]:
+            attempt = asyncio.create_task(self._attempt(again, stream, retry))
+            attempts.append(attempt)
+            return attempt
+
+        try:
+            response = await self._attempt(
+                self._prepare(request, stream, cursor), stream, retry
+            )
+            # Each retry, those started while waiting too.
+            for attempt in attempts:
+                with contextlib.suppress(Exception):
+                    await attempt
+        finally:
+            for attempt in attempts:
+                attempt.cancel()
+        if response.is_success:
+            return response
+        error = await ApiError.from_response(response)
+        await response.aclose()
+        raise error
+
+    async def _attempt(self, sent: Sent, stream: bool, retry: Retry) -> httpx.Response:
+        """One attempt of `sent`: every `before`, the request, every
+        `after`."""
+        for middleware in self._middleware:
+            await middleware.before(sent)
         timeout = httpx.Timeout(self._timeout, read=None if stream else self._timeout)
         built = self._http.build_request(
-            request.operation().method,
-            self.base_url + path(request),
-            params=tuple(query),
-            headers=headers,
-            content=content.encode() if content is not None else None,
+            sent.operation.method,
+            sent.url,
+            headers=sent.headers,
+            content=None if sent.body is None else sent.body.encode(),
             timeout=timeout,
         )
-        return await self._http.send(built, stream=stream)
-
-    async def _current(self) -> Session | None:
-        """The session to send: the one kept, or one the secret signs when it
-        lapses within a minute."""
-        secret = self._secret
-        if secret is None:
-            return self._session
-        async with self._signing:
-            kept = self._session
-            if kept is None or kept.expires_at - time.time() <= REFRESH:
-                kept = self._session = await self._sign(secret)
-            return kept
-
-    async def _sign(self, secret: Secret) -> Session:
-        """A new session of `secret`: the scopes asked, or the key's own,
-        read once with a scopeless session."""
-        from .operations import SessionGetRequest
-
-        if self._scopes is None:
-            probe = secret.issue(ttl=REFRESH)
-            response = await self._fetch(SessionGetRequest(), probe)
-            if not response.is_success:
-                raise ApiError.of(response)
-            # Read raw: `SessionRead.kind` decodes as the error `Kind`.
-            self._scopes = Scopes.parse(response.json()["key"]["scopes"])
-        return secret.issue(self._scopes, ttl=self._ttl)
+        try:
+            response = await self._http.send(built, stream=stream)
+        except httpx.TimeoutException as error:
+            raise ApiError.wrap(error, Kind.DEADLINE_EXCEEDED) from error
+        except httpx.TransportError as error:
+            raise ApiError.wrap(error, Kind.UNAVAILABLE) from error
+        for middleware in self._middleware:
+            response = await middleware.after(sent, response, retry) or response
+        return response
 
 
 async def _events(lines: AsyncIterator[str]) -> AsyncIterator[RawEvent]:
@@ -612,3 +618,30 @@ async def _events(lines: AsyncIterator[str]) -> AsyncIterator[RawEvent]:
             buffer.append(value)
         elif name == "id":
             id = value
+
+
+_STATUS_KINDS = {
+    400: Kind.INVALID_ARGUMENT,
+    401: Kind.UNAUTHENTICATED,
+    403: Kind.PERMISSION_DENIED,
+    404: Kind.NOT_FOUND,
+    409: Kind.ALREADY_EXISTS,
+    422: Kind.FAILED_PRECONDITION,
+    429: Kind.RESOURCE_EXHAUSTED,
+    499: Kind.CANCELLED,
+    501: Kind.UNIMPLEMENTED,
+    503: Kind.UNAVAILABLE,
+    504: Kind.DEADLINE_EXCEEDED,
+}
+
+
+def _status_kind(status: int) -> Kind:
+    """The kind of a `status` answer whose body is not the API's error:
+    other 5xx `unavailable`, other 4xx `invalid_argument`."""
+    if status in _STATUS_KINDS:
+        return _STATUS_KINDS[status]
+    if status >= 500:
+        return Kind.UNAVAILABLE
+    if status >= 400:
+        return Kind.INVALID_ARGUMENT
+    return Kind.UNKNOWN

@@ -26,5 +26,5 @@ pub trait Balances: Networked + Send + Sync {
         address: &'a Address,
         asset: &'a Asset,
         at: u64,
-    ) -> Future<'a, anyhow::Result<Option<Holding>>>;
+    ) -> Future<'a, error::Result<Option<Holding>>>;
 }

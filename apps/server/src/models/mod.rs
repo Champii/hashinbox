@@ -10,7 +10,7 @@
 //! framework and no chain. A statement's first parameter is the connection
 //! it runs on; the caller owns the transaction. Rows hold what the file holds (SQLite's
 //! signed integers, exact amount text, raw hash bytes); conversions that can
-//! refuse return `anyhow` errors that never quote a stored secret.
+//! refuse return `error::Error`s that never quote a stored secret.
 
 /// A model's collection: its rows in order, read as a slice, owned by
 /// iteration, built from a `Vec` or an iterator.
@@ -70,6 +70,7 @@ pub(crate) mod schema;
 pub(crate) mod session;
 pub(crate) mod setting;
 pub(crate) mod task;
+pub(crate) mod task_job;
 pub(crate) mod transaction;
 pub(crate) mod transaction_index;
 pub(crate) mod trigger;
@@ -104,22 +105,4 @@ pub(crate) use user_2fa::User2fa;
 pub(crate) use user_key::UserKey;
 pub(crate) use wallet::Wallet;
 
-use anyhow::Context as _;
-
-/// `value` as a SQLite integer.
-///
-/// # Errors
-///
-/// When it is above `i64::MAX`.
-pub(crate) fn int(value: u64) -> anyhow::Result<i64> {
-    i64::try_from(value).context("a value is above SQLite's integer range")
-}
-
-/// A stored SQLite integer as the unsigned value it was written from.
-///
-/// # Errors
-///
-/// When it is negative, which no writer stores.
-pub(crate) fn uint(value: i64) -> anyhow::Result<u64> {
-    u64::try_from(value).context("a stored value is negative")
-}
+pub(crate) use dsql::{int, uint};

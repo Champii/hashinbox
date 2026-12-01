@@ -96,7 +96,7 @@ pub(crate) mod db {
         conn: &mut Conn,
         network: &base::Network,
         step: &NetworkIndex,
-    ) -> anyhow::Result<()> {
+    ) -> error::Result<()> {
         let position = |value: Option<u64>| value.map(int).transpose();
         diesel::sql_query(SAVE)
             .bind::<BigInt, _>(int(step.tip)?)

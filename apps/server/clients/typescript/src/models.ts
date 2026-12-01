@@ -155,7 +155,7 @@ export interface CreateKeyRequest {
 
 /**
  * `POST /v1/session` body: `email` and `password` or `passphrase` (and
- * `totp`) log in; with `Authorization: Bearer his/…`, the key's session,
+ * the `X-Totp` header) log in; with `Authorization: Bearer his/…`, the key's session,
  * for `sub`.
  */
 export interface CreateSessionRequest {
@@ -179,9 +179,7 @@ export interface CreateSessionRequest {
    * nothing.
    */
   sub?: string;
-  /** A login: the 6-digit two-factor code, when it is on. */
-  totp?: string;
-  /** Seconds it lasts, 1 to 86400; 43200 when absent. */
+  /** Seconds it lasts, 1 or more; 43200 when absent. */
   ttl?: number;
 }
 
@@ -270,20 +268,25 @@ export interface CreatedUser {
 }
 
 /**
- * A failure: its kind, its message, and what a client acts on. The body of
- * every error response.
+ * What a client needs past the reason: the fields that failed their check
+ * and string metadata (`{"scope": "…"}`). Each part is absent when empty.
  */
+export interface Details {
+  /** The input fields that failed their check. */
+  fields?: Field[];
+  /** Metadata of the reason, as strings. */
+  metadata?: Record<string, string>;
+}
+
+/** A failure: its kind, its message, what a client acts on, and its cause. */
 export interface Error {
-  /** What kind of failure: the response's status follows from it. */
+  /** The fields that failed and the reason's metadata. */
+  details?: Details;
+  /** What kind of failure. */
   kind: Kind;
   /** What went wrong, for people. */
   message: string;
-  /** Details of the reason, as strings: `{"scope": "…"}`. */
-  metadata?: Record<string, string>;
-  /**
-   * A fixed machine string a client acts on: `wrong_credentials`,
-   * `totp_required`, `session_expired`, `missing_scope`.
-   */
+  /** A fixed machine string a client acts on: `totp_required`. */
   reason?: string;
 }
 
@@ -295,6 +298,14 @@ export interface Error {
  * network's, so `low` is never below what nodes accept.
  */
 export type FeeLevel = "low" | "normal" | "high";
+
+/** One input field that failed its check. */
+export interface Field {
+  /** The field's path in the input: `email`, `outputs.0.amount`. */
+  field: string;
+  /** What is wrong with it, for people. */
+  message: string;
+}
 
 /** Whether an index is scanned. */
 export type IndexState = "indexing" | "paused" | "no_data";
@@ -386,21 +397,24 @@ export interface KeyList {
   next_cursor: string | null;
 }
 
-/**
- * What kind of failure an [`Error`] is: gRPC's status codes, each one
- * HTTP status.
- */
+/** What kind of failure an [`Error`] is: gRPC's status codes but `OK`. */
 export type Kind =
+  | "cancelled"
+  | "unknown"
   | "invalid_argument"
-  | "failed_precondition"
-  | "already_exists"
+  | "deadline_exceeded"
   | "not_found"
-  | "unauthenticated"
+  | "already_exists"
   | "permission_denied"
   | "resource_exhausted"
-  | "deadline_exceeded"
+  | "failed_precondition"
+  | "aborted"
+  | "out_of_range"
+  | "unimplemented"
+  | "internal"
   | "unavailable"
-  | "internal";
+  | "data_loss"
+  | "unauthenticated";
 
 /** A trigger's last round, whether it acted or not. */
 export interface LastRound {
@@ -1451,12 +1465,6 @@ export interface TwoFactor {
   confirmed_at: number | null;
   /** Unix ms it was started. */
   created_at: number;
-}
-
-/** A two-factor code. */
-export interface TwoFactorCode {
-  /** The 6 digits the authenticator app shows. */
-  code: string;
 }
 
 /** `POST /v1/user/2fa`. */

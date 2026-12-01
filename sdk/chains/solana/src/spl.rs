@@ -1,7 +1,7 @@
 //! SPL Token: the programs, the mint layout, the associated token account,
 //! and the two instructions a token transfer needs.
 
-use anyhow::{Context as _, bail};
+use error::{Context as _, Error, ensure};
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
 
@@ -25,7 +25,7 @@ const MINT_DECIMALS: usize = 44;
 const MINT_LENGTH: usize = 82;
 
 /// The associated token account of `owner` for `mint`.
-pub(crate) fn account(owner: &Address, mint: &Address) -> anyhow::Result<Address> {
+pub(crate) fn account(owner: &Address, mint: &Address) -> error::Result<Address> {
     let seeds: [&[u8]; 3] = [owner.as_array(), TOKEN_PROGRAM.as_array(), mint.as_array()];
     let (account, _) = Address::try_find_program_address(&seeds, &ASSOCIATED_TOKEN_PROGRAM)
         .context("no associated token account address")?;
@@ -38,7 +38,7 @@ pub(crate) fn create_account(
     payer: &Address,
     owner: &Address,
     token: &Token,
-) -> anyhow::Result<Instruction> {
+) -> error::Result<Instruction> {
     Ok(Instruction {
         program_id: ASSOCIATED_TOKEN_PROGRAM,
         accounts: vec![
@@ -60,7 +60,7 @@ pub(crate) fn transfer(
     to: &Address,
     token: &Token,
     units: u64,
-) -> anyhow::Result<Instruction> {
+) -> error::Result<Instruction> {
     let mut data = vec![TRANSFER_CHECKED];
     data.extend_from_slice(&units.to_le_bytes());
     data.push(token.decimals);
@@ -83,12 +83,15 @@ pub(crate) fn transfer(
 ///
 /// For another owner (Token-2022 included), or an uninitialized or short
 /// account.
-pub(crate) fn decimals(owner: &Address, data: &[u8]) -> anyhow::Result<u8> {
-    if *owner != TOKEN_PROGRAM {
-        bail!("not owned by the SPL Token program");
-    }
+pub(crate) fn decimals(owner: &Address, data: &[u8]) -> error::Result<u8> {
+    ensure!(
+        *owner == TOKEN_PROGRAM,
+        InvalidArgument,
+        reason = "invalid_mint",
+        "not owned by the SPL Token program"
+    );
     match data.get(MINT_DECIMALS..=MINT_DECIMALS + 1) {
         Some([decimals, 1]) if data.len() >= MINT_LENGTH => Ok(*decimals),
-        _ => bail!("not an initialized mint"),
+        _ => Err(Error::invalid_argument("not an initialized mint").with_reason("invalid_mint")),
     }
 }

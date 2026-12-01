@@ -3,11 +3,11 @@
 
 use std::{sync::Arc, time::Duration};
 
-use anyhow::{Context as _, ensure};
 use base::{
     Asset, AssetInfo, AssetKind, FeeRateProviderCached, Indexer, InputStore, NetworkConfig,
     Service, Storage, Tracking, TransactionIndexer, WalletFactoryBroadcaster, WalletIndexer,
 };
+use error::{Context as _, Error, Kind, ResultExt as _, Wrap as _, ensure};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -119,22 +119,38 @@ impl Config {
     ///
     /// For a depth outside `1..=1000`, a depth limit below
     /// `confirmation_depth - 1`, a zero fee target, fee floor or interval.
-    pub fn validate(&self) -> anyhow::Result<()> {
+    pub fn validate(&self) -> error::Result<()> {
         ensure!(
             (1..=1_000).contains(&self.confirmation_depth),
+            InvalidArgument,
+            reason = "invalid_config",
             "Bitcoin confirmation depth must be between 1 and 1000"
         );
         let confirmations = self.confirmation_depth - 1;
         ensure!(
             self.max_depth.is_none_or(|limit| limit >= confirmations),
+            InvalidArgument,
+            reason = "invalid_config",
             "Bitcoin max_depth must be at least its confirmations ({confirmations})"
         );
         ensure!(
-            self.fee_target_blocks > 0,
+            self.fee_target_blocks != 0,
+            InvalidArgument,
+            reason = "invalid_config",
             "Bitcoin fee target must be positive"
         );
-        ensure!(self.fee_floor > 0, "Bitcoin fee floor must be positive");
-        ensure!(self.interval_ms > 0, "Bitcoin interval must be positive");
+        ensure!(
+            self.fee_floor != 0,
+            InvalidArgument,
+            reason = "invalid_config",
+            "Bitcoin fee floor must be positive"
+        );
+        ensure!(
+            self.interval_ms != 0,
+            InvalidArgument,
+            reason = "invalid_config",
+            "Bitcoin interval must be positive"
+        );
         Ok(())
     }
 
@@ -152,25 +168,42 @@ impl Config {
 }
 
 impl TryFrom<&NetworkConfig> for Config {
-    type Error = anyhow::Error;
+    type Error = Error;
 
     /// Its network (by name) and native display, its
     /// `confirmation_depth` (`confirmations + 1`), and its knobs from
     /// `settings`.
-    fn try_from(config: &NetworkConfig) -> anyhow::Result<Self> {
-        let settings = Settings::deserialize(&config.settings).context("Bitcoin settings")?;
-        let network =
-            Network::deserialize(json!(config.network.name)).context("Bitcoin network")?;
+    fn try_from(config: &NetworkConfig) -> error::Result<Self> {
+        let settings = Settings::deserialize(&config.settings)
+            .wrap(Kind::InvalidArgument)
+            .with_reason("invalid_config")
+            .context("Bitcoin settings")?;
+        let network = Network::deserialize(json!(config.network.name))
+            .wrap(Kind::InvalidArgument)
+            .with_reason("invalid_config")
+            .context("Bitcoin network")?;
         let mut built = Self::with(network, settings);
         built.confirmation_depth = config.confirmations.saturating_add(1);
         built.max_depth = config.max_depth;
         for asset in &config.assets {
-            ensure!(asset.kind == AssetKind::Native, "Bitcoin has no tokens");
-            ensure!(asset.decimals == BTC_DECIMALS, "BTC has 8 decimals");
+            ensure!(
+                asset.kind == AssetKind::Native,
+                InvalidArgument,
+                reason = "invalid_config",
+                "Bitcoin has no tokens"
+            );
+            ensure!(
+                asset.decimals == BTC_DECIMALS,
+                InvalidArgument,
+                reason = "invalid_config",
+                "BTC has 8 decimals"
+            );
             built.display_decimals = asset.display_decimals;
         }
         ensure!(
             base::Network::from(built.network) == config.network,
+            InvalidArgument,
+            reason = "invalid_config",
             "not a Bitcoin network"
         );
         Ok(built)
@@ -195,7 +228,7 @@ impl Factory {
     /// # Errors
     ///
     /// For an invalid confirmation depth.
-    pub fn chain(&self, rpc: &Client) -> anyhow::Result<Chain> {
+    pub fn chain(&self, rpc: &Client) -> error::Result<Chain> {
         Ok(Chain::new(rpc.clone(), self.config.confirmation_depth)?
             .with_max_depth(self.config.max_depth))
     }
@@ -238,17 +271,13 @@ impl Factory {
 impl base::ServiceFactory for Factory {
     const CHAIN: base::Chain = CHAIN_NAME;
 
-    fn new(config: &NetworkConfig) -> anyhow::Result<Self> {
+    fn new(config: &NetworkConfig) -> error::Result<Self> {
         Ok(Config::try_from(config)?.into())
     }
 
     /// Validates, and the service over `storage`, every part of it reaching
     /// the nodes through `client`; asks no node.
-    fn service(
-        &self,
-        storage: &Storage,
-        client: Arc<dyn ::rpc::Client>,
-    ) -> anyhow::Result<Service> {
+    fn service(&self, storage: &Storage, client: Arc<dyn ::rpc::Client>) -> error::Result<Service> {
         let config = &self.config;
         config.validate()?;
         let rpc = Client::new(Arc::clone(&client), config.network);

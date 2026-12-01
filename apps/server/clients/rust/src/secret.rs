@@ -5,8 +5,8 @@
 //! (packed), the HMAC key the whole `his/…` text as given. The secret
 //! itself never goes over the wire.
 //!
-//! **Clocks:** the server takes `iat` at most 60 s ahead of its clock and a
-//! session of at most 24 h, and refuses one whose `exp` is past. A machine
+//! **Clocks:** the server takes `iat` at most 60 s ahead of its clock, and
+//! refuses a session whose `exp` is past. A machine
 //! whose clock runs more than 60 s fast, or slow by more than the TTL,
 //! signs sessions the server refuses: keep it synced (NTP).
 
@@ -20,9 +20,6 @@ use sha2::Sha256;
 
 use crate::scope::{ParseError, Scope, Scopes};
 use crate::session::{Claims, Header, Invalid, Session, now};
-
-/// The longest session the server accepts.
-pub const MAX_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A key: its public id `hip/…` and its secret `his/…`.
 #[derive(Clone, PartialEq, Eq)]
@@ -76,11 +73,11 @@ impl Secret {
     ///
     /// # Errors
     ///
-    /// When its TTL is zero or over [`MAX_TTL`].
+    /// When its TTL is under 1 s.
     pub fn issue(&self, issue: Issue) -> Result<Session, Invalid> {
         let ttl = issue.ttl.as_secs();
-        if ttl == 0 || issue.ttl > MAX_TTL {
-            return Err(Invalid("a session lasts 1 s to 24 h".into()));
+        if ttl == 0 {
+            return Err(Invalid("a session lasts 1 s at least".into()));
         }
         let iat = issue.issued_at.unwrap_or_else(now);
         let header = Header {
@@ -159,7 +156,7 @@ impl Issue {
         self
     }
 
-    /// Lasting `ttl`, whole seconds, at most [`MAX_TTL`].
+    /// Lasting `ttl`, whole seconds, 1 at least.
     #[must_use]
     pub fn ttl(mut self, ttl: Duration) -> Self {
         self.ttl = ttl;

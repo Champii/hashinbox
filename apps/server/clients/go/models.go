@@ -138,7 +138,7 @@ type CreateKeyRequest struct {
 }
 
 // CreateSessionRequest is `POST /v1/session` body: `email` and `password` or `passphrase` (and
-// `totp`) log in; with `Authorization: Bearer his/…`, the key's session,
+// the `X-Totp` header) log in; with `Authorization: Bearer his/…`, the key's session,
 // for `sub`.
 type CreateSessionRequest struct {
 	// A login: the user's email.
@@ -155,9 +155,7 @@ type CreateSessionRequest struct {
 	// A key's session: who it is for (a customer); logged, grants
 	// nothing.
 	Sub *string `json:"sub,omitempty"`
-	// A login: the 6-digit two-factor code, when it is on.
-	Totp *string `json:"totp,omitempty"`
-	// Seconds it lasts, 1 to 86400; 43200 when absent.
+	// Seconds it lasts, 1 or more; 43200 when absent.
 	TTL *int64 `json:"ttl,omitempty"`
 }
 
@@ -227,17 +225,24 @@ type CreatedUser struct {
 	User User `json:"user"`
 }
 
-// Error is A failure: its kind, its message, and what a client acts on. The body of
-// every error response.
+// Details is what a client needs past the reason: the fields that failed their check
+// and string metadata (`{"scope": "…"}`). Each part is absent when empty.
+type Details struct {
+	// The input fields that failed their check.
+	Fields []Field `json:"fields,omitempty"`
+	// Metadata of the reason, as strings.
+	Metadata map[string]string `json:"metadata,omitempty"`
+}
+
+// Error is A failure: its kind, its message, what a client acts on, and its cause.
 type Error struct {
-	// What kind of failure: the response's status follows from it.
+	// The fields that failed and the reason's metadata.
+	Details *Details `json:"details,omitempty"`
+	// What kind of failure.
 	Kind Kind `json:"kind"`
 	// What went wrong, for people.
 	Message string `json:"message"`
-	// Details of the reason, as strings: `{"scope": "…"}`.
-	Metadata map[string]string `json:"metadata,omitempty"`
-	// A fixed machine string a client acts on: `wrong_credentials`,
-	// `totp_required`, `session_expired`, `missing_scope`.
+	// A fixed machine string a client acts on: `totp_required`.
 	Reason *string `json:"reason,omitempty"`
 }
 
@@ -253,6 +258,14 @@ const (
 	FeeLevelNormal FeeLevel = "normal"
 	FeeLevelHigh   FeeLevel = "high"
 )
+
+// Field is one input field that failed its check.
+type Field struct {
+	// The field's path in the input: `email`, `outputs.0.amount`.
+	Field string `json:"field"`
+	// What is wrong with it, for people.
+	Message string `json:"message"`
+}
 
 // IndexState is whether an index is scanned.
 type IndexState string
@@ -355,21 +368,26 @@ type KeyList struct {
 	NextCursor *string `json:"next_cursor"`
 }
 
-// Kind is what kind of failure an [`Error`] is: gRPC's status codes, each one
-// HTTP status.
+// Kind is what kind of failure an [`Error`] is: gRPC's status codes but `OK`.
 type Kind string
 
 const (
+	KindCancelled          Kind = "cancelled"
+	KindUnknown            Kind = "unknown"
 	KindInvalidArgument    Kind = "invalid_argument"
-	KindFailedPrecondition Kind = "failed_precondition"
-	KindAlreadyExists      Kind = "already_exists"
+	KindDeadlineExceeded   Kind = "deadline_exceeded"
 	KindNotFound           Kind = "not_found"
-	KindUnauthenticated    Kind = "unauthenticated"
+	KindAlreadyExists      Kind = "already_exists"
 	KindPermissionDenied   Kind = "permission_denied"
 	KindResourceExhausted  Kind = "resource_exhausted"
-	KindDeadlineExceeded   Kind = "deadline_exceeded"
-	KindUnavailable        Kind = "unavailable"
+	KindFailedPrecondition Kind = "failed_precondition"
+	KindAborted            Kind = "aborted"
+	KindOutOfRange         Kind = "out_of_range"
+	KindUnimplemented      Kind = "unimplemented"
 	KindInternal           Kind = "internal"
+	KindUnavailable        Kind = "unavailable"
+	KindDataLoss           Kind = "data_loss"
+	KindUnauthenticated    Kind = "unauthenticated"
 )
 
 // LastRound is A trigger's last round, whether it acted or not.
@@ -1328,12 +1346,6 @@ type TwoFactor struct {
 	ConfirmedAt *int64 `json:"confirmed_at"`
 	// Unix ms it was started.
 	CreatedAt int64 `json:"created_at"`
-}
-
-// TwoFactorCode is A two-factor code.
-type TwoFactorCode struct {
-	// The 6 digits the authenticator app shows.
-	Code string `json:"code"`
 }
 
 // TwoFactorStarted is `POST /v1/user/2fa`.

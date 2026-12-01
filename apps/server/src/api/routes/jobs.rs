@@ -12,10 +12,15 @@ use serde_json::Value;
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use error::Error;
+
 use crate::models::Session;
 
-use crate::{api::AppState, usecase::jobs};
-use crate::{api::IndexParams, error::Error};
+use crate::api::IndexParams;
+use crate::{
+    api::AppState,
+    models::{task, task_job},
+};
 use dsql::Paged as _;
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
@@ -39,16 +44,21 @@ struct ListQuery {
 }
 
 impl ListQuery {
-    /// The network of `chain` and `network`, both or neither.
-    fn network(&self) -> Result<Option<base::Network>, Error> {
+    /// Checks it, reading nothing: `chain` and `network` go together.
+    pub(crate) fn validate(&self) -> Result<(), Error> {
         match (&self.chain, &self.network) {
-            (Some(chain), Some(network)) => Ok(Some(base::Network::new(
-                base::Chain::new(chain),
-                network.clone(),
-            ))),
-            (None, None) => Ok(None),
-            _ => Err(Error::invalid_argument("chain and network go together")),
+            (Some(_), None) => Err(Error::invalid_argument("chain and network go together")
+                .field("network", "required with chain")),
+            (None, Some(_)) => Err(Error::invalid_argument("chain and network go together")
+                .field("chain", "required with network")),
+            _ => Ok(()),
         }
+    }
+
+    /// The network it filters by, if any.
+    fn network(&self) -> Option<base::Network> {
+        let (chain, network) = (self.chain.as_ref()?, self.network.clone()?);
+        Some(base::Network::new(base::Chain::new(chain), network))
     }
 }
 
@@ -136,8 +146,8 @@ struct Job {
     accepted: bool,
 }
 
-impl From<jobs::Job> for Job {
-    fn from(kept: jobs::Job) -> Self {
+impl From<task_job::Job> for Job {
+    fn from(kept: task_job::Job) -> Self {
         let job = kept.job;
         Self {
             id: job.id.to_string(),
@@ -193,14 +203,20 @@ async fn list(
 ) -> Result<Json<ListResponse>, Error> {
     scope::require!(session, "com.hashinbox.jobs:read");
     let Query(query) = query?;
+    query.validate()?;
     let Query(index) = index?;
     let page = index.page("jobs")?;
     let limit = page.limit;
-    let (network, status) = (query.network()?, query.state.map(Into::into));
-    let jobs = dsql::with_conn(&state.db, async |c| {
-        jobs::list_page(c, network, query.kind, status, page).await
+    let network = query.network();
+    let status = query.state.map(|state| task::status(state.into()));
+    let rows = dsql::with_conn(&state.db, async |c| {
+        task::db::find_page(c, network.as_ref(), query.kind.as_deref(), status, page).await
     })
     .await?;
+    let jobs = rows
+        .into_iter()
+        .map(task_job::Job::try_from)
+        .collect::<Result<Vec<_>, Error>>()?;
     let next_cursor = jobs.cursor(limit);
     let jobs = jobs.into_iter().map(Job::from).collect();
     Ok(Json(ListResponse { jobs, next_cursor }))
@@ -212,6 +228,15 @@ async fn list(
 struct JobPath {
     /// The id a send returned.
     id: String,
+}
+
+impl JobPath {
+    /// The job's id, parsed: one that does not parse names no job (404).
+    pub(crate) fn id(&self) -> Result<i64, Error> {
+        self.id
+            .parse()
+            .map_err(|_| Error::not_found("job does not exist"))
+    }
 }
 
 #[scope::utoipa(
@@ -237,9 +262,9 @@ async fn read(
     Path(path): Path<JobPath>,
 ) -> Result<Json<Job>, Error> {
     scope::require!(session, "com.hashinbox.jobs:read");
-    Ok(Json(
-        dsql::with_conn(&state.db, async |c| jobs::read(c, &path.id).await)
-            .await?
-            .into(),
-    ))
+    let id = path.id()?;
+    let row = dsql::with_conn(&state.db, async |c| task::db::find_by_id(c, id).await)
+        .await?
+        .ok_or_else(|| Error::not_found("job does not exist"))?;
+    Ok(Json(task_job::Job::try_from(row)?.into()))
 }

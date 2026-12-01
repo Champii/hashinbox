@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use anyhow::{Context as _, ensure};
+use error::{Context as _, Kind, ResultExt as _, Wrap as _, ensure};
 
 use crate::Network;
 
@@ -30,13 +30,16 @@ impl Address {
     /// # Errors
     ///
     /// For text that is not such an address.
-    pub fn parse(text: &str, network: &Network) -> anyhow::Result<Self> {
+    pub fn parse(text: &str, network: &Network) -> error::Result<Self> {
         let native = text
             .parse::<solana_address::Address>()
-            .ok()
+            .wrap(Kind::InvalidArgument)
+            .with_reason("invalid_address")
             .context("Solana address must be Base58 of 32 bytes")?;
         ensure!(
             native.to_string() == text,
+            InvalidArgument,
+            reason = "invalid_address",
             "Solana address is not canonical Base58"
         );
         Ok(Self::new(native, network))

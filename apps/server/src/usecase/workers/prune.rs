@@ -73,7 +73,7 @@ impl Prune {
     /// # Errors
     ///
     /// When a read or a write fails.
-    pub(crate) async fn blocks(&self, conn: &mut Conn) -> anyhow::Result<()> {
+    pub(crate) async fn blocks(&self, conn: &mut Conn) -> error::Result<()> {
         for network in network::db::find_all(conn).await? {
             let Some(line) = self.line(&network) else {
                 continue;
@@ -134,7 +134,7 @@ impl Worker for Prune {
                 log::db::prune(tx, routine_before, history_before).await?;
                 log::db::delete_beyond_per_job(tx, LOGS_PER_JOB).await?;
                 log::db::delete_jobless_beyond_per_network(tx, LOGS_PER_NETWORK).await?;
-                anyhow::Ok(())
+                Ok::<_, error::Error>(())
             })
             .await?;
             self.blocks(&mut conn).await
@@ -142,7 +142,7 @@ impl Worker for Prune {
         .await;
         match pruned {
             Ok(()) => Ack::Again(tasks::now().saturating_add(millis(PERIOD)), None),
-            Err(error) => Ack::Retry(format!("{error:#}")),
+            Err(error) => Ack::from(error),
         }
     }
 

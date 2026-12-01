@@ -418,10 +418,9 @@ fn a_refused_log_range_is_halved_and_logs_must_be_of_the_fetched_blocks() {
     script.push([
         Reply::result(
             "eth_getLogs",
-            Err(::rpc::Error::Transport {
-                kind: ::rpc::ErrorKind::ResponseTooLarge,
-                message: "JSON-RPC response exceeded its configured limit".to_owned(),
-            }),
+            Err(::rpc::Error::TooLarge(
+                "JSON-RPC response exceeded its configured limit".to_owned(),
+            )),
         ),
         no_logs().expecting(filter("0x5", "0x5")),
         no_logs().expecting(filter("0x6", "0x6")),
@@ -497,14 +496,20 @@ fn a_block_time_is_a_header_read_and_expired_history_says_so() {
         "pruned history unavailable",
     )]);
     let error = block_on(chain.time(3)).unwrap_err();
-    assert_eq!(NotServed::find(&error), Some(NotServed { position: 3 }));
+    assert_eq!(
+        error.find::<NotServed>().copied(),
+        Some(NotServed { position: 3 })
+    );
     script.push([Reply::failure(
         "eth_getBlockByNumber",
         4444,
         "pruned history unavailable",
     )]);
     let error = block_on(chain.block(3)).unwrap_err();
-    assert_eq!(NotServed::find(&error), Some(NotServed { position: 3 }));
+    assert_eq!(
+        error.find::<NotServed>().copied(),
+        Some(NotServed { position: 3 })
+    );
     script.exhausted();
 }
 

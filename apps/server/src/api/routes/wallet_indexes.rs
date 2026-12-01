@@ -15,9 +15,12 @@ use serde::Deserialize;
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use error::Error;
+
 use crate::models::Caller;
 
 use super::wallets::WalletPath;
+use crate::api::create_status;
 use crate::{
     api::AppState,
     models::{
@@ -26,7 +29,6 @@ use crate::{
     },
     usecase::wallets,
 };
-use crate::{api::create_status, error::Error};
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
     OpenApiRouter::new()
@@ -132,7 +134,8 @@ impl UpdateRequest {
         match self.index_state {
             IndexState::Indexing => Ok(base::IndexState::Indexing),
             IndexState::Paused => Ok(base::IndexState::Paused),
-            IndexState::NoData => Err(Error::invalid_argument("no_data is the indexer's")),
+            IndexState::NoData => Err(Error::invalid_argument("no_data is the indexer's")
+                .field("index_state", "no_data is the indexer's")),
         }
     }
 }

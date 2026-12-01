@@ -3,15 +3,16 @@
 //! once; listed without secrets; revoked; rotated (every session it signed
 //! until now refused).
 
-use dsql::{Conn, Page};
+use dsql::Conn;
 use scope::Scopes;
+
+use error::Error;
 
 use super::{
     now,
     sessions::{Packed, narrowed},
 };
 use crate::{
-    error::Error,
     events,
     models::{
         User, UserKey,
@@ -57,19 +58,6 @@ pub(crate) async fn create(
     user_key::db::insert(conn, &key).await?;
     tracing::info!(target: events::AUTH_KEY_CREATED, key = key.id, user = user.id);
     Ok((key, secret.reveal().to_owned()))
-}
-
-/// A page of `user_id`'s keys, by id; never a secret.
-///
-/// # Errors
-///
-/// The store.
-pub(crate) async fn list_page(
-    conn: &mut Conn,
-    user_id: &str,
-    page: Page<String>,
-) -> Result<Vec<UserKey>, Error> {
-    Ok(user_key::db::find_page_of_user(conn, user_id, page).await?)
 }
 
 /// Runs `change` (revoke or invalidate) on `user`'s key `id` at now: the

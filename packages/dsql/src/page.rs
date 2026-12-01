@@ -89,9 +89,7 @@ impl<K: Cursor> Page<K> {
     /// A limit outside 1 to [`MAX_LIMIT`], or a cursor naming no key.
     pub fn parse(cursor: Option<&str>, limit: Option<i64>) -> Result<Self, PageError> {
         let limit = limit.unwrap_or(DEFAULT_LIMIT);
-        if !(1..=MAX_LIMIT).contains(&limit) {
-            return Err(PageError::Limit);
-        }
+        error::ensure!((1..=MAX_LIMIT).contains(&limit), PageError::Limit);
         let after = cursor
             .map(|cursor| K::decode(cursor).ok_or(PageError::Cursor))
             .transpose()?;
@@ -118,6 +116,27 @@ impl fmt::Display for PageError {
 }
 
 impl std::error::Error for PageError {}
+
+/// Invalid argument, the field `limit` or `cursor` failing.
+impl error::Classify for PageError {
+    fn kind(&self) -> error::Kind {
+        error::Kind::InvalidArgument
+    }
+
+    fn details(&self) -> error::Details {
+        let field = match self {
+            Self::Limit => "limit",
+            Self::Cursor => "cursor",
+        };
+        error::Details {
+            fields: vec![error::Field {
+                field: field.to_owned(),
+                message: self.to_string(),
+            }],
+            ..error::Details::default()
+        }
+    }
+}
 
 /// An item of a keyset-paged list: its key in the list's order.
 pub trait Keyed {

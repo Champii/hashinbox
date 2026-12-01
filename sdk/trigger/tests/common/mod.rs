@@ -6,13 +6,13 @@
 
 use std::sync::Arc;
 
-use anyhow::{bail, ensure};
 use base::{Address, Asset, AssetInfo, Assets, Chain, Decimal, Future, Network, testing::Fees};
+use error::Error;
 use futures_executor::block_on;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use trigger::{
-    Class, Context, Decision, Enabled, Error, Round, Store as _, Trigger,
+    Context, Decision, Enabled, Round, Store as _, Trigger,
     actions::{Action, Registry},
     amounts::{self, Amount as _, Arithmetic},
     conditions::{self, Condition, Logic},
@@ -56,7 +56,7 @@ impl amounts::Amount for Term {
         &'a self,
         on: &'a mut Context<'_>,
         asset: &'a Asset,
-    ) -> Future<'a, anyhow::Result<Option<Decimal>>> {
+    ) -> Future<'a, error::Result<Option<Decimal>>> {
         match self {
             Self::Value(one) => one.atomic(on, asset),
             Self::Balance(one) => one.atomic(on, asset),
@@ -90,7 +90,7 @@ impl amounts::Amount for Term {
 }
 
 impl Condition for Filter {
-    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, anyhow::Result<bool>> {
+    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, error::Result<bool>> {
         match self {
             Self::Compare(one) => one.holds(on),
         }
@@ -110,7 +110,7 @@ impl Condition for Filter {
 }
 
 impl Condition for Check {
-    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, anyhow::Result<bool>> {
+    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, error::Result<bool>> {
         match self {
             Self::Since(one) => one.holds(on),
             Self::Compare(one) => one.holds(on),
@@ -179,10 +179,10 @@ impl Action<Sent> for Send {
         send.amount.validate()?;
         if send.source.is_this() && send.destination.is_this() {
             let why = "a send from This to This is many to many";
-            return Err(Error::new(Class::Refused, why));
+            return Err(Error::invalid_argument(why).with_reason("refused"));
         }
         if assets.get(&asset(network, &send.asset)).is_none() {
-            return Err(Error::new(Class::NotConfigured, "asset is not configured"));
+            return Err(Error::not_found("asset is not configured").with_reason("not_configured"));
         }
         Ok(())
     }
@@ -191,22 +191,26 @@ impl Action<Sent> for Send {
         &'a self,
         send: &'a SendInput,
         on: &'a mut Context<'_>,
-    ) -> Future<'a, anyhow::Result<Vec<Sent>>> {
+    ) -> Future<'a, error::Result<Vec<Sent>>> {
         Box::pin(async move {
             let Some(sources) = on.wallets(&send.source).await? else {
-                bail!("a source is not fully indexed");
+                return Err(Error::failed_precondition("a source is not fully indexed"));
             };
             let Some(destinations) = on.wallets(&send.destination).await? else {
-                bail!("a destination is not fully indexed");
+                return Err(Error::failed_precondition(
+                    "a destination is not fully indexed",
+                ));
             };
-            ensure!(
-                sources.values().all(|one| one.asset.id == send.asset),
-                "a source is not in the sent asset"
-            );
-            ensure!(
-                sources.len() <= 1 || destinations.len() <= 1,
-                "a send has many sources and many destinations"
-            );
+            if !sources.values().all(|one| one.asset.id == send.asset) {
+                return Err(Error::failed_precondition(
+                    "a source is not in the sent asset",
+                ));
+            }
+            if sources.len() > 1 && destinations.len() > 1 {
+                return Err(Error::failed_precondition(
+                    "a send has many sources and many destinations",
+                ));
+            }
             let per_source = match (sources.len(), destinations.len()) {
                 (1, 1) => !send.destination.is_this(),
                 (_, many) => many <= 1,
@@ -232,7 +236,12 @@ impl Action<Sent> for Send {
                 } else {
                     (&other, one)
                 };
-                ensure!(from.keyed, "source {} is not keyed here", from.address);
+                if !from.keyed {
+                    return Err(Error::failed_precondition(format!(
+                        "source {} is not keyed here",
+                        from.address
+                    )));
+                }
                 all.push(Sent {
                     from: from.address.value.clone(),
                     to: to.address.value.clone(),
@@ -521,7 +530,7 @@ impl World {
         amount: Value,
         this: &[String],
         asset: &str,
-    ) -> anyhow::Result<Option<Decimal>> {
+    ) -> error::Result<Option<Decimal>> {
         let amount: Amount = parse(amount);
         let asset = self::asset(&self.network, asset);
         let this = self.this(this);
@@ -535,7 +544,7 @@ impl World {
         check: Value,
         this: &[String],
         last_run: Option<u64>,
-    ) -> anyhow::Result<bool> {
+    ) -> error::Result<bool> {
         let check: Logic<Check> = parse(check);
         let this = self.this(this);
         let mut root = self.context(last_run);

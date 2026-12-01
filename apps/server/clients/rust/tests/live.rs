@@ -3,10 +3,11 @@
 //! signed session is read back.
 #![cfg(feature = "reqwest")]
 
+use hashinbox_client::middleware::token;
 use hashinbox_client::operations::{
     SessionGetRequest, VersionGetRequest, session_get, version_get,
 };
-use hashinbox_client::{Client, Secret};
+use hashinbox_client::{HttpClient, Issue, Secret};
 
 #[tokio::test]
 async fn a_live_server_answers() {
@@ -14,7 +15,7 @@ async fn a_live_server_answers() {
         eprintln!("skipped: HASHINBOX_URL is not set");
         return;
     };
-    let public = Client::builder(&url).build().unwrap();
+    let public = HttpClient::new(&url);
     let version = version_get(&public, VersionGetRequest).await.unwrap();
     assert!(!version.version.is_empty());
     let (Ok(id), Ok(value)) = (
@@ -24,7 +25,8 @@ async fn a_live_server_answers() {
         return;
     };
     let secret = Secret::parse(id, value).unwrap();
-    let client = Client::builder(url).secret(secret.clone()).build().unwrap();
+    let signed = secret.issue(Issue::new()).unwrap();
+    let client = HttpClient::new(url).with(token(signed.token));
     let read = session_get(&client, SessionGetRequest).await.unwrap();
     assert_eq!(read.key.map(|key| key.id).as_deref(), Some(secret.id()));
 }

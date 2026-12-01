@@ -7,14 +7,13 @@
 
 use std::fmt;
 
+use error::ensure;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use scope::Scopes;
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 
 use super::{user::UserId, user_key::UserKeyId};
 
-/// The longest a session lasts: 24 hours, in seconds.
-pub(crate) const MAX_TTL: i64 = 24 * 60 * 60;
 /// How far in the future a session's `iat` may be: clock skew, seconds.
 const SKEW: i64 = 60;
 /// The prefix of a user's client id.
@@ -170,7 +169,7 @@ impl Session {
             sub,
             scopes,
             issued_at: now,
-            expires_at: now + ttl,
+            expires_at: now.saturating_add(ttl),
             id: Some(uuid::Uuid::now_v7().to_string()),
             amr: Vec::new(),
             jwt: None,
@@ -179,8 +178,8 @@ impl Session {
 
     /// The session `jwt` holds: decoded without checking its signature
     /// (only its issuer holds what checks it), its header HS256, typed
-    /// `JWT` and its `kid` its `iss`, `iat` not in the future, `exp` after
-    /// `now` (Unix seconds) and at most 24 hours after `iat`.
+    /// `JWT` and its `kid` its `iss`, `iat` not in the future and `exp`
+    /// after `now` (Unix seconds). Its length is not capped.
     ///
     /// # Errors
     ///
@@ -192,19 +191,17 @@ impl Session {
             jsonwebtoken::decode::<Claims>(jwt, &DecodingKey::from_secret(&[]), &unverified)
                 .map_err(|_| Invalid("not a session JWT"))?;
         let (header, claims) = (decoded.header, decoded.claims);
-        if header.alg != Algorithm::HS256 {
-            return Err(Invalid("its alg is not HS256"));
-        }
-        if header.typ.as_deref() != Some("JWT") || header.kid.as_deref() != Some(&claims.iss) {
-            return Err(Invalid("its header does not name its issuer"));
-        }
+        ensure!(
+            header.alg == Algorithm::HS256,
+            Invalid("its alg is not HS256")
+        );
+        ensure!(
+            header.typ.as_deref() == Some("JWT") && header.kid.as_deref() == Some(&claims.iss),
+            Invalid("its header does not name its issuer")
+        );
         let client = Client::parse(&claims.iss).ok_or(Invalid("its issuer is not a client id"))?;
-        if claims.iat > now + SKEW || claims.exp - claims.iat > MAX_TTL {
-            return Err(Invalid("issued in the future, or valid too long"));
-        }
-        if claims.exp <= now {
-            return Err(Invalid::EXPIRED);
-        }
+        ensure!(claims.iat <= now + SKEW, Invalid("issued in the future"));
+        ensure!(claims.exp > now, Invalid::EXPIRED);
         let scopes =
             Scopes::unpack(&claims.scopes).map_err(|_| Invalid("its scopes do not parse"))?;
         Ok(Self {
@@ -279,7 +276,7 @@ impl scope::Granted for Session {
 mod tests {
     use jsonwebtoken::{Algorithm, EncodingKey, Header};
 
-    use super::{Amr, Client, Invalid, MAX_TTL, Session};
+    use super::{Amr, Client, Invalid, Session};
     use crate::models::user_key::KeySecret;
 
     fn scopes(text: &str) -> scope::Scopes {
@@ -316,20 +313,22 @@ mod tests {
     }
 
     #[test]
-    fn a_key_session_is_hs256_with_its_secret_text_and_lasts_at_most_a_day() {
+    fn a_key_session_is_hs256_with_its_secret_text_and_may_last_long() {
         let secret = KeySecret::generate().unwrap();
         let key = secret.reveal().as_bytes();
         let client = Client::Key("hip/abc".to_owned());
         let sub = Some("customer-1".to_owned());
-        let session = Session::new(client.clone(), sub.clone(), scopes(""), 1000, MAX_TTL);
+        let session = Session::new(client.clone(), sub.clone(), scopes(""), 1000, 60);
         let jwt = session.to_jwt(key);
         let decoded = Session::from_jwt(&jwt, 1000).unwrap();
         assert_eq!((&decoded.client, &decoded.sub), (&client, &sub));
         assert!(decoded.is_signed_by(key));
         let other = KeySecret::generate().unwrap();
         assert!(!decoded.is_signed_by(other.reveal().as_bytes()));
-        let long = Session::new(client.clone(), None, scopes(""), 1000, MAX_TTL + 1);
-        assert!(Session::from_jwt(&long.to_jwt(key), 1000).is_err());
+        let year = 365 * 24 * 60 * 60;
+        let long = Session::new(client.clone(), None, scopes(""), 1000, year);
+        let decoded = Session::from_jwt(&long.to_jwt(key), 1000 + year - 1).unwrap();
+        assert_eq!(decoded.expires_at, 1000 + year);
         let future = Session::new(client, None, scopes(""), 2000, 60);
         assert!(Session::from_jwt(&future.to_jwt(key), 1000).is_err());
     }
@@ -403,8 +402,9 @@ mod tests {
                     Some("customer-1"),
                     "com.hashinbox.wallets[a,b%5D%20c%25d]:read com.hashinbox.triggers \
                      com.hashinbox.wallets[é].tags:read other.thing 123.a:read",
-                    MAX_TTL,
+                    86_400,
                 ),
+
                 key(Some("\"quoted\" \\ ü"), "", 60),
             ],
             "user": {

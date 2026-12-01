@@ -14,7 +14,7 @@ pub type Node = Counted<Split<Throttle<Traced<Http>>>>;
 ///
 /// # Errors
 ///
-/// An invalid URL or param ([`crate::ErrorKind::InvalidConfiguration`]).
+/// An invalid URL or param ([`crate::Error::InvalidConfiguration`]).
 pub fn node(endpoint: &Endpoint) -> Result<Node, Error> {
     let url = endpoint.parse()?;
     let traced = Traced::new(

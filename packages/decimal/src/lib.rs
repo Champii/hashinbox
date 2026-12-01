@@ -2,14 +2,12 @@
 //! database row and an HTTP body as text: one canonical spelling, and atomic
 //! units without rounding.
 
-mod error;
 mod notation;
 #[cfg(feature = "diesel")]
 pub mod sql;
 
-pub use error::Error;
-
 use bigdecimal::{BigDecimal, Zero};
+use error::{Error, bail, ensure};
 use num_bigint::{BigInt, BigUint, Sign};
 
 /// An exact, arbitrary-precision base-10 value.
@@ -82,9 +80,12 @@ impl Decimal {
     ///
     /// Fails for a value below zero.
     pub fn validate_amount(&self) -> Result<(), Error> {
-        if self.0.sign() == Sign::Minus {
-            return Err(Error::negative());
-        }
+        ensure!(
+            self.0.sign() != Sign::Minus,
+            InvalidArgument,
+            reason = "negative_amount",
+            "currency amount must not be negative"
+        );
         Ok(())
     }
 
@@ -97,12 +98,20 @@ impl Decimal {
     pub fn to_atomic(&self, decimals: u32) -> Result<BigUint, Error> {
         self.validate_amount()?;
         let units = self.0.with_scale(i64::from(decimals));
-        if units != self.0 {
-            return Err(Error::new(format!(
-                "amount has more than {decimals} fractional digits"
-            )));
-        }
-        BigUint::try_from(units.into_bigint_and_scale().0).map_err(|_| Error::negative())
+        ensure!(
+            units == self.0,
+            InvalidArgument,
+            reason = "amount_precision",
+            "amount has more than {decimals} fractional digits"
+        );
+        let Ok(units) = BigUint::try_from(units.into_bigint_and_scale().0) else {
+            bail!(
+                InvalidArgument,
+                reason = "negative_amount",
+                "currency amount must not be negative"
+            );
+        };
+        Ok(units)
     }
 
     /// [`Decimal::to_atomic`] narrowed to `u64` (satoshis, lamports).
@@ -111,8 +120,14 @@ impl Decimal {
     ///
     /// As [`Decimal::to_atomic`], plus a value beyond the `u64` range.
     pub fn to_atomic_u64(&self, decimals: u32) -> Result<u64, Error> {
-        u64::try_from(self.to_atomic(decimals)?)
-            .map_err(|_| Error::new("atomic amount exceeds the u64 range"))
+        let Ok(units) = u64::try_from(self.to_atomic(decimals)?) else {
+            bail!(
+                InvalidArgument,
+                reason = "amount_too_large",
+                "atomic amount exceeds the u64 range"
+            );
+        };
+        Ok(units)
     }
 
     /// [`Decimal::to_atomic`] as a fixed-width big-endian integer (for
@@ -123,9 +138,12 @@ impl Decimal {
     /// As [`Decimal::to_atomic`], plus a value wider than `N` bytes.
     pub fn to_atomic_be_bytes<const N: usize>(&self, decimals: u32) -> Result<[u8; N], Error> {
         let bytes = self.to_atomic(decimals)?.to_bytes_be();
-        if bytes.len() > N {
-            return Err(Error::new(format!("atomic amount exceeds {N} bytes")));
-        }
+        ensure!(
+            bytes.len() <= N,
+            InvalidArgument,
+            reason = "amount_too_large",
+            "atomic amount exceeds {N} bytes"
+        );
         let mut value = [0_u8; N];
         value[N - bytes.len()..].copy_from_slice(&bytes);
         Ok(value)
@@ -248,7 +266,7 @@ mod tests {
     fn atomic_units_convert_exactly_and_order_is_numeric() {
         let amount = value("0.01500");
         assert_eq!(amount.to_string(), "0.015");
-        assert_eq!(amount.to_atomic_u64(8), Ok(1_500_000));
+        assert_eq!(amount.to_atomic_u64(8).ok(), Some(1_500_000));
         assert!(amount.to_atomic(2).is_err());
         assert_eq!(
             Decimal::from_atomic(1_u32.into(), 8).to_string(),

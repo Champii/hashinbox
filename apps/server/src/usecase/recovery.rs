@@ -10,17 +10,10 @@ use crypto::{mnemonic::Mnemonic, password};
 use dsql::Conn;
 use serde_json::json;
 
-use super::now;
-use crate::{error::Error, events, models::setting};
+use error::{Context as _, Error, Kind, Wrap as _};
 
-/// When the passphrase was set (Unix ms), if one is.
-///
-/// # Errors
-///
-/// The store.
-pub(crate) async fn set_at(conn: &mut Conn) -> Result<Option<i64>, Error> {
-    Ok(setting::db::updated_at(conn, setting::RECOVERY_PASSPHRASE).await?)
-}
+use super::now;
+use crate::{events, models::setting};
 
 /// `mnemonic`'s argon2id hash, of its normal form (what a login checks),
 /// on a blocking thread: the value `recovery_passphrase` keeps.
@@ -32,7 +25,8 @@ pub(crate) async fn hashed(mnemonic: &Mnemonic) -> Result<String, Error> {
     let words = mnemonic.to_string();
     let hash = tokio::task::spawn_blocking(move || password::hash(&words))
         .await
-        .map_err(|_| Error::unavailable("the passphrase hash did not finish"))??;
+        .wrap(Kind::Unavailable)
+        .context("the passphrase hash did not finish")??;
     Ok(hash)
 }
 

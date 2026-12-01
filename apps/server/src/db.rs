@@ -8,8 +8,8 @@
 
 use std::{path::Path, sync::Arc, time::Duration};
 
-use anyhow::{Context as _, ensure};
 use diesel::{connection::SimpleConnection as _, prelude::*};
+use error::{Context as _, Kind, Wrap as _};
 
 /// How long a statement waits for another connection's lock.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -126,18 +126,26 @@ impl Db {
     ///
     /// When the path is relative, the file is not readable, its folder is
     /// not created, the pool does not open or the schema does not apply.
-    pub(crate) async fn open_or_create(path: &Path) -> anyhow::Result<Self> {
-        ensure!(path.is_absolute(), "sqlite path must be absolute");
+    pub(crate) async fn open_or_create(path: &Path) -> error::Result<Self> {
+        error::ensure!(
+            path.is_absolute(),
+            InvalidArgument,
+            "sqlite path must be absolute"
+        );
         let new = match std::fs::metadata(path) {
             Ok(file) => file.len() == 0,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-            Err(error) => return Err(error).context("sqlite file is not readable"),
+            Err(error) => error::bail!(
+                error::Error::wrap(Kind::Unavailable, error).context("sqlite file is not readable")
+            ),
         };
         if !new {
             return Self::open(path);
         }
         if let Some(folder) = path.parent() {
-            std::fs::create_dir_all(folder).context("sqlite folder was not created")?;
+            std::fs::create_dir_all(folder)
+                .wrap(Kind::Unavailable)
+                .context("sqlite folder was not created")?;
         }
         let db = Self::open(path)?;
         db.migrate().await?;
@@ -150,7 +158,7 @@ impl Db {
     /// # Errors
     ///
     /// When the pool does not open.
-    fn open(path: &Path) -> anyhow::Result<Self> {
+    fn open(path: &Path) -> error::Result<Self> {
         let url = path.to_str().context("sqlite path is not UTF-8")?;
         let size = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 16));
         let mut config = dsql::Config::new(url);
@@ -167,7 +175,7 @@ impl Db {
     /// # Errors
     ///
     /// When the schema or the rows do not apply.
-    async fn migrate(&self) -> anyhow::Result<()> {
+    async fn migrate(&self) -> error::Result<()> {
         use dsql::prelude::SimpleAsyncConnection as _;
         let mut conn = self.conn().await?;
         dsql::begin(&mut conn, async |tx| {
@@ -183,7 +191,7 @@ impl Db {
     /// # Errors
     ///
     /// When no connection is lent.
-    pub(crate) async fn conn(&self) -> anyhow::Result<dsql::Pooled> {
+    pub(crate) async fn conn(&self) -> error::Result<dsql::Pooled> {
         self.pool
             .conn()
             .await

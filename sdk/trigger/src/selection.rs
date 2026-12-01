@@ -6,11 +6,10 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::ensure;
 use base::{Address, Asset, Decimal, Network, Spends};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Class, Error};
+use error::{Error, ensure};
 
 /// One asset of one address, fully indexed, with its balances at the
 /// network's confirmed block.
@@ -105,7 +104,7 @@ impl Selection {
     /// # Errors
     ///
     /// When one is of another network.
-    pub fn of(network: Network, indexes: impl IntoIterator<Item = Index>) -> anyhow::Result<Self> {
+    pub fn of(network: Network, indexes: impl IntoIterator<Item = Index>) -> error::Result<Self> {
         let mut selection = Self::new(network);
         for one in indexes {
             selection.insert(one)?;
@@ -124,9 +123,11 @@ impl Selection {
     /// # Errors
     ///
     /// When it is of another network.
-    pub fn insert(&mut self, one: Index) -> anyhow::Result<()> {
+    pub fn insert(&mut self, one: Index) -> error::Result<()> {
         ensure!(
             one.address.network == self.network,
+            InvalidArgument,
+            reason = "wrong_network",
             "a wallet index is of another network"
         );
         self.indexes.insert(one.id.clone(), one);
@@ -138,7 +139,7 @@ impl Selection {
     /// # Errors
     ///
     /// When it is of another network.
-    pub fn only(&self, one: &Index) -> anyhow::Result<Self> {
+    pub fn only(&self, one: &Index) -> error::Result<Self> {
         Self::of(self.network.clone(), [one.clone()])
     }
 
@@ -213,13 +214,13 @@ impl Selector {
     /// The first part that does not.
     pub fn validate(&self) -> Result<(), Error> {
         self.validate_parts()?;
-        if !self.bounded() {
-            return Err(Error::new(
-                Class::EmptySelection,
-                "a selector of only \"not\" would select every other wallet; name them by tag, \
-                 asset or id",
-            ));
-        }
+        ensure!(
+            self.bounded(),
+            InvalidArgument,
+            reason = "empty_selection",
+            "a selector of only \"not\" would select every other wallet; name them by tag, \
+             asset or id"
+        );
         Ok(())
     }
 
@@ -238,30 +239,30 @@ impl Selector {
     /// [`Self::validate`] but the positive part, through every part.
     fn validate_parts(&self) -> Result<(), Error> {
         match self {
-            Self::Ids(ids) if ids.is_empty() => Err(Error::new(
-                Class::EmptySelection,
-                "a wallet list picks no wallet",
-            )),
-            Self::Asset(asset) if asset.is_empty() => {
-                Err(Error::new(Class::EmptySelection, "an asset is named"))
+            Self::Ids(ids) if ids.is_empty() => {
+                Err(Error::invalid_argument("a wallet list picks no wallet")
+                    .with_reason("empty_selection"))
             }
-            Self::Tag(tag) if !is_tag(tag) => Err(Error::new(
-                Class::Malformed,
-                "a tag is 1 to 64 of [a-z0-9-]",
-            )),
-            Self::All(all) if all.is_empty() => Err(Error::new(
-                Class::EmptySelection,
+            Self::Asset(asset) if asset.is_empty() => {
+                Err(Error::invalid_argument("an asset is named").with_reason("empty_selection"))
+            }
+            Self::Tag(tag) if !is_tag(tag) => {
+                Err(Error::invalid_argument("a tag is 1 to 64 of [a-z0-9-]")
+                    .with_reason("malformed"))
+            }
+            Self::All(all) if all.is_empty() => Err(Error::invalid_argument(
                 "an empty \"all of\" would select every wallet; name them by tag, asset or id",
-            )),
-            Self::Any(any) if any.is_empty() => Err(Error::new(
-                Class::EmptySelection,
+            )
+            .with_reason("empty_selection")),
+            Self::Any(any) if any.is_empty() => Err(Error::invalid_argument(
                 "an empty \"any of\" selects no wallet",
-            )),
+            )
+            .with_reason("empty_selection")),
             Self::All(many) | Self::Any(many) => many.iter().try_for_each(Self::validate_parts),
-            Self::Not(one) if matches!(**one, Self::Not(_)) => Err(Error::new(
-                Class::Redundant,
+            Self::Not(one) if matches!(**one, Self::Not(_)) => Err(Error::invalid_argument(
                 "a \"not\" inside a \"not\" cancels out",
-            )),
+            )
+            .with_reason("redundant")),
             Self::Not(one) => one.validate_parts(),
             Self::Ids(_) | Self::Asset(_) | Self::Tag(_) | Self::Untagged {} => Ok(()),
         }

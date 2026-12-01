@@ -8,7 +8,7 @@
 //! price with `close`: the median close of its newest hour.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, PoisonError, RwLock},
 };
 
@@ -250,6 +250,18 @@ impl MarketCandles1hExchangeAssetMapCached {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .close(asset)
+    }
+
+    /// Each asset's latest USD price, by ticker
+    /// ([`MarketCandles1h::close`]).
+    pub(crate) fn prices(&self) -> BTreeMap<String, Decimal> {
+        let candles = self.collection();
+        let tickers: BTreeSet<&str> = candles.iter().map(|candle| candle.asset.as_str()).collect();
+        let prices = tickers.into_iter().filter_map(|ticker| {
+            let usd = candles.close(ticker)?;
+            Some((ticker.to_owned(), usd))
+        });
+        prices.collect()
     }
 }
 

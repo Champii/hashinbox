@@ -115,7 +115,7 @@ export function Chain({
       })
       .catch((error: unknown) => {
         if (!live) return;
-        if (ApiError.from(error).kind === 'not_found')
+        if (ApiError.wrap(error).kind === 'not_found')
           setFar({ position: picked, block: null, transactions: [] });
         else fail(error);
       });

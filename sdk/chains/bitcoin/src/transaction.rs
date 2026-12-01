@@ -2,7 +2,6 @@
 //! its base form, kept together. Built from inputs and signed, or read from a
 //! block.
 
-use anyhow::{Context as _, bail};
 use base::{Asset, Inputs, Leg, Output, Transacted, TransactionId, TransactionState};
 use bitcoin::{
     Amount, Denomination, EcdsaSighashType, OutPoint, Script, ScriptBuf, Sequence, TapSighashType,
@@ -12,6 +11,7 @@ use bitcoin::{
     sighash::{Prevouts, SighashCache},
 };
 use crypto::{PrivateKey as _, Secp256k1Schnorr};
+use error::{Context as _, Kind, ResultExt as _, Wrap as _};
 
 use crate::{Address, KeyPair, Network};
 
@@ -37,11 +37,17 @@ impl Transaction {
         inputs: &Inputs<Address>,
         outputs: impl IntoIterator<Item = &'a Output<Address>>,
         network: Network,
-    ) -> anyhow::Result<Self> {
+    ) -> error::Result<Self> {
         let mut input = Vec::with_capacity(inputs.len());
         let mut spent = Vec::with_capacity(inputs.len());
         for coin in inputs.iter() {
-            let txid = coin.coin.transaction.id.parse().context("stored txid")?;
+            let txid = coin
+                .coin
+                .transaction
+                .id
+                .parse::<bitcoin::Txid>()
+                .wrap(Kind::Internal)
+                .context("stored txid")?;
             input.push(TxIn {
                 previous_output: OutPoint::new(txid, coin.coin.index),
                 script_sig: ScriptBuf::new(),
@@ -61,7 +67,7 @@ impl Transaction {
                     script_pubkey: output.address.script_pubkey(),
                 })
             })
-            .collect::<anyhow::Result<_>>()?;
+            .collect::<error::Result<_>>()?;
         let native = bitcoin::Transaction {
             version: bitcoin::transaction::Version::TWO,
             lock_time: absolute::LockTime::ZERO,
@@ -87,12 +93,14 @@ impl Transaction {
         json: &serde_json::Value,
         network: Network,
         order: u64,
-    ) -> anyhow::Result<Self> {
+    ) -> error::Result<Self> {
         let hex = json["hex"]
             .as_str()
             .context("Bitcoin transaction without hex")?;
-        let native: bitcoin::Transaction =
-            consensus::encode::deserialize_hex(hex).context("Bitcoin transaction bytes")?;
+        let native: bitcoin::Transaction = consensus::encode::deserialize_hex(hex)
+            .wrap(Kind::Unavailable)
+            .with_reason("invalid_response")
+            .context("Bitcoin transaction bytes")?;
         let inputs = json["vin"]
             .as_array()
             .map(Vec::as_slice)
@@ -106,14 +114,18 @@ impl Transaction {
                         &prevout["value"].to_string(),
                         Denomination::Bitcoin,
                     )
+                    .wrap(Kind::Unavailable)
+                    .with_reason("invalid_response")
                     .context("Bitcoin prevout value")?,
                     script_pubkey: ScriptBuf::from_hex(
                         prevout["scriptPubKey"]["hex"].as_str().unwrap_or_default(),
                     )
+                    .wrap(Kind::Unavailable)
+                    .with_reason("invalid_response")
                     .context("Bitcoin prevout script")?,
                 })
             })
-            .collect::<anyhow::Result<_>>()?;
+            .collect::<error::Result<_>>()?;
         Ok(Self::new(
             native,
             spent,
@@ -154,7 +166,7 @@ impl Transaction {
     /// # Errors
     ///
     /// For an input no key owns, or a failed signature.
-    pub fn sign(&mut self, keys: &[KeyPair]) -> anyhow::Result<()> {
+    pub fn sign(&mut self, keys: &[KeyPair]) -> error::Result<()> {
         let mut cache = SighashCache::new(&self.native);
         let mut witnesses = Vec::with_capacity(self.spent.len());
         for (index, output) in self.spent.iter().enumerate() {
@@ -162,33 +174,42 @@ impl Transaction {
                 .iter()
                 .find(|key| key.native_address().script_pubkey() == output.script_pubkey)
             else {
-                bail!("Bitcoin input {index} belongs to no signing key");
+                error::bail!(
+                    InvalidArgument,
+                    reason = "unknown_input",
+                    "Bitcoin input {index} belongs to no signing key"
+                );
             };
             let witness = if output.script_pubkey.is_p2wpkh() {
-                let sighash = cache.p2wpkh_signature_hash(
-                    index,
-                    &output.script_pubkey,
-                    output.value,
-                    EcdsaSighashType::All,
-                )?;
+                let sighash = cache
+                    .p2wpkh_signature_hash(
+                        index,
+                        &output.script_pubkey,
+                        output.value,
+                        EcdsaSighashType::All,
+                    )
+                    .wrap(Kind::Internal)?;
                 let signature = key.key.sign(&sighash.to_byte_array())?;
                 let signature =
-                    ecdsa::Signature::from_compact(signature.get(..64).unwrap_or_default())?;
+                    ecdsa::Signature::from_compact(signature.get(..64).unwrap_or_default())
+                        .wrap(Kind::Internal)?;
                 Witness::p2wpkh(
                     &bitcoin::ecdsa::Signature::sighash_all(signature),
                     &key.public.0,
                 )
             } else {
-                let sighash = cache.taproot_key_spend_signature_hash(
-                    index,
-                    &Prevouts::All(&self.spent),
-                    TapSighashType::Default,
-                )?;
+                let sighash = cache
+                    .taproot_key_spend_signature_hash(
+                        index,
+                        &Prevouts::All(&self.spent),
+                        TapSighashType::Default,
+                    )
+                    .wrap(Kind::Internal)?;
                 let signature = Secp256k1Schnorr::from_bytes(key.secret().as_bytes())?
                     .tweaked(None)?
                     .sign(&sighash.to_byte_array())?;
                 Witness::p2tr_key_spend(&bitcoin::taproot::Signature {
-                    signature: schnorr::Signature::from_slice(&signature)?,
+                    signature: schnorr::Signature::from_slice(&signature).wrap(Kind::Internal)?,
                     sighash_type: TapSighashType::Default,
                 })
             };

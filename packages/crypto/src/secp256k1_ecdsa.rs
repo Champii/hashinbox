@@ -1,9 +1,10 @@
 use std::fmt;
 
+use error::bail;
 use k256::ecdsa::SigningKey;
 use zeroize::Zeroize as _;
 
-use crate::{Error, ErrorKind, KEY_LENGTH, PrivateKey, SecretBytes, invalid_key};
+use crate::{Error, KEY_LENGTH, PrivateKey, SecretBytes};
 
 /// A secp256k1 ECDSA key (Bitcoin P2WPKH, Ethereum). k256 zeroizes it on
 /// drop; no `Clone` or Serde, and `Debug` is redacted.
@@ -11,7 +12,7 @@ pub struct Secp256k1Ecdsa(SigningKey);
 
 impl PrivateKey for Secp256k1Ecdsa {
     /// A zero or out-of-range draw (probability ~2^-128) is an
-    /// [`ErrorKind::InvalidKey`] error rather than a retry.
+    /// invalid argument error rather than a retry.
     fn generate() -> Result<Self, Error> {
         Self::from_bytes(crate::random_bytes()?.as_slice())
     }
@@ -19,12 +20,17 @@ impl PrivateKey for Secp256k1Ecdsa {
     /// The length is checked here because k256 left-pads a short slice: part
     /// of a key would otherwise become a valid key for another address.
     fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() != KEY_LENGTH {
-            return Err(invalid_key());
-        }
-        SigningKey::from_slice(bytes)
-            .map(Self)
-            .map_err(|_| invalid_key())
+        let key = SigningKey::from_slice(bytes)
+            .ok()
+            .filter(|_| bytes.len() == KEY_LENGTH);
+        let Some(key) = key else {
+            bail!(
+                InvalidArgument,
+                reason = "invalid_key",
+                "secret key must be 32 valid bytes"
+            );
+        };
+        Ok(Self(key))
     }
 
     fn to_bytes(&self) -> SecretBytes {
@@ -40,7 +46,7 @@ impl PrivateKey for Secp256k1Ecdsa {
         let (signature, recovery_id) = self
             .0
             .sign_prehash_recoverable(&crate::digest(message)?)
-            .map_err(|_| Error::new(ErrorKind::Signing, "ECDSA signing failed"))?;
+            .map_err(|_| Error::internal("ECDSA signing failed").with_reason("signing"))?;
         let mut bytes = signature.to_bytes().to_vec();
         bytes.push(recovery_id.to_byte());
         Ok(bytes)

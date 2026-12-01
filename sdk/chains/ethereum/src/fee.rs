@@ -1,10 +1,8 @@
 //! [`FeeLimits`]: ceilings on what a node's quotes may make a transaction
-//! cost, the EIP-1559 [`max_fee`] a rate signs, and [`fee_cap`], a fee above
-//! a ceiling.
+//! cost, and the EIP-1559 [`max_fee`] a rate signs.
 
 use alloy_primitives::U256;
-use anyhow::{Context as _, ensure};
-use base::{TransactionError, TransactionErrorKind};
+use error::{Context as _, bail, ensure};
 use serde::Deserialize;
 
 /// A basis point of 10 000.
@@ -48,20 +46,17 @@ impl FeeLimits {
     ///
     /// For a zero ceiling, a margin above 100%, or a tip ceiling above the
     /// max-fee ceiling.
-    pub fn validate(&self) -> anyhow::Result<()> {
-        ensure!(
-            u64::from(self.gas_margin_basis_points) <= BASIS_POINTS,
+    pub fn validate(&self) -> error::Result<()> {
+        let invalid = if u64::from(self.gas_margin_basis_points) > BASIS_POINTS {
             "Ethereum gas margin must not exceed 10000 basis points"
-        );
-        ensure!(
-            self.max_gas_limit != 0 && self.max_fee_per_gas != 0 && self.max_total_fee != 0,
+        } else if self.max_gas_limit == 0 || self.max_fee_per_gas == 0 || self.max_total_fee == 0 {
             "Ethereum fee ceilings must be greater than zero"
-        );
-        ensure!(
-            self.max_priority_fee_per_gas <= self.max_fee_per_gas,
+        } else if self.max_priority_fee_per_gas > self.max_fee_per_gas {
             "Ethereum tip ceiling must not exceed the max-fee ceiling"
-        );
-        Ok(())
+        } else {
+            return Ok(());
+        };
+        bail!(InvalidArgument, reason = "invalid_config", "{invalid}")
     }
 
     /// `estimated` gas plus the margin, rounded up, within the ceiling.
@@ -69,16 +64,25 @@ impl FeeLimits {
     /// # Errors
     ///
     /// For a zero estimate or one above the ceiling.
-    pub fn gas_limit(&self, estimated: u64) -> anyhow::Result<u64> {
-        ensure!(estimated != 0, "Ethereum gas estimate is zero");
+    pub fn gas_limit(&self, estimated: u64) -> error::Result<u64> {
+        ensure!(
+            estimated != 0,
+            Unavailable,
+            reason = "invalid_response",
+            "Ethereum gas estimate is zero"
+        );
         let margin = u128::from(estimated) * u128::from(self.gas_margin_basis_points);
         let margin = margin.div_ceil(u128::from(BASIS_POINTS));
         let limit = u128::from(estimated) + margin;
         ensure!(
             limit <= u128::from(self.max_gas_limit),
+            FailedPrecondition,
+            reason = "fee_cap",
             "Ethereum gas limit {limit} exceeds the configured ceiling"
         );
-        u64::try_from(limit).context("Ethereum gas limit exceeds u64")
+        u64::try_from(limit)
+            .ok()
+            .context("Ethereum gas limit exceeds u64")
     }
 
     /// `gas_limit * (2 * base fee + tip)`, the most the transaction can cost,
@@ -87,22 +91,19 @@ impl FeeLimits {
     /// # Errors
     ///
     /// When one exceeds its ceiling.
-    pub fn total(&self, gas_limit: u64, rate: base::FeeRate) -> anyhow::Result<U256> {
-        ensure!(
-            rate.tip <= self.max_priority_fee_per_gas,
-            "Ethereum priority fee exceeds the configured ceiling"
-        );
+    pub fn total(&self, gas_limit: u64, rate: base::FeeRate) -> error::Result<U256> {
         let max_fee = max_fee(rate);
-        ensure!(
-            max_fee <= self.max_fee_per_gas,
-            "Ethereum max fee per gas exceeds the configured ceiling"
-        );
         let total = U256::from(max_fee) * U256::from(gas_limit);
-        ensure!(
-            total <= U256::from(self.max_total_fee),
+        let over = if rate.tip > self.max_priority_fee_per_gas {
+            "Ethereum priority fee exceeds the configured ceiling"
+        } else if max_fee > self.max_fee_per_gas {
+            "Ethereum max fee per gas exceeds the configured ceiling"
+        } else if total > U256::from(self.max_total_fee) {
             "Ethereum worst-case fee exceeds the configured ceiling"
-        );
-        Ok(total)
+        } else {
+            return Ok(total);
+        };
+        bail!(FailedPrecondition, reason = "fee_cap", "{over}")
     }
 }
 
@@ -111,9 +112,4 @@ impl FeeLimits {
 #[must_use]
 pub(crate) const fn max_fee(rate: base::FeeRate) -> u128 {
     rate.base.saturating_mul(2).saturating_add(rate.tip)
-}
-
-/// A fee above a ceiling of [`FeeLimits`], as `FeeCap`.
-pub(crate) fn fee_cap(error: anyhow::Error) -> TransactionError {
-    TransactionError::new(TransactionErrorKind::FeeCap, format!("{error:#}"))
 }

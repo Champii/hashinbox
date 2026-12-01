@@ -8,8 +8,7 @@ use tracing::Instrument as _;
 
 use super::{tally::Tally, throttle::waited};
 use crate::{
-    Answer, Batch, BoxFuture, Client, Endpoint, Error, ErrorKind, MakeSpan, Outcome, RawJson,
-    Request, events,
+    Answer, Batch, BoxFuture, Client, Endpoint, Error, MakeSpan, Outcome, RawJson, Request, events,
 };
 
 /// When a pending request is first logged as slow.
@@ -79,23 +78,23 @@ impl<C> Traced<C> {
             .iter()
             .filter_map(|error| match error {
                 Error::Remote(failure) => Some(failure.code.to_string()),
-                Error::Transport { .. } => None,
+                _ => None,
             })
             .collect();
-        let transport = errors.iter().find(|error| error.kind().is_some());
-        let status = match transport.and_then(Error::kind) {
+        let transport = errors
+            .iter()
+            .find(|error| !matches!(error, Error::Remote(_)));
+        let status = match transport {
             None => Some(200),
-            Some(ErrorKind::HttpStatus(status)) => Some(status),
+            Some(Error::HttpStatus(status, _)) => Some(*status),
             Some(_) => None,
         };
         let batch = shown(batch.map(|calls| calls.to_string()));
         let status = shown(status.map(|status| status.to_string()));
         let rpc_errors = shown((!codes.is_empty()).then(|| codes.join(",")));
         let error = shown(transport.map(Error::label));
-        let server_error = matches!(
-            transport.and_then(Error::kind),
-            Some(ErrorKind::HttpStatus(status)) if status >= 500
-        );
+        let server_error =
+            matches!(transport, Some(Error::HttpStatus(status, _)) if *status >= 500);
         if server_error {
             // The node itself broke (HTTP 5xx).
             tracing::error!(

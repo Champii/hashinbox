@@ -1,12 +1,14 @@
-//! The shared vectors of `apps/server/clients/_golden/`: scopes, and key
-//! sessions signed byte for byte as the server signs them.
+//! The shared vectors of `apps/server/clients/_golden/`: scopes, key
+//! sessions signed byte for byte as the server signs them, and answers read
+//! as errors.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use hashinbox_client::client::Response;
 use hashinbox_client::scope::escape_id;
-use hashinbox_client::{Issue, Packed, Scope, Scopes, Secret, Session};
-use serde_json::Value;
+use hashinbox_client::{ApiError, Issue, Packed, Scope, Scopes, Secret, Session};
+use serde_json::{Value, json};
 
 fn vectors(name: &str) -> Value {
     let path = format!("{}/../_golden/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -127,7 +129,7 @@ fn a_server_made_session_parses() {
 }
 
 #[test]
-fn a_secret_is_checked_and_a_session_lasts_at_most_a_day() {
+fn a_secret_is_checked_and_a_session_lasts_a_second_at_least() {
     let all = vectors("session.json");
     let (id, value) = (text(&all["id"]), text(&all["secret"]));
     let secret = Secret::parse(id, value).unwrap();
@@ -144,7 +146,8 @@ fn a_secret_is_checked_and_a_session_lasts_at_most_a_day() {
     assert!(
         secret
             .issue(Issue::new().ttl(day + Duration::from_secs(1)))
-            .is_err()
+            .is_ok(),
+        "no cap"
     );
     assert!(secret.issue(Issue::new().ttl(Duration::ZERO)).is_err());
     let fresh = secret.issue(Issue::new()).unwrap();
@@ -164,4 +167,21 @@ fn a_session_can_an_operation_with_its_holes_filled() {
     assert!(session.can(&WALLET_GET, &[("id", "a b")]));
     assert!(!session.can(&WALLET_GET, &[("id", "c")]));
     assert!(!session.can(&WALLETS_CREATE, &[]));
+}
+
+#[test]
+fn answers_read_as_errors() {
+    for case in vectors("error.json")["answers"].as_array().unwrap() {
+        let status = case["status"].as_u64().unwrap() as u16;
+        let body = text(&case["body"]).to_owned();
+        let error = ApiError::from(Response { status, body });
+        let got = json!({
+            "status": error.status,
+            "kind": error.kind.as_str(),
+            "message": error.message,
+            "reason": error.reason,
+            "details": error.details,
+        });
+        assert_eq!(got, case["error"], "{}", case["body"]);
+    }
 }

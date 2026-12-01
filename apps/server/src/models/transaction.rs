@@ -1,9 +1,9 @@
 //! `transaction`: kept transactions, once per txid, pending (no block) or
 //! mined in a kept block.
 
+use error::Wrap as _;
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::Context as _;
 use base::{Chain, Decimal, Network, Networked, Reason, TransactionState};
 use diesel::{
     deserialize::FromSqlRow,
@@ -12,6 +12,7 @@ use diesel::{
     sql_types::{BigInt, Nullable, Text},
     sqlite::Sqlite,
 };
+use error::{Context as _, ensure};
 
 use super::{
     Id, IdError, Json, Leg,
@@ -64,7 +65,7 @@ typed_id!(TransactionId, network);
 /// # Errors
 ///
 /// When a revert reason does not encode.
-pub(crate) fn encode_state(state: &TransactionState) -> anyhow::Result<(i32, Option<String>)> {
+pub(crate) fn encode_state(state: &TransactionState) -> error::Result<(i32, Option<String>)> {
     Ok(match state {
         TransactionState::Pending => (0, None),
         TransactionState::Succeeded => (1, None),
@@ -74,6 +75,7 @@ pub(crate) fn encode_state(state: &TransactionState) -> anyhow::Result<(i32, Opt
                 .as_ref()
                 .map(serde_json::to_string)
                 .transpose()
+                .wrap(error::Kind::Internal)
                 .context("a revert reason did not encode")?,
         ),
     })
@@ -84,7 +86,7 @@ pub(crate) fn encode_state(state: &TransactionState) -> anyhow::Result<(i32, Opt
 /// # Errors
 ///
 /// When a stored revert reason does not decode.
-pub(crate) fn decode_state(state: i32, reason: Option<&str>) -> anyhow::Result<TransactionState> {
+pub(crate) fn decode_state(state: i32, reason: Option<&str>) -> error::Result<TransactionState> {
     Ok(match state {
         0 => TransactionState::Pending,
         1 => TransactionState::Succeeded,
@@ -92,6 +94,7 @@ pub(crate) fn decode_state(state: i32, reason: Option<&str>) -> anyhow::Result<T
             reason
                 .map(serde_json::from_str::<Reason>)
                 .transpose()
+                .wrap(error::Kind::Internal)
                 .context("a stored revert reason does not decode")?,
         ),
     })
@@ -204,7 +207,7 @@ impl Transaction {
     /// # Errors
     ///
     /// When a stored value does not decode.
-    pub(crate) fn transaction(self) -> anyhow::Result<base::Transaction> {
+    pub(crate) fn transaction(self) -> error::Result<base::Transaction> {
         Ok(base::Transaction {
             id: base::TransactionId::new(self.id.network, self.txid),
             state: decode_state(self.state, self.reason.as_deref())?,
@@ -213,7 +216,7 @@ impl Transaction {
                 .legs
                 .into_iter()
                 .map(Leg::leg)
-                .collect::<anyhow::Result<Vec<_>>>()?,
+                .collect::<error::Result<Vec<_>>>()?,
             bytes: self.bytes,
             expires_height: None,
         })
@@ -222,15 +225,15 @@ impl Transaction {
 
 /// `transaction` as kept pending, with every leg (no block).
 impl TryFrom<&base::Transaction> for Transaction {
-    type Error = anyhow::Error;
+    type Error = error::Error;
 
-    fn try_from(transaction: &base::Transaction) -> anyhow::Result<Self> {
+    fn try_from(transaction: &base::Transaction) -> error::Result<Self> {
         let network = &transaction.id.network;
         let id = TransactionId::new(network, &transaction.id.id)?;
         let legs = (0_u32..)
             .zip(&transaction.legs)
             .map(|(index, leg)| Leg::try_from((&id, index, leg)))
-            .collect::<anyhow::Result<_>>()?;
+            .collect::<error::Result<_>>()?;
         let (state, reason) = encode_state(&transaction.state)?;
         Ok(Self {
             id,
@@ -251,7 +254,7 @@ impl TryFrom<&base::Transaction> for Transaction {
 
 /// Why a pending transaction is not kept: a wallet index it takes from
 /// cannot back what it takes.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Refused {
     /// It cannot spend what it takes, beyond what is in flight.
     Short,
@@ -269,6 +272,13 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// Failed precondition: the sender's state refuses it.
+impl error::Classify for Refused {
+    fn kind(&self) -> error::Kind {
+        error::Kind::FailedPrecondition
+    }
+}
 
 /// The `transaction` table's statements.
 pub(crate) mod db {
@@ -292,7 +302,7 @@ pub(crate) mod db {
         conn: &mut Conn,
         transaction: &mut Transaction,
         at: i64,
-    ) -> anyhow::Result<()> {
+    ) -> error::Result<()> {
         transaction.broadcasted_at.get_or_insert(at);
         let added = diesel::insert_into(transactions::table)
             .values(&*transaction)
@@ -320,9 +330,7 @@ pub(crate) mod db {
             if *takes >= Decimal::zero() {
                 continue;
             }
-            if !sender(&ours, id)?.can_spend(takes.clone())? {
-                anyhow::bail!(Refused::Short);
-            }
+            ensure!(sender(&ours, id)?.can_spend(takes.clone())?, Refused::Short);
         }
         // A counterparty this server does not index leaves no leg.
         let ours = ours.into_keys().collect();
@@ -340,7 +348,7 @@ pub(crate) mod db {
     fn sender<'a>(
         kept: &'a BTreeMap<String, wallet_index::db::Spending>,
         id: &str,
-    ) -> anyhow::Result<&'a wallet_index::db::Spending> {
+    ) -> error::Result<&'a wallet_index::db::Spending> {
         Ok(kept
             .get(id)
             .ok_or_else(|| Refused::NotIndexed(id.to_owned()))?)
@@ -359,7 +367,7 @@ pub(crate) mod db {
         id: impl AsRef<str>,
         position: u64,
         reverted: bool,
-    ) -> anyhow::Result<()> {
+    ) -> error::Result<()> {
         diesel::update(
             transactions::table
                 .find(id.as_ref())
@@ -381,9 +389,10 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// When a write fails.
-    pub(crate) async fn upsert(conn: &mut Conn, transaction: &Transaction) -> anyhow::Result<()> {
-        anyhow::ensure!(
+    pub(crate) async fn upsert(conn: &mut Conn, transaction: &Transaction) -> error::Result<()> {
+        error::ensure!(
             transaction.block.is_some() && transaction.position.is_some(),
+            Internal,
             "a mined transaction has no block"
         );
         diesel::insert_into(transactions::table)

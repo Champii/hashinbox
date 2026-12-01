@@ -83,65 +83,143 @@ const (
 )
 
 // APIError is any failure as the API's error: its kind, message, reason,
-// metadata, and the answer's status (0 when none came). A plain value;
-// APIErrorFrom turns anything into one.
+// details, and the answer's status (0 when none came). A plain value;
+// ErrorFromResponse reads one from an answer, WrapError turns any error
+// into one.
 type APIError struct {
-	Status   int
-	Kind     Kind
-	Message  string
-	Reason   string
-	Metadata map[string]string
-	Cause    error
+	Status  int
+	Kind    Kind
+	Message string
+	Reason  string
+	// Details are the fields that failed their check, and the reason's
+	// metadata: {"scope": "…"}; "response": an answer's body that did not
+	// parse, its first 1024 characters.
+	Details Details
+	Cause   error
 }
 
-// httpAnswer is a non-2xx answer, its body read: what APIErrorFrom parses.
-type httpAnswer struct {
-	status int
-	raw    []byte
-}
-
-// APIErrorFrom is x as an *APIError, never nil: the *APIError an error
-// wraps, as is; an answer in the API's error shape (a kind it knows, a
-// message) that error, with its status; any other answer (HTML, empty,
-// other JSON) unavailable, its status, its body's first 1024 characters as
-// Metadata["response"]; another error unavailable, its message, itself as
-// Cause; anything else (nil too) unavailable, fmt.Sprint's of it.
-func APIErrorFrom(x any) *APIError {
-	switch x := x.(type) {
-	case nil:
-		return &APIError{Kind: KindUnavailable}
-	case httpAnswer:
-		return x.apiError()
-	case error:
-		var api *APIError
-		if errors.As(x, &api) {
-			return api
+// ErrorFromResponse is the error of a non-2xx response, its body read
+// (and put back, to be read again): in the API's error shape that error,
+// with its status; any other body (an HTML 502 from a proxy, an empty
+// body, other JSON, as health_get's 503 Report) the kind of its status,
+// its text's first 1024 characters as Details.Metadata["response"].
+func ErrorFromResponse(response *http.Response) *APIError {
+	var raw []byte
+	if response.Body != nil {
+		var err error
+		raw, err = io.ReadAll(response.Body)
+		response.Body.Close()
+		if err != nil {
+			return WrapError(err, transportKind(err))
 		}
-		return &APIError{Kind: KindUnavailable, Message: x.Error(), Cause: x}
 	}
-	return &APIError{Kind: KindUnavailable, Message: fmt.Sprint(x)}
+	response.Body = io.NopCloser(bytes.NewReader(raw))
+	return errorOf(response.StatusCode, raw)
 }
 
-// apiError is a's error: its body's, else unavailable with the body kept.
-func (a httpAnswer) apiError() *APIError {
+// WrapError is err as an *APIError, nil for nil: the *APIError it wraps,
+// as is; else kind, its message, err as Cause.
+func WrapError(err error, kind Kind) *APIError {
+	if err == nil {
+		return nil
+	}
+	var api *APIError
+	if errors.As(err, &api) {
+		return api
+	}
+	return &APIError{Kind: kind, Message: err.Error(), Cause: err}
+}
+
+// transportKind is the kind of what sending failed with: a cancel, a
+// timeout, else a network error.
+func transportKind(err error) Kind {
+	var timeout interface{ Timeout() bool }
+	switch {
+	case errors.Is(err, context.Canceled):
+		return KindCancelled
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &timeout) && timeout.Timeout():
+		return KindDeadlineExceeded
+	}
+	return KindUnavailable
+}
+
+// statusKind is the kind of a status whose body is not the API's error:
+// other 5xx unavailable, other 4xx invalid_argument.
+func statusKind(status int) Kind {
+	switch status {
+	case 400:
+		return KindInvalidArgument
+	case 401:
+		return KindUnauthenticated
+	case 403:
+		return KindPermissionDenied
+	case 404:
+		return KindNotFound
+	case 409:
+		return KindAlreadyExists
+	case 422:
+		return KindFailedPrecondition
+	case 429:
+		return KindResourceExhausted
+	case 499:
+		return KindCancelled
+	case 501:
+		return KindUnimplemented
+	case 503:
+		return KindUnavailable
+	case 504:
+		return KindDeadlineExceeded
+	}
+	if status >= 500 {
+		return KindUnavailable
+	}
+	if status >= 400 {
+		return KindInvalidArgument
+	}
+	return KindUnknown
+}
+
+// errorOf is the error of an answer of status and body raw: its body's,
+// else its status's kind with the body kept. Every field of details must
+// hold both its field and message.
+func errorOf(status int, raw []byte) *APIError {
 	var body struct {
-		Kind     Kind              `json:"kind"`
-		Message  *string           `json:"message"`
-		Reason   *string           `json:"reason"`
-		Metadata map[string]string `json:"metadata"`
+		Kind    Kind    `json:"kind"`
+		Message *string `json:"message"`
+		Reason  *string `json:"reason"`
+		Details *struct {
+			Fields []struct {
+				Field   *string `json:"field"`
+				Message *string `json:"message"`
+			} `json:"fields"`
+			Metadata map[string]string `json:"metadata"`
+		} `json:"details"`
 	}
-	if json.Unmarshal(a.raw, &body) != nil || !body.Kind.known() || body.Message == nil {
-		text := []rune(string(a.raw))
+	unparsed := func() *APIError {
+		text := []rune(string(raw))
 		return &APIError{
-			Status:   a.status,
-			Kind:     KindUnavailable,
-			Message:  fmt.Sprintf("could not parse the response (HTTP %d)", a.status),
-			Metadata: map[string]string{"response": string(text[:min(len(text), 1024)])},
+			Status:  status,
+			Kind:    statusKind(status),
+			Message: fmt.Sprintf("could not parse the response (HTTP %d)", status),
+			Details: Details{Metadata: map[string]string{"response": string(text[:min(len(text), 1024)])}},
 		}
 	}
-	e := &APIError{Status: a.status, Kind: body.Kind, Message: *body.Message, Metadata: body.Metadata}
+	if json.Unmarshal(raw, &body) != nil || !body.Kind.known() || body.Message == nil {
+		return unparsed()
+	}
+	e := &APIError{Status: status, Kind: body.Kind, Message: *body.Message}
 	if body.Reason != nil {
 		e.Reason = *body.Reason
+	}
+	if body.Details == nil {
+		return e
+	}
+	e.Details.Metadata = body.Details.Metadata
+	for _, f := range body.Details.Fields {
+		if f.Field == nil || f.Message == nil {
+			return unparsed()
+		}
+		e.Details.Fields = append(e.Details.Fields, Field{Field: *f.Field, Message: *f.Message})
 	}
 	return e
 }
@@ -166,23 +244,12 @@ func (e *APIError) Error() string {
 	return text
 }
 
-// missingScope is the server's 403 for a call operation lacking scope,
-// refused here, unsent.
-func missingScope(operation, scope string) *APIError {
-	return &APIError{
-		Status:   http.StatusForbidden,
-		Kind:     KindPermissionDenied,
-		Message:  operation + " needs scope " + scope,
-		Reason:   ReasonMissingScope,
-		Metadata: map[string]string{"scope": scope, "operation": operation},
-	}
-}
-
 // known reports whether k is a Kind the API answers with.
 func (k Kind) known() bool {
 	switch k {
-	case KindInvalidArgument, KindFailedPrecondition, KindAlreadyExists, KindNotFound, KindUnauthenticated,
-		KindPermissionDenied, KindResourceExhausted, KindDeadlineExceeded, KindUnavailable, KindInternal:
+	case KindCancelled, KindUnknown, KindInvalidArgument, KindDeadlineExceeded, KindNotFound, KindAlreadyExists,
+		KindPermissionDenied, KindResourceExhausted, KindFailedPrecondition, KindAborted, KindOutOfRange,
+		KindUnimplemented, KindInternal, KindUnavailable, KindDataLoss, KindUnauthenticated:
 		return true
 	}
 	return false
@@ -193,32 +260,52 @@ func Path(request Request) string {
 	return fill(request.Operation().Path, request.Params(), url.PathEscape)
 }
 
-// HTTPClient is the default Client and Streamer: net/http, JSON, a bearer
-// session, the scope check before each call. Safe for concurrent use.
+// Sent is a request about to be sent, as middleware sees and edits it.
+type Sent struct {
+	Operation Operation
+	// Request is the operation's request: its path, query and body.
+	Request Request
+	URL     string
+	Header  http.Header
+	// Body is the JSON body; nil when none.
+	Body []byte
+}
+
+// Retry sends sent (edited or not) through the whole chain again, every
+// Before, the request, every After, and returns its final response.
+type Retry func(ctx context.Context, sent *Sent) (*http.Response, error)
+
+// Middleware is what an HTTPClient runs around each request: every Before
+// in the order Use added them (to edit the headers, or refuse it with an
+// error), then the request, then every After in that order, each handed
+// the response the one before returned (to inspect it, keep what it says,
+// or replace it; nil keeps it). An After's retry sends sent through the
+// whole chain again; a middleware that retries guards against its own
+// loops. Hooks run in the caller's goroutine, so a call returns only once
+// every hook of every attempt has; a hook's own goroutine is its own. A
+// hook reads an error body with ErrorFromResponse, which leaves it to read
+// again.
+type Middleware struct {
+	Before func(ctx context.Context, sent *Sent) error
+	After  func(ctx context.Context, sent *Sent, response *http.Response, retry Retry) (*http.Response, error)
+}
+
+// HTTPClient is the default Client and Streamer: net/http, JSON, the
+// middleware (Use) around each request; sessions are middleware: see
+// SessionAuth, TOTP, Renew, Token. Safe for concurrent use once set up.
 type HTTPClient struct {
-	base      string
-	http      *http.Client
-	timeout   time.Duration
-	userAgent string
-	check     bool
+	base       string
+	http       *http.Client
+	timeout    time.Duration
+	userAgent  string
+	middleware []Middleware
 
 	backoff    time.Duration // a stream's first wait before reconnecting after an error
 	maxBackoff time.Duration // and its longest
-
-	mu      sync.Mutex
-	session *Session
-	secret  *Secret
-	scopes  Scopes // what secret signs for
-	known   bool   // whether scopes are known: given, or read from the key
-	given   bool   // WithSecretScopes
-	ttl     time.Duration
 }
 
 // Option configures an HTTPClient.
 type Option func(*HTTPClient)
-
-// renewBefore is how long before its expiry a signed session is replaced.
-const renewBefore = 60 * time.Second
 
 // NewClient is a client of the server at baseURL (`https://pay.example`).
 func NewClient(baseURL string, opts ...Option) *HTTPClient {
@@ -226,8 +313,6 @@ func NewClient(baseURL string, opts ...Option) *HTTPClient {
 		base:      strings.TrimRight(baseURL, "/"),
 		http:      http.DefaultClient,
 		userAgent: "hashinbox-go",
-		check:     true,
-		ttl:       defaultTTL,
 
 		backoff:    500 * time.Millisecond,
 		maxBackoff: 8 * time.Second,
@@ -238,42 +323,12 @@ func NewClient(baseURL string, opts ...Option) *HTTPClient {
 	return c
 }
 
-// WithSession sends session's JWT as the bearer.
-func WithSession(session Session) Option {
-	return func(c *HTTPClient) { c.session = &session }
-}
-
-// WithSecret signs the client's own sessions with secret and sends them;
-// the secret itself never leaves. Each lasts 10 minutes (WithSessionTTL)
-// and holds the key's scopes (read once from GET /v1/session with a
-// session of no scopes) or WithSecretScopes'. A new one is signed about
-// 60 s before the last expires, and after a 401 session_expired (the call
-// retried once). The server accepts a session while its clock is at most
-// 60 s behind the `iat` this machine's clock gives and before `exp`: keep
-// the clock in sync.
-func WithSecret(secret Secret) Option {
-	return func(c *HTTPClient) { c.secret = &secret }
-}
-
-// WithSecretScopes is what WithSecret's sessions hold, covered by the
-// key's.
-func WithSecretScopes(scopes Scopes) Option {
-	return func(c *HTTPClient) { c.scopes, c.known, c.given = scopes, true, true }
-}
-
-// WithSessionTTL is how long WithSecret's sessions last, more than 60 s,
-// at most MaxTTL.
-func WithSessionTTL(ttl time.Duration) Option {
-	return func(c *HTTPClient) { c.ttl = ttl }
-}
-
 // WithHTTPClient sends through client.
 func WithHTTPClient(client *http.Client) Option {
 	return func(c *HTTPClient) { c.http = client }
 }
 
-// WithTimeout bounds each Do and Login call; a stream is bounded by its
-// ctx only.
+// WithTimeout bounds each Do call; a stream is bounded by its ctx only.
 func WithTimeout(timeout time.Duration) Option {
 	return func(c *HTTPClient) { c.timeout = timeout }
 }
@@ -294,23 +349,14 @@ func (c *HTTPClient) streamBackoff() (time.Duration, time.Duration) {
 	return c.backoff, c.maxBackoff
 }
 
-// WithoutScopeCheck sends every call, leaving the scope check to the
-// server.
-func WithoutScopeCheck() Option {
-	return func(c *HTTPClient) { c.check = false }
+// Use adds middleware after those added before; not while it sends.
+func (c *HTTPClient) Use(middleware ...Middleware) *HTTPClient {
+	c.middleware = append(c.middleware, middleware...)
+	return c
 }
 
-// Session is the session it sends; false when none.
-func (c *HTTPClient) Session() (Session, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.session == nil {
-		return Session{}, false
-	}
-	return *c.session, true
-}
-
-// Do sends request and decodes a 2xx body into response (nil: dropped).
+// Do sends request and decodes a 2xx body into response (nil: dropped);
+// any failure is an *APIError.
 func (c *HTTPClient) Do(ctx context.Context, request Request, response any) error {
 	ctx, cancel := c.bound(ctx)
 	defer cancel()
@@ -318,12 +364,15 @@ func (c *HTTPClient) Do(ctx context.Context, request Request, response any) erro
 	if err != nil {
 		return err
 	}
-	return decode(answer, response)
+	if err := decode(answer, response); err != nil {
+		return WrapError(err, KindUnknown)
+	}
+	return nil
 }
 
 // Open opens one answer of request's stream of server-sent events, read
 // until its end, ctx's or Close; with cursor, when not empty, as its
-// `cursor` query.
+// `cursor` query. Each open runs the middleware.
 func (c *HTTPClient) Open(ctx context.Context, request Request, cursor string) (Events, error) {
 	answer, err := c.exchange(ctx, request, "text/event-stream", cursor)
 	if err != nil {
@@ -342,150 +391,28 @@ func (c *HTTPClient) bound(ctx context.Context) (context.Context, context.Cancel
 	return context.WithTimeout(ctx, c.timeout)
 }
 
-// LoginRequest is a login: email and password, or the recovery passphrase;
-// and the two-factor code once it is on.
-type LoginRequest struct {
-	Email      string
-	Password   string
-	Passphrase string
-	TOTP       string
-}
-
-// Login logs in and sends the user's session from now on, in place of any
-// session or secret. A wrong login is ReasonWrongCredentials; a right one
-// without its code, ReasonTOTPRequired.
-func (c *HTTPClient) Login(ctx context.Context, login LoginRequest) (Session, error) {
-	optional := func(text string) *string {
-		if text == "" {
-			return nil
-		}
-		return &text
-	}
-	request := SessionCreateRequest{CreateSessionRequest{
-		Email:      &login.Email,
-		Password:   optional(login.Password),
-		Passphrase: optional(login.Passphrase),
-		Totp:       optional(login.TOTP),
-	}}
-	ctx, cancel := c.bound(ctx)
-	defer cancel()
-	answer, err := c.attempt(ctx, nil, request, "application/json", "")
-	if err != nil {
-		return Session{}, err
-	}
-	var issued SessionCreateResponse
-	if err := decode(answer, &issued); err != nil {
-		return Session{}, err
-	}
-	session, err := ParseSession(issued.Token)
-	if err != nil {
-		return Session{}, err
-	}
-	c.mu.Lock()
-	c.session, c.secret = &session, nil
-	c.mu.Unlock()
-	return session, nil
-}
-
-// Logout forgets its session; with all, the server first refuses every
-// session its issuer (the user, or the key) issued until now.
-func (c *HTTPClient) Logout(ctx context.Context, all bool) error {
-	var err error
-	if all {
-		err = c.Do(ctx, SessionDeleteRequest{All: &all}, nil)
-	}
-	c.mu.Lock()
-	c.session = nil
-	c.mu.Unlock()
-	return err
-}
-
-// exchange sends request with its session, signing a new one and retrying
-// once after a 401 session_expired when it signs its own; a 2xx answer, its
-// body to close.
+// exchange sends request through the middleware, with cursor, when not
+// empty, as its `cursor` query: the 2xx answer, its body to close, else
+// its *APIError.
 func (c *HTTPClient) exchange(ctx context.Context, request Request, accept, cursor string) (*http.Response, error) {
-	session, err := c.bearer(ctx, "")
+	sent, err := c.prepare(request, accept, cursor)
 	if err != nil {
-		return nil, err
+		return nil, WrapError(err, KindUnknown)
 	}
-	answer, err := c.attempt(ctx, session, request, accept, cursor)
-	if session == nil || !c.signs() || APIErrorFrom(err).Reason != ReasonSessionExpired {
-		return answer, err
-	}
-	session, err = c.bearer(ctx, session.Token)
+	exchange := &attempts{client: c}
+	response, err := exchange.attempt(ctx, sent)
+	exchange.close(response)
 	if err != nil {
-		return nil, err
+		return nil, WrapError(err, KindUnknown)
 	}
-	return c.attempt(ctx, session, request, accept, cursor)
+	if response.StatusCode/100 != 2 {
+		return nil, ErrorFromResponse(response)
+	}
+	return response, nil
 }
 
-// signs reports whether it signs its own sessions.
-func (c *HTTPClient) signs() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.secret != nil
-}
-
-// bearer is the session to send: the one given, or a signed one, signed
-// anew when it is near expiry or is failed (refused as expired).
-func (c *HTTPClient) bearer(ctx context.Context, failed string) (*Session, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.secret == nil {
-		return c.session, nil
-	}
-	current := c.session
-	if current != nil && current.Token != failed && now().Add(renewBefore).Before(current.ExpiresAt) {
-		return current, nil
-	}
-	if failed != "" && !c.given {
-		c.known = false // the key may have been narrowed: read its scopes again
-	}
-	if !c.known {
-		scopes, err := c.keyScopes(ctx)
-		if err != nil {
-			return nil, err
-		}
-		c.scopes, c.known = scopes, true
-	}
-	session, err := c.secret.Issue(WithScopes(c.scopes), WithTTL(c.ttl))
-	if err != nil {
-		return nil, err
-	}
-	c.session = &session
-	return c.session, nil
-}
-
-// keyScopes are the scopes of c's key, read with a session of none.
-func (c *HTTPClient) keyScopes(ctx context.Context) (Scopes, error) {
-	probe, err := c.secret.Issue(WithTTL(time.Minute))
-	if err != nil {
-		return nil, err
-	}
-	answer, err := c.attempt(ctx, &probe, SessionGetRequest{}, "application/json", "")
-	if err != nil {
-		return nil, err
-	}
-	var read SessionGetResponse
-	if err := decode(answer, &read); err != nil {
-		return nil, err
-	}
-	if read.Key == nil {
-		return nil, errors.New("hashinbox: the secret's session names no key")
-	}
-	return ParseScopes(read.Key.Scopes)
-}
-
-// attempt sends request once with session (nil: no bearer, no scope
-// check), with cursor, when not empty, as its `cursor` query; a 2xx
-// answer, or the error.
-func (c *HTTPClient) attempt(ctx context.Context, session *Session, request Request, accept, cursor string) (*http.Response, error) {
-	op := request.Operation()
-	if c.check && session != nil {
-		if scope, ok := session.missing(op, request.Params()); !ok {
-			return nil, missingScope(op.ID, scope)
-		}
-	}
+// prepare is request as a request, the middleware not run yet.
+func (c *HTTPClient) prepare(request Request, accept, cursor string) (*Sent, error) {
 	target := c.base + Path(request)
 	query := request.Query()
 	if cursor != "" {
@@ -501,35 +428,74 @@ func (c *HTTPClient) attempt(ctx context.Context, session *Session, request Requ
 	if err != nil {
 		return nil, err
 	}
+	header := http.Header{}
+	header.Set("Accept", accept)
+	header.Set("User-Agent", c.userAgent)
+	if body != nil {
+		header.Set("Content-Type", "application/json")
+	}
+	return &Sent{Operation: request.Operation(), Request: request, URL: target, Header: header, Body: body}, nil
+}
+
+// attempts are one call's attempts: every answer they got, to close all
+// but the one returned.
+type attempts struct {
+	client  *HTTPClient
+	mu      sync.Mutex
+	answers []*http.Response
+}
+
+// attempt is one attempt of sent: every Before, the request, every After;
+// it is the Retry each After gets.
+func (a *attempts) attempt(ctx context.Context, sent *Sent) (*http.Response, error) {
+	for _, m := range a.client.middleware {
+		if m.Before == nil {
+			continue
+		}
+		if err := m.Before(ctx, sent); err != nil {
+			return nil, err
+		}
+	}
 	var reader io.Reader
-	if body != nil {
-		reader = bytes.NewReader(body)
+	if sent.Body != nil {
+		reader = bytes.NewReader(sent.Body)
 	}
-	outgoing, err := http.NewRequestWithContext(ctx, op.Method, target, reader)
+	outgoing, err := http.NewRequestWithContext(ctx, sent.Operation.Method, sent.URL, reader)
 	if err != nil {
 		return nil, err
 	}
-	if body != nil {
-		outgoing.Header.Set("Content-Type", "application/json")
-	}
-	if session != nil {
-		outgoing.Header.Set("Authorization", "Bearer "+session.Token)
-	}
-	outgoing.Header.Set("Accept", accept)
-	outgoing.Header.Set("User-Agent", c.userAgent)
-	answer, err := c.http.Do(outgoing)
+	outgoing.Header = sent.Header.Clone()
+	response, err := a.client.http.Do(outgoing)
 	if err != nil {
-		return nil, err
+		return nil, WrapError(err, transportKind(err))
 	}
-	if answer.StatusCode/100 == 2 {
-		return answer, nil
+	a.mu.Lock()
+	a.answers = append(a.answers, response)
+	a.mu.Unlock()
+	for _, m := range a.client.middleware {
+		if m.After == nil {
+			continue
+		}
+		next, err := m.After(ctx, sent, response, a.attempt)
+		if err != nil {
+			return nil, err
+		}
+		if next != nil {
+			response = next
+		}
 	}
-	defer answer.Body.Close()
-	raw, err := io.ReadAll(answer.Body)
-	if err != nil {
-		return nil, err
+	return response, nil
+}
+
+// close closes every answer's body but kept's.
+func (a *attempts) close(kept *http.Response) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, answer := range a.answers {
+		if answer != kept {
+			answer.Body.Close()
+		}
 	}
-	return nil, APIErrorFrom(httpAnswer{answer.StatusCode, raw})
 }
 
 // decode reads answer's body into response, then closes it. An empty body
@@ -776,14 +742,13 @@ func (s *Stream[T]) longer(wait time.Duration) time.Duration {
 }
 
 // retryable reports whether a failed (re)connect is worth another after a
-// wait: a transport error, or a 5xx or 429 answer.
+// wait: no answer (a network error), or a 5xx or 429 answer.
 func retryable(err error) bool {
 	var answer *APIError
-	if errors.As(err, &answer) {
-		return answer.Status >= 500 || answer.Status == http.StatusTooManyRequests
+	if !errors.As(err, &answer) {
+		return true
 	}
-	var transport *url.Error
-	return errors.As(err, &transport)
+	return answer.Status == 0 || answer.Status >= 500 || answer.Status == http.StatusTooManyRequests
 }
 
 // Open opens request with s as a Stream, its events decoded as T: the

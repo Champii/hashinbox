@@ -5,6 +5,7 @@
 
 use base::TransactionIndex;
 use dsql::Conn;
+use error::Wrap as _;
 
 use crate::models::{
     transaction::{self, Transaction, TransactionId},
@@ -24,8 +25,13 @@ pub(crate) async fn record(
     conn: &mut Conn,
     pending: &mut Transaction,
     index: &TransactionIndex,
-) -> anyhow::Result<()> {
-    transaction::db::save_pending(conn, pending, i64::try_from(tasks::now())?).await?;
+) -> error::Result<()> {
+    transaction::db::save_pending(
+        conn,
+        pending,
+        i64::try_from(tasks::now()).wrap(error::Kind::Internal)?,
+    )
+    .await?;
     transaction_index::db::insert(conn, index).await
 }
 
@@ -42,7 +48,7 @@ pub(crate) async fn replace(
     current: &TransactionId,
     next: &mut Transaction,
     index: &TransactionIndex,
-) -> anyhow::Result<()> {
+) -> error::Result<()> {
     forget(conn, &[current], Why::Replaced).await?;
     record(conn, next, index).await
 }
@@ -58,11 +64,16 @@ pub(crate) async fn restore(
     conn: &mut Conn,
     current: &mut Transaction,
     next: &TransactionId,
-) -> anyhow::Result<()> {
+) -> error::Result<()> {
     forget(conn, &[next], Why::Refused).await?;
     transaction_index::db::delete(conn, next).await?;
     // Kept before: its `broadcasted_at` stays.
-    transaction::db::save_pending(conn, current, i64::try_from(tasks::now())?).await
+    transaction::db::save_pending(
+        conn,
+        current,
+        i64::try_from(tasks::now()).wrap(error::Kind::Internal)?,
+    )
+    .await
 }
 
 /// Forgets the pending transactions `ids` for `why`, a mined one kept: each
@@ -77,7 +88,7 @@ pub(crate) async fn forget(
     conn: &mut Conn,
     ids: &[impl AsRef<str>],
     why: Why,
-) -> anyhow::Result<usize> {
+) -> error::Result<usize> {
     let gone = transaction::db::delete_pending(conn, ids).await?;
     if why != Why::Replaced {
         transaction_index::db::give_up(conn, &gone, why.as_str()).await?;

@@ -39,7 +39,7 @@ pub use config::{
     AssetConfig, AssetKind, NetworkConfig, Service, ServiceFactory, Storage, Tracking,
 };
 pub use container::{Container, Simple, Transport};
-pub use decimal::{Decimal, Error as DecimalError};
+pub use decimal::Decimal;
 pub use fee::{
     Estimator as FeeEstimator, Fee, Holdings, Level as FeeLevel, NoHoldings, Rate as FeeRate,
     RateProvider as FeeRateProvider, RateProviderCached as FeeRateProviderCached, Rule as FeeRule,
@@ -63,8 +63,8 @@ pub use transaction::{
     Transactions, Transfer,
 };
 pub use wallet::{
-    Error as WalletError, ErrorKind as WalletErrorKind, Factories as WalletFactories,
-    Factory as WalletFactory, FactoryBroadcaster as WalletFactoryBroadcaster, Wallet,
+    Factories as WalletFactories, Factory as WalletFactory,
+    FactoryBroadcaster as WalletFactoryBroadcaster, Wallet,
 };
 
 use std::pin::Pin;

@@ -4,8 +4,8 @@
 use std::fmt;
 
 use alloy_primitives::{hex, keccak256};
-use anyhow::{bail, ensure};
 use crypto::Secp256k1Ecdsa;
+use error::{Context as _, Kind, ResultExt as _, Wrap as _, bail, ensure};
 
 use crate::Network;
 
@@ -40,22 +40,32 @@ impl Address {
     /// # Errors
     ///
     /// For text that is not such an address.
-    pub fn parse(text: &str, network: &Network) -> anyhow::Result<Self> {
+    pub fn parse(text: &str, network: &Network) -> error::Result<Self> {
         let Some(digits) = text.strip_prefix("0x") else {
-            bail!("Ethereum address is missing its 0x prefix");
+            bail!(
+                InvalidArgument,
+                reason = "invalid_address",
+                "Ethereum address is missing its 0x prefix"
+            );
         };
         ensure!(
             digits.len() == 40,
+            InvalidArgument,
+            reason = "invalid_address",
             "Ethereum address must contain exactly 20 bytes"
         );
         let mut bytes = [0_u8; 20];
         hex::decode_to_slice(digits, &mut bytes)
-            .map_err(|_| anyhow::anyhow!("Ethereum address contains invalid hexadecimal"))?;
+            .wrap(Kind::InvalidArgument)
+            .with_reason("invalid_address")
+            .context("Ethereum address contains invalid hexadecimal")?;
         let native = alloy_primitives::Address::from(bytes);
         let mixed = digits.chars().any(|c| c.is_ascii_lowercase())
             && digits.chars().any(|c| c.is_ascii_uppercase());
         ensure!(
             !mixed || native.to_checksum(None) == text,
+            InvalidArgument,
+            reason = "invalid_address",
             "Ethereum address has an invalid EIP-55 checksum"
         );
         Ok(Self::new(native, network))

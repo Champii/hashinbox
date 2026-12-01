@@ -7,8 +7,8 @@
 
 use std::{collections::BTreeMap, future::Future, pin::Pin, time::Duration};
 
-use anyhow::Error;
 use base::Decimal;
+use error::Error;
 
 use crate::models::{NetworkAsset, market::Quote};
 
@@ -68,9 +68,7 @@ pub(crate) mod tests {
         time::Duration,
     };
 
-    use anyhow::anyhow;
-
-    use super::{BoxFuture, Market, quoted};
+    use super::{BoxFuture, Error, Market, quoted};
     use crate::models::{NetworkAsset, market::Quote, network_asset::NetworkAssetKind};
 
     /// A native asset of each of `tickers`.
@@ -118,11 +116,13 @@ pub(crate) mod tests {
         fn quotes<'a>(
             &'a self,
             assets: &'a [NetworkAsset],
-        ) -> BoxFuture<'a, Result<Vec<Quote>, anyhow::Error>> {
+        ) -> BoxFuture<'a, Result<Vec<Quote>, Error>> {
             self.asked.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
-                let price: base::Decimal =
-                    self.price.ok_or_else(|| anyhow!("HTTP 451"))?.parse()?;
+                let price: base::Decimal = self
+                    .price
+                    .ok_or_else(|| Error::unavailable("HTTP 451"))?
+                    .parse()?;
                 let prices = assets
                     .iter()
                     .map(|asset| (asset.ticker.clone(), price.clone()));

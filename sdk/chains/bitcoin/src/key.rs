@@ -1,7 +1,7 @@
-use anyhow::Context as _;
 use base::{Signer, TransactionError};
 use bitcoin::{CompressedPublicKey, XOnlyPublicKey};
 use crypto::{Curve, PrivateKey as _, Secp256k1Ecdsa, SecretBytes};
+use error::{Context as _, Kind, Wrap as _};
 
 use crate::{Address, AddressType, Network};
 
@@ -19,7 +19,7 @@ impl KeyPair {
     /// # Errors
     ///
     /// When randomness is unavailable.
-    pub fn generate(network: Network, kind: AddressType) -> anyhow::Result<Self> {
+    pub fn generate(network: Network, kind: AddressType) -> error::Result<Self> {
         let key = Secp256k1Ecdsa::generate().context("Bitcoin key generation failed")?;
         Self::new(key, network, kind)
     }
@@ -33,7 +33,7 @@ impl KeyPair {
         secret: &SecretBytes,
         network: Network,
         kind: AddressType,
-    ) -> anyhow::Result<Self> {
+    ) -> error::Result<Self> {
         let key = Secp256k1Ecdsa::from_bytes(secret.as_bytes()).context("invalid Bitcoin key")?;
         Self::new(key, network, kind)
     }
@@ -41,9 +41,10 @@ impl KeyPair {
     /// The key of `signer`, deriving its address (of either type) on
     /// `network`.
     pub(crate) fn from_signer(signer: &Signer, network: Network) -> Result<Self, TransactionError> {
-        if signer.curve != Curve::Secp256k1 {
-            return Err(TransactionError::failed("a Bitcoin key is secp256k1"));
-        }
+        error::ensure!(
+            signer.curve == Curve::Secp256k1,
+            TransactionError::failed("a Bitcoin key is secp256k1")
+        );
         [AddressType::SegwitV0, AddressType::Taproot]
             .into_iter()
             .filter_map(|kind| Self::import(signer.secret(), network, kind).ok())
@@ -51,8 +52,9 @@ impl KeyPair {
             .ok_or_else(|| TransactionError::failed("the key does not sign for its address"))
     }
 
-    fn new(key: Secp256k1Ecdsa, network: Network, kind: AddressType) -> anyhow::Result<Self> {
+    fn new(key: Secp256k1Ecdsa, network: Network, kind: AddressType) -> error::Result<Self> {
         let public = CompressedPublicKey::from_slice(&key.compressed_public_key())
+            .wrap(Kind::Internal)
             .context("invalid Bitcoin public key")?;
         let address = Address::from_public_key(&public, kind, network);
         Ok(Self {

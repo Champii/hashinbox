@@ -118,6 +118,24 @@ impl Network {
     pub(crate) fn key(&self) -> base::Network {
         base::Network::new(base::Chain::new(&self.chain), &self.network)
     }
+
+    /// Checks it, reading nothing: a name of 1 to 64 of a-z, 0-9 and -, not
+    /// starting with -.
+    ///
+    /// # Errors
+    ///
+    /// Invalid argument, field `network`.
+    pub(crate) fn validate(&self) -> error::Result<()> {
+        let slug = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+        let name = &self.network;
+        error::ensure!(
+            (1..=64).contains(&name.len()) && name.chars().all(slug) && !name.starts_with('-'),
+            InvalidArgument,
+            field = "network",
+            "a network name is 1 to 64 of a-z, 0-9 and -, not starting with -"
+        );
+        Ok(())
+    }
 }
 
 /// The network as the SDK builds it.
@@ -185,9 +203,9 @@ pub(crate) mod db {
     }
 
     impl TryFrom<Row> for Network {
-        type Error = anyhow::Error;
+        type Error = error::Error;
 
-        fn try_from(row: Row) -> anyhow::Result<Self> {
+        fn try_from(row: Row) -> error::Result<Self> {
             let endpoints = row.endpoints.0.into_iter().map(|node| Endpoint {
                 id: node.id,
                 url: node.url,
@@ -226,7 +244,7 @@ pub(crate) mod db {
     ///
     /// The read, or a row that does not check; the refusal never quotes the
     /// stored endpoints.
-    pub(crate) async fn find_all(conn: &mut Conn) -> anyhow::Result<Vec<Network>> {
+    pub(crate) async fn find_all(conn: &mut Conn) -> error::Result<Vec<Network>> {
         let rows = network_state::table
             .select(Row::as_select())
             .order((network_state::chain, network_state::network))
@@ -243,7 +261,7 @@ pub(crate) mod db {
     pub(crate) async fn find(
         conn: &mut Conn,
         network: &base::Network,
-    ) -> anyhow::Result<Option<Network>> {
+    ) -> error::Result<Option<Network>> {
         let row = network_state::table
             .filter(network_state::chain.eq(network.chain.as_str()))
             .filter(network_state::network.eq(&network.name))
@@ -260,7 +278,7 @@ pub(crate) mod db {
     /// # Errors
     ///
     /// A value above SQLite's range, or the write.
-    pub(crate) async fn insert(conn: &mut Conn, network: &Network) -> anyhow::Result<bool> {
+    pub(crate) async fn insert(conn: &mut Conn, network: &Network) -> error::Result<bool> {
         let added = diesel::insert_into(table::table)
             .values((
                 table::chain.eq(&network.chain),

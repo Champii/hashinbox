@@ -24,7 +24,7 @@ pub(crate) async fn write_off(
     id: &WalletIndexId,
     at: u64,
     birthday: u64,
-) -> anyhow::Result<()> {
+) -> error::Result<()> {
     let line = int(birthday)?;
     let Some(archived) = leg::db::archive(conn, id, line).await? else {
         return Ok(());

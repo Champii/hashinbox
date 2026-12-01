@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, btree_map};
 
-use crate::{Decimal, DecimalError, Network, Networked};
+use crate::{Decimal, Network, Networked};
 
 /// One asset on one network; the chain's own currency is [`Asset::native`].
 ///
@@ -86,9 +86,9 @@ impl AssetInfo {
     ///
     /// # Errors
     ///
-    /// [`DecimalError`] when `atomic` is negative or fractional, which no
+    /// An invalid argument when `atomic` is negative or fractional, which no
     /// indexed amount is.
-    pub fn display(&self, atomic: &Decimal) -> Result<Decimal, DecimalError> {
+    pub fn display(&self, atomic: &Decimal) -> error::Result<Decimal> {
         Ok(Decimal::from_atomic(atomic.to_atomic(0)?, self.decimals))
     }
 
@@ -96,9 +96,9 @@ impl AssetInfo {
     ///
     /// # Errors
     ///
-    /// [`DecimalError`] when `value` is negative or has more fractional
+    /// An invalid argument when `value` is negative or has more fractional
     /// digits than the asset.
-    pub fn atomic(&self, value: &Decimal) -> Result<Decimal, DecimalError> {
+    pub fn atomic(&self, value: &Decimal) -> error::Result<Decimal> {
         Ok(Decimal::from_atomic(value.to_atomic(self.decimals)?, 0))
     }
 }

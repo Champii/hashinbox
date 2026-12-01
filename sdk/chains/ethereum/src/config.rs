@@ -4,11 +4,11 @@
 use std::{sync::Arc, time::Duration};
 
 use alloy_primitives::hex;
-use anyhow::{Context as _, ensure};
 use base::{
     Asset, AssetInfo, AssetKind, Assets, FeeRateProviderCached, Indexer, NetworkConfig, Service,
     Storage, Tracking, TransactionIndexer, WalletFactoryBroadcaster, WalletIndexer,
 };
+use error::{Context as _, Kind, ResultExt as _, Wrap as _, ensure};
 use serde::Deserialize;
 
 use crate::{
@@ -132,13 +132,20 @@ impl Config {
     ///
     /// For an invalid network, a zero token contract, or contradicting fee
     /// limits.
-    pub fn validate(&self) -> anyhow::Result<()> {
+    pub fn validate(&self) -> error::Result<()> {
         self.native().validate()?;
         ensure!(
-            self.tokens.iter().all(|token| !token.contract.is_zero()),
+            !self.tokens.iter().any(|token| token.contract.is_zero()),
+            InvalidArgument,
+            reason = "invalid_config",
             "Ethereum token contract must not be the zero address"
         );
-        ensure!(self.interval_ms > 0, "Ethereum interval must be positive");
+        ensure!(
+            self.interval_ms != 0,
+            InvalidArgument,
+            reason = "invalid_config",
+            "Ethereum interval must be positive"
+        );
         self.limits.validate()
     }
 
@@ -179,22 +186,26 @@ impl Config {
 }
 
 /// A contract written as canonical lowercase text.
-fn contract(text: &str) -> anyhow::Result<alloy_primitives::Address> {
+fn contract(text: &str) -> error::Result<alloy_primitives::Address> {
     let contract = text
         .parse::<alloy_primitives::Address>()
+        .wrap(Kind::InvalidArgument)
+        .with_reason("invalid_config")
         .with_context(|| format!("token contract {text}"))?;
     ensure!(
         hex::encode_prefixed(contract) == text,
+        InvalidArgument,
+        reason = "invalid_config",
         "token contract must be canonical lowercase"
     );
     Ok(contract)
 }
 
 impl TryFrom<&NetworkConfig> for Config {
-    type Error = anyhow::Error;
+    type Error = error::Error;
 
     /// An Ethereum network's [`Config::stored`].
-    fn try_from(config: &NetworkConfig) -> anyhow::Result<Self> {
+    fn try_from(config: &NetworkConfig) -> error::Result<Self> {
         Self::stored(config, ETHEREUM)
     }
 }
@@ -206,17 +217,25 @@ impl Config {
     /// # Errors
     ///
     /// Settings that do not decode, or a network of another chain.
-    pub fn stored(config: &NetworkConfig, family: Family) -> anyhow::Result<Self> {
-        let settings = Settings::deserialize(&config.settings).context("Ethereum settings")?;
-        let chain_id = config
-            .chain_id
-            .as_deref()
-            .context("Ethereum needs a chain_id")?;
+    pub fn stored(config: &NetworkConfig, family: Family) -> error::Result<Self> {
+        let settings = Settings::deserialize(&config.settings)
+            .wrap(Kind::InvalidArgument)
+            .with_reason("invalid_config")
+            .context("Ethereum settings")?;
+        let chain_id = config.chain_id.as_deref().ok_or_else(|| {
+            error::Error::invalid_argument("Ethereum needs a chain_id")
+                .with_reason("invalid_config")
+        })?;
         let mut tokens = Vec::new();
         let mut display_decimals = None;
         for asset in &config.assets {
             if asset.kind == AssetKind::Native {
-                ensure!(asset.decimals == ETH_DECIMALS, "ether has 18 decimals");
+                ensure!(
+                    asset.decimals == ETH_DECIMALS,
+                    InvalidArgument,
+                    reason = "invalid_config",
+                    "ether has 18 decimals"
+                );
                 display_decimals = asset.display_decimals;
                 continue;
             }
@@ -226,7 +245,10 @@ impl Config {
                 .context("a token needs its contract")?;
             tokens.push(Token {
                 contract: contract(address)?,
-                decimals: u8::try_from(asset.decimals).context("token decimals")?,
+                decimals: u8::try_from(asset.decimals)
+                    .wrap(Kind::InvalidArgument)
+                    .with_reason("invalid_config")
+                    .context("token decimals")?,
                 ticker: Some(asset.ticker.clone()),
                 display_decimals: asset.display_decimals,
             });
@@ -234,7 +256,11 @@ impl Config {
         let built = Self {
             family,
             network: config.network.name.clone(),
-            chain_id: chain_id.parse().context("Ethereum chain_id")?,
+            chain_id: chain_id
+                .parse()
+                .wrap(Kind::InvalidArgument)
+                .with_reason("invalid_config")
+                .context("Ethereum chain_id")?,
             tokens,
             display_decimals,
             limits: settings.limits,
@@ -246,6 +272,8 @@ impl Config {
         };
         ensure!(
             base::Network::from(&built.native()) == config.network,
+            InvalidArgument,
+            reason = "invalid_config",
             "not an Ethereum network"
         );
         Ok(built)
@@ -314,17 +342,13 @@ impl Factory {
 impl base::ServiceFactory for Factory {
     const CHAIN: base::Chain = CHAIN_NAME;
 
-    fn new(config: &NetworkConfig) -> anyhow::Result<Self> {
+    fn new(config: &NetworkConfig) -> error::Result<Self> {
         Ok(Config::try_from(config)?.into())
     }
 
     /// Validates, and the service over `storage`, every part of it reaching
     /// the nodes through `client`; asks no node.
-    fn service(
-        &self,
-        storage: &Storage,
-        client: Arc<dyn ::rpc::Client>,
-    ) -> anyhow::Result<Service> {
+    fn service(&self, storage: &Storage, client: Arc<dyn ::rpc::Client>) -> error::Result<Service> {
         let config = &self.config;
         config.validate()?;
         let rpc = Client::new(Arc::clone(&client), config.native());

@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use anyhow::Result;
+use error::Result;
 
 use crate::{
     Address, Addressed, BlockHeader, BlockStore, Blocks, Confirmed, Future, Holding, Holdings,
@@ -140,7 +140,7 @@ impl BlockStore for Memory {
             if let Some(held) = kept.get(&at.position)
                 && held.hash != at.hash
             {
-                return Box::pin(async { anyhow::bail!("a kept block conflicts") });
+                return Box::pin(async { Err(error::Error::aborted("a kept block conflicts")) });
             }
         }
         for block in run.iter() {

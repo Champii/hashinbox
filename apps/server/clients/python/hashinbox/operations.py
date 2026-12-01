@@ -63,7 +63,6 @@ from .models import (
     TriggerDefinition,
     TriggerList,
     TriggerRunList,
-    TwoFactorCode,
     TwoFactorStarted,
     UpdateOwnUserRequest,
     UpdateUserRequest,
@@ -457,7 +456,7 @@ async def session_create(
 ) -> SessionCreateResponse:
     """Log in, or sign a key's session: `POST /v1/session`.
 
-    With `email` and `password` or `passphrase` (the recovery passphrase, any user's email; and `totp` once two-factor is on) and no `Authorization`: a session of the user, its scopes or fewer, its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code answers the same 401; the rest right without the code answers 401 `totp_required`. With `Authorization: Bearer his/…`: a session of the key, signed here, for a caller that cannot sign (`sub`, `scopes` covered by the key's).
+    With `email` and `password` or `passphrase` (the recovery passphrase, any user's email; and the 6-digit code as header `X-Totp` once two-factor is on) and no `Authorization`: a session of the user, its scopes or fewer, its `amr` `pwd` or `passphrase` (and `otp`). A wrong email, password, passphrase or code (or a code used already) answers the same 401 `wrong_credentials`; the rest right without `X-Totp` answers 401 `totp_required`. With `Authorization: Bearer his/…`: a session of the key, signed here, for a caller that cannot sign (`sub`, `scopes` covered by the key's).
     """
     return IssuedSession.from_json(await client.send(request))
 
@@ -549,13 +548,8 @@ TWO_FACTOR_CONFIRM = Operation(
 class TwoFactorConfirmRequest(Request):
     """The input of `two_factor_confirm`."""
 
-    body: TwoFactorCode
-
     def operation(self) -> Operation:
         return TWO_FACTOR_CONFIRM
-
-    def content(self) -> str | None:
-        return dump(self.body)
 
 
 # The output of `two_factor_confirm`.
@@ -564,11 +558,11 @@ TwoFactorConfirmResponse: TypeAlias = None
 
 async def two_factor_confirm(
     client: Client,
-    request: TwoFactorConfirmRequest,
+    request: TwoFactorConfirmRequest = TwoFactorConfirmRequest(),
 ) -> TwoFactorConfirmResponse:
     """Confirm two-factor: `POST /v1/user/2fa/confirm`.
 
-    Its first valid code turns two-factor on: a login needs a code from now.
+    Its first valid code, the 6 digits the authenticator app shows as header `X-Totp`, turns two-factor on: a login needs a code from now. No `X-Totp` answers 401 `totp_required`; a wrong code, or one used already, 401 `wrong_credentials`.
     """
     await client.send(request)
 
@@ -618,13 +612,8 @@ TWO_FACTOR_STOP = Operation(
 class TwoFactorStopRequest(Request):
     """The input of `two_factor_stop`."""
 
-    body: TwoFactorCode
-
     def operation(self) -> Operation:
         return TWO_FACTOR_STOP
-
-    def content(self) -> str | None:
-        return dump(self.body)
 
 
 # The output of `two_factor_stop`.
@@ -633,11 +622,11 @@ TwoFactorStopResponse: TypeAlias = None
 
 async def two_factor_stop(
     client: Client,
-    request: TwoFactorStopRequest,
+    request: TwoFactorStopRequest = TwoFactorStopRequest(),
 ) -> TwoFactorStopResponse:
     """Turn two-factor off: `DELETE /v1/user/2fa`.
 
-    Needs a valid code; logs the user out everywhere.
+    Needs a valid code as header `X-Totp`; logs the user out everywhere. No `X-Totp` answers 401 `totp_required`; a wrong code, or one used already, 401 `wrong_credentials`.
     """
     await client.send(request)
 

@@ -2,7 +2,7 @@
 
 use alloy_primitives::{Address, B256, U256};
 use alloy_sol_types::{SolCall as _, SolEvent as _, sol};
-use anyhow::anyhow;
+use error::{Context as _, Kind, ResultExt as _, Wrap as _};
 
 sol! {
     interface Erc20 {
@@ -31,9 +31,11 @@ pub(crate) fn decimals() -> Vec<u8> {
 }
 
 /// The `uint8` a `decimals()` call returned.
-pub(crate) fn decode_decimals(word: &[u8]) -> anyhow::Result<u8> {
+pub(crate) fn decode_decimals(word: &[u8]) -> error::Result<u8> {
     Erc20::decimalsCall::abi_decode_returns(word)
-        .map_err(|_| anyhow!("invalid ERC-20 decimals() result"))
+        .wrap(Kind::Unavailable)
+        .with_reason("invalid_response")
+        .context("invalid ERC-20 decimals() result")
 }
 
 /// `balanceOf(account)` calldata.
@@ -42,9 +44,11 @@ pub(crate) fn balance_of(account: Address) -> Vec<u8> {
 }
 
 /// The `uint256` a `balanceOf()` call returned.
-pub(crate) fn decode_balance(word: &[u8]) -> anyhow::Result<U256> {
+pub(crate) fn decode_balance(word: &[u8]) -> error::Result<U256> {
     Erc20::balanceOfCall::abi_decode_returns(word)
-        .map_err(|_| anyhow!("invalid ERC-20 balanceOf() result"))
+        .wrap(Kind::Unavailable)
+        .with_reason("invalid_response")
+        .context("invalid ERC-20 balanceOf() result")
 }
 
 /// `(from, to, amount)` of a log, when it is a `Transfer`; the zero address

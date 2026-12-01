@@ -640,11 +640,7 @@ fn a_hex_key_imports_with_or_without_its_prefix() {
     }
     for bad in ["", "0x01", "zz", &"0".repeat(66)] {
         let error = block_on(factory.from_pk_text(bad)).err().unwrap();
-        assert_eq!(
-            error.downcast_ref::<base::WalletError>().map(|e| e.kind),
-            Some(base::WalletErrorKind::InvalidSecret),
-            "{bad:?}"
-        );
+        assert_eq!(error.reason.as_deref(), Some("invalid_secret"), "{bad:?}");
     }
 }
 

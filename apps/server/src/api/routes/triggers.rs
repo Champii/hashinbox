@@ -17,22 +17,24 @@ use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use error::{Error, bail, ensure};
+
 use crate::models::Caller;
 use crate::models::Session;
 
 use ::trigger::{Stats, actions::Call, conditions::Logic, selection::Selector};
 
 use super::jobs::JobState;
+use crate::api::IndexParams;
 use crate::{
     api::AppState,
     models::{
         Trigger,
-        trigger::{Check, Filter},
-        trigger_run::{Run, RunOutcome},
+        trigger::{self, Check, Filter},
+        trigger_run::{self, Run, RunOutcome},
     },
     usecase::triggers,
 };
-use crate::{api::IndexParams, error::Error};
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
     OpenApiRouter::new()
@@ -77,7 +79,8 @@ async fn list(
     let Query(index) = index?;
     let page = index.page("triggers")?;
     let limit = page.limit;
-    let triggers = dsql::with_conn(&state.db, async |c| triggers::list_page(c, page).await).await?;
+    let triggers =
+        dsql::with_conn(&state.db, async |c| trigger::db::find_page(c, page).await).await?;
     Ok(Json(ListResponse {
         next_cursor: triggers.cursor(limit),
         triggers,
@@ -110,6 +113,20 @@ struct Definition {
     enabled: Option<bool>,
 }
 
+impl Definition {
+    /// Checks a replace, reading nothing: no `id`, as a trigger's id never
+    /// changes.
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        ensure!(
+            self.id.is_none(),
+            InvalidArgument,
+            field = "id",
+            "a trigger's id never changes"
+        );
+        Ok(())
+    }
+}
+
 impl From<Definition> for triggers::Definition {
     fn from(definition: Definition) -> Self {
         Self {
@@ -133,6 +150,45 @@ struct BatchRequest {
     /// One to 16 triggers, each with its `id`.
     #[schema(min_items = 1, max_items = 16)]
     triggers: Vec<Definition>,
+}
+
+impl BatchRequest {
+    /// Checks it, reading nothing: 1 to 16 triggers, each with its own id,
+    /// all on one network.
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        ensure!(
+            (1..=16).contains(&self.triggers.len()),
+            InvalidArgument,
+            field = "triggers",
+            "a batch holds 1 to 16 triggers"
+        );
+        let first = &self.triggers[0];
+        for (index, definition) in self.triggers.iter().enumerate() {
+            let Some(id) = &definition.id else {
+                bail!(
+                    InvalidArgument,
+                    field = format!("triggers.{index}.id"),
+                    "every trigger of a batch needs an id"
+                );
+            };
+            ensure!(
+                !self.triggers[..index]
+                    .iter()
+                    .any(|before| before.id.as_ref() == Some(id)),
+                InvalidArgument,
+                field = format!("triggers.{index}.id"),
+                "a batch repeats a trigger id"
+            );
+            ensure!(
+                (first.chain.as_str(), first.network.as_str())
+                    == (definition.chain.as_str(), definition.network.as_str()),
+                InvalidArgument,
+                field = format!("triggers.{index}.network"),
+                "every trigger of a batch is on one network"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// `POST /v1/triggers`: the triggers created.
@@ -172,6 +228,7 @@ async fn create(
 ) -> Result<(StatusCode, Json<CreateResponse>), Error> {
     scope::require!(caller, "com.hashinbox.triggers");
     let Json(request) = request?;
+    request.validate()?;
     let definitions = request.triggers.into_iter().map(Into::into).collect();
     let (container, actions) = (&state.container, &state.actions);
     let triggers = dsql::with_conn(&state.db, async |c| {
@@ -244,6 +301,7 @@ async fn replace(
 ) -> Result<Json<Trigger>, Error> {
     scope::require!(caller, "com.hashinbox.triggers");
     let Json(definition) = request?;
+    definition.validate()?;
     let (container, actions) = (&state.container, &state.actions);
     let trigger = dsql::with_conn(&state.db, async |c| {
         triggers::replace(container, c, actions, path.id, definition.into()).await
@@ -342,7 +400,7 @@ async fn runs(
     let page = index.page("runs")?;
     let limit = page.limit;
     let runs = dsql::with_conn(&state.db, async |c| {
-        triggers::runs_page(c, path.id, page).await
+        trigger_run::db::find_page(c, &path.id, page).await
     })
     .await?;
     Ok(Json(RunsResponse {

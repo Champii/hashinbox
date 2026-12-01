@@ -1,30 +1,45 @@
-// HashinboxClient against a fake fetch: URLs, bearer, errors, 401 rules,
-// self-signed sessions, login, SSE.
+// HttpClient and its middleware against a fake fetch: URLs, bearer, errors,
+// 401 rules, login, SSE.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
   ApiError,
-  HashinboxClient,
+  renew,
+  session as sessionAuth,
+  token,
+  totp,
+  Header,
+  HttpClient,
   keyRevoke,
   logsStream,
   Reason,
-  Secret,
   Session,
+  sessionCreate,
+  sessionDelete,
+  SessionStore,
+  twoFactorStopOperation,
   versionGet,
+  versionGetOperation,
   walletGet,
   walletsList,
 } from "../src/index";
 
 const vectors = JSON.parse(
   readFileSync(new URL("../../_golden/session.json", import.meta.url), "utf8"),
-) as { id: string; secret: string; user: { token: string } };
+) as {
+  id: string;
+  secret: string;
+  sessions: { token: string }[];
+  user: { token: string };
+};
 
 interface Sent {
   url: string;
   method: string;
   auth: string | null;
+  totp: string | null;
   body: string | undefined;
 }
 
@@ -37,6 +52,7 @@ function fake(...answers: (() => Response)[]) {
       url: String(url),
       method: init?.method ?? "GET",
       auth: headers.get("Authorization"),
+      totp: headers.get(Header.Totp),
       body: init?.body as string | undefined,
     });
     const answer = answers.shift();
@@ -55,12 +71,13 @@ const empty = () => new Response(null, { status: 204 });
 
 const user = Session.parse(vectors.user.token);
 
+/** A client sending `session` (a fixed bearer). */
+const as = (session: Session, options: object, base = "") =>
+  new HttpClient(base, options).use(token(session.token));
+
 test("send builds the URL, query and body, sends the bearer, decodes", async () => {
   const { fetch, sent } = fake(json(200, { wallets: [] }), empty);
-  const client = new HashinboxClient("https://h.example/", {
-    session: user,
-    fetch,
-  });
+  const client = as(user, { fetch }, "https://h.example/");
   assert.deepEqual(await walletsList(client, { limit: 5 }), { wallets: [] });
   assert.equal(await keyRevoke(client, { id: "hip/a b" }), undefined);
   assert.equal(sent[0].url, "https://h.example/v1/wallets?limit=5");
@@ -69,26 +86,29 @@ test("send builds the URL, query and body, sends the bearer, decodes", async () 
   assert.equal(sent[1].method, "DELETE");
 });
 
-test("an error body is an ApiError; 401 calls onUnauthorized but for wrong input", async () => {
-  const unauthorized: ApiError[] = [];
-  const { fetch } = fake(
+test("an error body is an ApiError; any 401 for the session sent drops it", async () => {
+  const sessions: (Session | undefined)[] = [];
+  const { fetch, sent } = fake(
     json(404, { kind: "not_found", message: "no such wallet" }),
-    json(401, {
-      kind: "unauthenticated",
-      message: "no",
-      reason: "session_expired",
-    }),
     json(401, {
       kind: "unauthenticated",
       message: "no",
       reason: "wrong_credentials",
     }),
+    json(401, {
+      kind: "unauthenticated",
+      message: "no",
+      reason: "session_expired",
+    }),
   );
-  const client = new HashinboxClient("", {
+  const store = new SessionStore({
     session: user,
-    fetch,
-    onUnauthorized: (error) => unauthorized.push(error),
+    onSession: (session) => sessions.push(session),
   });
+  const client = new HttpClient("", { fetch })
+    .use(totp(store))
+    .use(sessionAuth(store))
+    .use(renew(store));
   const notFound = await walletGet(client, { id: "a.b.c" }).catch(
     (e: unknown) => e,
   );
@@ -96,99 +116,19 @@ test("an error body is an ApiError; 401 calls onUnauthorized but for wrong input
   assert.equal(notFound.status, 404);
   assert.equal(notFound.kind, "not_found");
   assert.equal(notFound.message, "no such wallet");
-  await assert.rejects(walletGet(client, { id: "a.b.c" }));
+  assert.equal(store.session, user);
   await assert.rejects(walletGet(client, { id: "a.b.c" }), {
     reason: "wrong_credentials",
   });
-  assert.deepEqual(
-    unauthorized.map((e) => e.reason),
-    ["session_expired"],
-  );
-});
-
-test("a call the session cannot make is refused locally", async () => {
-  const key = Secret.parse(vectors.id, vectors.secret);
-  const narrow = await key.issue({
-    scopes: "com.hashinbox.wallets[a.b.c]:read",
-  });
-  const { fetch, sent } = fake(json(200, {}));
-  const client = new HashinboxClient("", { session: narrow, fetch });
-  await walletGet(client, { id: "a.b.c" });
-  await assert.rejects(walletGet(client, { id: "a.b.d" }), {
-    name: "ApiError",
-    status: 403,
-    kind: "permission_denied",
-    reason: Reason.MissingScope,
-    message: "wallet_get needs scope com.hashinbox.wallets[a.b.d]:read",
-    metadata: {
-      scope: "com.hashinbox.wallets[a.b.d]:read",
-      operation: "wallet_get",
-    },
-  });
-  assert.equal(sent.length, 1);
-  const unchecked = new HashinboxClient("", {
-    session: narrow,
-    checkScopes: false,
-    fetch: fake(json(403, { kind: "permission_denied", message: "no" })).fetch,
-  });
-  await assert.rejects(walletGet(unchecked, { id: "a.b.d" }), { status: 403 });
-});
-
-test("a secret signs its own sessions: the key's scopes read once, re-signed on session_expired", async () => {
-  const key = Secret.parse(vectors.id, vectors.secret);
-  const sessions: (Session | undefined)[] = [];
-  const { fetch, sent } = fake(
-    json(200, { key: { scopes: { "com.hashinbox": ["wallets:read"] } } }),
-    json(200, { id: "a.b.c" }),
-    json(401, {
-      kind: "unauthenticated",
-      message: "x",
-      reason: "session_expired",
-    }),
-    json(200, { id: "a.b.c" }),
-  );
-  const client = new HashinboxClient("", {
-    secret: key,
-    fetch,
-    onSession: (session) => sessions.push(session),
-  });
-  await walletGet(client, { id: "a.b.c" });
-  await walletGet(client, { id: "a.b.c" });
-  assert.equal(sent.length, 4);
-  assert.ok(
-    sent.every((s) => s.auth?.startsWith("Bearer ey")),
-    "never the secret",
-  );
-  assert.equal(Session.parse(sent[0].auth!.slice(7)).scopes.toString(), "");
-  const signed = Session.parse(sent[1].auth!.slice(7));
-  assert.equal(
-    signed.scopes.toString(),
-    "com.hashinbox.jobs:read com.hashinbox.wallets:read",
-  );
-  assert.equal(signed.expiresAt - signed.issuedAt, 600);
-  assert.equal(sessions.length, 2);
-  assert.ok(sessions.every((s) => s?.issuer === vectors.id));
-});
-
-test("a second session_expired surfaces", async () => {
-  const key = Secret.parse(vectors.id, vectors.secret);
-  const expired = json(401, {
-    kind: "unauthenticated",
-    message: "x",
+  assert.equal(store.session, undefined);
+  await assert.rejects(walletGet(client, { id: "a.b.c" }), {
     reason: "session_expired",
   });
-  const { fetch, sent } = fake(expired, expired);
-  const client = new HashinboxClient("", {
-    secret: key,
-    scopes: "com.hashinbox",
-    fetch,
-  });
-  await assert.rejects(versionGet(client), { reason: "session_expired" });
-  assert.equal(sent.length, 2);
+  assert.equal(sent[2].auth, null);
+  assert.deepEqual(sessions, [undefined]);
 });
 
-test("login sends no bearer, keeps the session; totp_required surfaces", async () => {
-  const sessions: (Session | undefined)[] = [];
+test("login sends no bearer: its 401 keeps the session; the caller keeps the new one", async () => {
   const { fetch, sent } = fake(
     json(401, {
       kind: "unauthenticated",
@@ -198,27 +138,26 @@ test("login sends no bearer, keeps the session; totp_required surfaces", async (
     json(200, { token: vectors.user.token, expires_at: 1, scopes: {} }),
     empty,
   );
-  const client = new HashinboxClient("", {
-    session: user,
-    fetch,
-    onSession: (s) => sessions.push(s),
-    onUnauthorized: () => assert.fail("not a lost session"),
+  const store = new SessionStore({ session: user });
+  const client = new HttpClient("", { fetch })
+    .use(totp(store))
+    .use(sessionAuth(store))
+    .use(renew(store));
+  await assert.rejects(
+    sessionCreate(client, { body: { email: "a@b", password: "p" } }),
+    { reason: "totp_required" },
+  );
+  assert.equal(store.session, user);
+  const issued = await sessionCreate(client, {
+    body: { email: "a@b", password: "p" },
   });
-  await assert.rejects(client.login({ email: "a@b", password: "p" }), {
-    reason: "totp_required",
-  });
-  await client.login({ email: "a@b", password: "p", totp: "123456" });
+  store.session = Session.parse(issued.token);
   assert.equal(sent[0].auth, null);
-  assert.deepEqual(JSON.parse(sent[1].body!), {
-    email: "a@b",
-    password: "p",
-    totp: "123456",
-  });
-  assert.equal(client.session?.token, vectors.user.token);
-  await client.logout({ all: true });
+  assert.equal(sent[1].auth, null);
+  assert.deepEqual(JSON.parse(sent[1].body!), { email: "a@b", password: "p" });
+  await sessionDelete(client, { all: true });
   assert.equal(sent[2].url, "/v1/session?all=true");
-  assert.equal(client.session, undefined);
-  assert.equal(sessions.length, 2);
+  assert.equal(sent[2].auth, `Bearer ${vectors.user.token}`);
 });
 
 test("a stream yields its events, split across chunks", async () => {
@@ -235,7 +174,7 @@ test("a stream yields its events, split across chunks", async () => {
     },
   });
   const { fetch, sent } = fake(() => new Response(body, { status: 200 }));
-  const client = new HashinboxClient("", { session: user, fetch });
+  const client = as(user, { fetch });
   const seen = [];
   for await (const event of logsStream(client, { level: "info" }))
     seen.push(event);
@@ -260,7 +199,7 @@ test("a stream reads on across windows, resuming after the last id", async () =>
     sse("data: a\nid: 1\n\ndata: b\nid: 2\n\nevent: close\ndata: {}\n\n"),
     sse("data: c\nid: 3\n\n"),
   );
-  const client = new HashinboxClient("", { session: user, fetch });
+  const client = as(user, { fetch });
   const stream = logsStream(client, { level: "info" });
   const seen = [];
   for await (const event of stream) seen.push(event.data);
@@ -275,7 +214,7 @@ test("a stream reads on across windows, resuming after the last id", async () =>
 test("stop() ends a stream: no reconnect", async () => {
   const window = sse("data: a\nid: 1\n\nevent: close\ndata: {}\n\n");
   const { fetch, sent } = fake(window, window, window);
-  const client = new HashinboxClient("", { session: user, fetch });
+  const client = as(user, { fetch });
   const stream = logsStream(client);
   const seen = [];
   for await (const event of stream) {
@@ -295,11 +234,7 @@ test("a failed connect is tried again after a backoff; a 401 ends it", async () 
     sse("data: a\nid: 1\n\nevent: close\ndata: {}\n\n"),
     json(401, { kind: "unauthenticated", message: "no" }),
   );
-  const client = new HashinboxClient("", {
-    session: user,
-    fetch,
-    backoff: fast,
-  });
+  const client = as(user, { fetch, backoff: fast });
   const seen: string[] = [];
   await assert.rejects(
     (async () => {
@@ -312,18 +247,29 @@ test("a failed connect is tried again after a backoff; a 401 ends it", async () 
   assert.equal(sent[3].url, "/v1/logs/stream?cursor=1");
 });
 
-test("a timeout aborts the call", async () => {
+test("a timeout, an abort, a network error: each its kind", async () => {
   const fetch = ((_url: string, init?: RequestInit) =>
-    new Promise((_, reject) =>
-      init?.signal?.addEventListener("abort", () =>
-        reject(init.signal?.reason),
-      ),
-    )) as typeof globalThis.fetch;
-  const client = new HashinboxClient("", { fetch, timeout: 10 });
-  await assert.rejects(versionGet(client), { name: "TimeoutError" });
+    new Promise((_, reject) => {
+      const signal = init?.signal;
+      if (signal?.aborted) reject(signal.reason);
+      signal?.addEventListener("abort", () => reject(signal.reason));
+    })) as typeof globalThis.fetch;
+  const client = new HttpClient("", { fetch, timeout: 10 });
+  await assert.rejects(versionGet(client), {
+    name: "ApiError",
+    kind: "deadline_exceeded",
+  });
+  const aborted = new HttpClient("", { fetch });
+  await assert.rejects(versionGet(aborted, {}, AbortSignal.abort()), {
+    kind: "cancelled",
+  });
+  const offline = new HttpClient("", {
+    fetch: () => Promise.reject(new TypeError("fetch failed")),
+  });
+  await assert.rejects(versionGet(offline), { kind: "unavailable" });
 });
 
-test("ApiError.from: an ApiError as is, anything else wrapped with its cause", async () => {
+test("ApiError.wrap: an ApiError as is, anything else wrapped with its cause", async () => {
   const { fetch } = fake(
     json(401, {
       kind: "unauthenticated",
@@ -331,13 +277,13 @@ test("ApiError.from: an ApiError as is, anything else wrapped with its cause", a
       reason: "totp_required",
     }),
   );
-  const client = new HashinboxClient("http://h", { fetch });
+  const client = new HttpClient("http://h", { fetch });
   const answer = await versionGet(client).catch((error: unknown) => error);
-  assert.equal(ApiError.from(answer), answer);
-  assert.equal(ApiError.from(answer).reason, Reason.TotpRequired);
+  assert.equal(ApiError.wrap(answer), answer);
+  assert.equal(ApiError.wrap(answer).reason, Reason.TotpRequired);
 
   const network = new TypeError("fetch failed");
-  const offline = ApiError.from(network);
+  const offline = ApiError.wrap(network);
   assert.deepEqual(
     [
       offline.status,
@@ -346,78 +292,215 @@ test("ApiError.from: an ApiError as is, anything else wrapped with its cause", a
       offline.message,
       offline.cause,
     ],
-    [0, "unavailable", undefined, "fetch failed", network],
+    [0, "unknown", undefined, "fetch failed", network],
   );
-  assert.equal(
-    ApiError.from(new DOMException("timed out", "TimeoutError")).kind,
-    "unavailable",
-  );
+  assert.equal(ApiError.wrap(network, "unavailable").kind, "unavailable");
 
-  const odd = ApiError.from("odd");
+  const odd = ApiError.wrap("odd");
   assert.deepEqual(
     [odd.status, odd.kind, odd.reason, odd.message],
-    [0, "unavailable", undefined, "odd"],
+    [0, "unknown", undefined, "odd"],
   );
+
+  assert.deepEqual(
+    ApiError.try(() => 1),
+    [1, undefined],
+  );
+  const [, thrown] = ApiError.try(() => {
+    throw network;
+  });
+  assert.equal(thrown?.cause, network);
+  assert.deepEqual(await ApiError.tryAsync(() => Promise.resolve(2)), [
+    2,
+    undefined,
+  ]);
+  const [, rejected] = await ApiError.tryAsync(() => versionGet(client));
+  assert.equal(rejected?.kind, "unavailable");
 
   const made = new ApiError({ message: "made" });
   assert.deepEqual(
-    [made.status, made.kind, made.reason, made.metadata, made.message],
+    [made.status, made.kind, made.reason, made.details, made.message],
     [0, "unavailable", undefined, {}, "made"],
   );
-  assert.equal(ApiError.from(made), made);
+  assert.equal(ApiError.wrap(made), made);
 });
 
-test("an answer not in the error shape is unavailable, its status and text kept", async () => {
-  const html = `<html>${"x".repeat(2000)}</html>`;
-  const { fetch } = fake(
-    () =>
-      new Response(html, {
-        status: 502,
-        headers: { "Content-Type": "text/html" },
-      }),
-    () => new Response("", { status: 503 }),
-    json(503, { status: "down" }),
-    json(500, { kind: "nonsense", message: "?" }),
-    json(404, {
-      kind: "not_found",
-      message: "no wallet",
-      metadata: { id: "w" },
-    }),
-  );
-  const client = new HashinboxClient("http://h", { fetch });
-  const failure = () =>
-    versionGet(client).then(
+test("answers read as errors: ../_golden/error.json", async () => {
+  const { answers } = JSON.parse(
+    readFileSync(new URL("../../_golden/error.json", import.meta.url), "utf8"),
+  ) as { answers: { status: number; body: string; error: object }[] };
+  for (const { status, body, error } of answers) {
+    const { fetch } = fake(() => new Response(body, { status }));
+    const client = new HttpClient("http://h", { fetch });
+    const got = await versionGet(client).then(
       () => assert.fail("answered"),
-      (error: unknown) => ApiError.from(error),
+      (thrown: unknown) => ApiError.wrap(thrown),
     );
-  const unparsed = (status: number, response: string) => ({
-    status,
-    kind: "unavailable",
-    reason: undefined,
-    message: `could not parse the response (HTTP ${status})`,
-    metadata: { response },
-  });
-  const fields = (error: ApiError) => ({
-    status: error.status,
-    kind: error.kind,
-    reason: error.reason,
-    message: error.message,
-    metadata: error.metadata,
-  });
+    assert.deepEqual(
+      {
+        status: got.status,
+        kind: got.kind,
+        message: got.message,
+        reason: got.reason ?? null,
+        details: got.details,
+      },
+      error,
+      body,
+    );
+  }
+});
 
-  assert.deepEqual(fields(await failure()), unparsed(502, html.slice(0, 1024)));
-  assert.deepEqual(fields(await failure()), unparsed(503, ""));
-  assert.deepEqual(fields(await failure()), unparsed(503, '{"status":"down"}'));
-  assert.equal((await failure()).kind, "unavailable");
-  const proper = await failure();
-  assert.deepEqual(
-    [
-      proper.status,
-      proper.kind,
-      proper.message,
-      proper.reason,
-      proper.metadata,
-    ],
-    [404, "not_found", "no wallet", undefined, { id: "w" }],
+const unauthenticated = (reason: string) =>
+  json(401, { kind: "unauthenticated", message: reason, reason });
+
+test("an answer's X-Session becomes the store's session", async () => {
+  const renewed = vectors.sessions[0].token;
+  const sessions: (Session | undefined)[] = [];
+  const { fetch, sent } = fake(
+    () => new Response("{}", { headers: { [Header.Session]: renewed } }),
+    json(200, {}),
   );
+  const store = new SessionStore({
+    session: user,
+    onSession: (session) => sessions.push(session),
+  });
+  const client = new HttpClient("", { fetch })
+    .use(totp(store))
+    .use(sessionAuth(store))
+    .use(renew(store));
+  await walletGet(client, { id: "a.b.c" });
+  assert.equal(store.session?.token, renewed);
+  assert.deepEqual(
+    sessions.map((s) => s?.token),
+    [renewed],
+  );
+  await walletGet(client, { id: "a.b.c" });
+  assert.equal(sent[1].auth, `Bearer ${renewed}`);
+});
+
+test("totp_required asks the store, retries with X-Totp; a wrong code asks again", async () => {
+  const { fetch, sent } = fake(
+    unauthenticated("totp_required"),
+    unauthenticated("wrong_credentials"),
+    empty,
+  );
+  const asked: (string | undefined)[] = [];
+  const codes = ["111111", "222222"];
+  const store = new SessionStore({
+    session: user,
+    totp: (_sent, error) => {
+      asked.push(error.reason);
+      return Promise.resolve(codes.shift());
+    },
+  });
+  const client = new HttpClient("", { fetch })
+    .use(totp(store))
+    .use(sessionAuth(store))
+    .use(renew(store));
+  await client.send(twoFactorStopOperation, {});
+  assert.deepEqual(asked, ["totp_required", "wrong_credentials"]);
+  assert.deepEqual(
+    sent.map((call) => [call.auth, call.totp, call.body]),
+    [
+      [`Bearer ${user.token}`, null, null],
+      [`Bearer ${user.token}`, "111111", null],
+      [`Bearer ${user.token}`, "222222", null],
+    ],
+  );
+  assert.equal(store.session, user);
+});
+
+test("a cancelled code throws the 401 and keeps the session", async () => {
+  const { fetch, sent } = fake(
+    unauthenticated("totp_required"),
+    unauthenticated("wrong_credentials"),
+  );
+  const codes = ["111111", undefined];
+  const store = new SessionStore({
+    session: user,
+    totp: () => Promise.resolve(codes.shift()),
+  });
+  const client = new HttpClient("", { fetch })
+    .use(totp(store))
+    .use(sessionAuth(store))
+    .use(renew(store));
+  await assert.rejects(client.send(twoFactorStopOperation, {}), {
+    status: 401,
+    reason: "wrong_credentials",
+  });
+  assert.equal(sent.length, 2);
+  assert.equal(store.session, user);
+});
+
+test("a login's totp_required asks too; its wrong password just throws", async () => {
+  const { fetch, sent } = fake(
+    unauthenticated("totp_required"),
+    json(200, { token: vectors.user.token, expires_at: 1, scopes: {} }),
+    unauthenticated("wrong_credentials"),
+  );
+  let asked = 0;
+  const store = new SessionStore({
+    totp: () => {
+      asked += 1;
+      return Promise.resolve("123456");
+    },
+  });
+  const client = new HttpClient("", { fetch })
+    .use(totp(store))
+    .use(sessionAuth(store))
+    .use(renew(store));
+  const login = { body: { email: "a@b", password: "p" } };
+  const issued = await sessionCreate(client, login);
+  assert.equal(issued.token, vectors.user.token);
+  assert.deepEqual(
+    sent.map((call) => [call.auth, call.totp]),
+    [
+      [null, null],
+      [null, "123456"],
+    ],
+  );
+  assert.deepEqual(JSON.parse(sent[1].body!), login.body);
+  await assert.rejects(sessionCreate(client, login), {
+    reason: "wrong_credentials",
+  });
+  assert.equal(asked, 1);
+});
+
+test("any other 401 for the session sent logs out", async () => {
+  const { fetch } = fake(unauthenticated("session_expired"));
+  const store = new SessionStore({
+    session: user,
+    totp: () => assert.fail("asked"),
+  });
+  const client = new HttpClient("", { fetch })
+    .use(totp(store))
+    .use(sessionAuth(store))
+    .use(renew(store));
+  await assert.rejects(walletGet(client, { id: "a.b.c" }), {
+    reason: "session_expired",
+  });
+  assert.equal(store.session, undefined);
+});
+
+test("a call resolves only after every hook of every attempt", async () => {
+  const { fetch, sent } = fake(json(200, { n: 1 }), json(200, { n: 2 }));
+  const done: number[] = [];
+  const client = new HttpClient("", { fetch })
+    .use({
+      after(sent, _response, retry) {
+        if (sent.headers.has("X-Again")) return;
+        sent.headers.set("X-Again", "1");
+        void retry(sent);
+      },
+    })
+    .use({
+      async after(_sent, response) {
+        const { n } = (await response.clone().json()) as { n: number };
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        done.push(n);
+      },
+    });
+  assert.deepEqual(await client.send(versionGetOperation, {}), { n: 1 });
+  assert.equal(sent.length, 2);
+  assert.deepEqual(done, [1, 2]);
 });

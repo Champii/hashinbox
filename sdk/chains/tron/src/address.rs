@@ -4,8 +4,8 @@
 use std::{fmt, str::FromStr};
 
 use alloy_primitives::{hex, keccak256};
-use anyhow::{Context as _, bail, ensure};
 use crypto::Secp256k1Ecdsa;
+use error::{Context as _, Kind, ResultExt as _, Wrap as _, bail, ensure};
 
 use crate::Network;
 
@@ -33,8 +33,11 @@ impl Account {
     /// # Errors
     ///
     /// For text that is not.
-    pub fn from_hex(text: &str) -> anyhow::Result<Self> {
-        let bytes = hex::decode(text).context("Tron hex address is not hex")?;
+    pub fn from_hex(text: &str) -> error::Result<Self> {
+        let bytes = hex::decode(text)
+            .wrap(Kind::InvalidArgument)
+            .with_reason("invalid_address")
+            .context("Tron hex address is not hex")?;
         Self::from_prefixed(&bytes)
     }
 
@@ -43,11 +46,19 @@ impl Account {
     /// # Errors
     ///
     /// For any other bytes.
-    pub fn from_prefixed(bytes: &[u8]) -> anyhow::Result<Self> {
+    pub fn from_prefixed(bytes: &[u8]) -> error::Result<Self> {
         let Some((&PREFIX, rest)) = bytes.split_first() else {
-            bail!("Tron address must start with 0x41");
+            bail!(
+                InvalidArgument,
+                reason = "invalid_address",
+                "Tron address must start with 0x41"
+            );
         };
-        let account = rest.try_into().context("Tron address must be 21 bytes")?;
+        // The cause says only that the slice is not 20 bytes.
+        let account = rest.try_into().map_err(|_| {
+            error::Error::invalid_argument("Tron address must be 21 bytes")
+                .with_reason("invalid_address")
+        })?;
         Ok(Self(account))
     }
 
@@ -71,14 +82,21 @@ impl Account {
 
 /// Base58Check of `0x41 ‖ bytes` only.
 impl FromStr for Account {
-    type Err = anyhow::Error;
+    type Err = error::Error;
 
-    fn from_str(text: &str) -> anyhow::Result<Self> {
+    fn from_str(text: &str) -> error::Result<Self> {
         let bytes = crypto::base58::decode(text).context("Tron address is not Base58")?;
-        ensure!(bytes.len() == 25, "Tron address must be 25 bytes");
+        ensure!(
+            bytes.len() == 25,
+            InvalidArgument,
+            reason = "invalid_address",
+            "Tron address must be 25 bytes"
+        );
         let (payload, check) = bytes.split_at(21);
         ensure!(
             checksum(payload) == check,
+            InvalidArgument,
+            reason = "invalid_address",
             "Tron address has an invalid checksum"
         );
         Self::from_prefixed(payload)
@@ -122,7 +140,7 @@ impl Address {
     /// # Errors
     ///
     /// For text that is neither.
-    pub fn parse(text: &str, network: &Network) -> anyhow::Result<Self> {
+    pub fn parse(text: &str, network: &Network) -> error::Result<Self> {
         let native = if text.len() == 42 {
             Account::from_hex(text)?
         } else {

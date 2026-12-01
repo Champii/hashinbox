@@ -4,9 +4,9 @@
 
 use std::sync::Arc;
 
-use anyhow::Context as _;
 use base::{NetworkConfig, Service, ServiceFactory, Storage};
 pub use chain_ethereum::{Client, Config, Family, Info, Network, Token};
+use error::Context as _;
 use serde_json::{Value, json};
 
 /// The chain family name: ids read `bnb.mainnet.0x…`.
@@ -38,7 +38,7 @@ fn defaults() -> Value {
 ///
 /// Settings that are not an object or do not decode, or a network of
 /// another chain.
-pub fn config(stored: &NetworkConfig) -> anyhow::Result<Config> {
+pub fn config(stored: &NetworkConfig) -> error::Result<Config> {
     let mut settings = defaults();
     let set = stored.settings.as_object().context("BNB settings")?;
     settings
@@ -59,15 +59,11 @@ pub struct Factory(pub chain_ethereum::Factory);
 impl ServiceFactory for Factory {
     const CHAIN: base::Chain = CHAIN_NAME;
 
-    fn new(stored: &NetworkConfig) -> anyhow::Result<Self> {
+    fn new(stored: &NetworkConfig) -> error::Result<Self> {
         Ok(Self(config(stored)?.into()))
     }
 
-    fn service(
-        &self,
-        storage: &Storage,
-        client: Arc<dyn ::rpc::Client>,
-    ) -> anyhow::Result<Service> {
+    fn service(&self, storage: &Storage, client: Arc<dyn ::rpc::Client>) -> error::Result<Service> {
         self.0.service(storage, client)
     }
 }

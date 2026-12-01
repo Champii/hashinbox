@@ -126,5 +126,5 @@ pub trait Store: Send + Sync {
     /// # Errors
     ///
     /// When the store cannot read.
-    fn find_unspent<'a>(&'a self, addresses: &'a [Address]) -> Future<'a, anyhow::Result<Inputs>>;
+    fn find_unspent<'a>(&'a self, addresses: &'a [Address]) -> Future<'a, error::Result<Inputs>>;
 }

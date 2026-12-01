@@ -6,6 +6,7 @@ rust-version.workspace = true
 description = "Access scopes as text (`com.hashinbox.wallets[id]:read`): parsing, subtree coverage, narrowing checks, compression, dependency expansion, a declared schema, and macros to deny requests."
 
 [dependencies]
+error = { path = "../error" }
 scope-macros = { path = "macro" }
 serde = { workspace = true, features = ["derive", "std"] }
 utoipa = { workspace = true, optional = true }

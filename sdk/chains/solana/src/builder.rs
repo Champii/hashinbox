@@ -7,6 +7,7 @@ use base::{
     Addressed as _, Asset, Decimal, Fee, FeeRule as _, Future, Output, Signer, TransactionError,
     Transfer,
 };
+use error::{bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -66,21 +67,22 @@ impl base::Builder for Builder {
         let Transfer { to, amount, from } = transfer;
         let address =
             Address::parse(&to.value, self.rpc.network()).map_err(TransactionError::failed)?;
-        if *address.address() != to {
-            return Err(TransactionError::failed(
-                "not a canonical address of this Solana network",
-            ));
-        }
-        if !address.as_native().is_on_curve() {
-            return Err(TransactionError::failed(
-                "Solana recipient must be an on-curve address other than the sender",
-            ));
-        }
-        if amount.to_atomic_u64(0).ok().is_none_or(|units| units == 0) {
-            return Err(TransactionError::failed(
-                "Solana amount must be a positive 64-bit number of atomic units",
-            ));
-        }
+        ensure!(
+            *address.address() == to,
+            TransactionError::failed("not a canonical address of this Solana network")
+        );
+        ensure!(
+            address.as_native().is_on_curve(),
+            TransactionError::failed(
+                "Solana recipient must be an on-curve address other than the sender"
+            )
+        );
+        ensure!(
+            amount.to_atomic_u64(0).ok().is_some_and(|units| units != 0),
+            TransactionError::failed(
+                "Solana amount must be a positive 64-bit number of atomic units"
+            )
+        );
         let output = Output {
             address,
             asset: self.asset.clone(),
@@ -100,25 +102,25 @@ impl base::Builder for Builder {
     fn sign(&mut self) -> Future<'_, Result<base::Transaction, TransactionError>> {
         Box::pin(async move {
             let Some((output, from)) = &self.payment else {
-                return Err(TransactionError::failed("no transfer to sign"));
+                bail!(TransactionError::failed("no transfer to sign"));
             };
             let Some(signer) = from.as_ref().or(self.default.as_ref()) else {
-                return Err(TransactionError::failed("the transfer has no source"));
+                bail!(TransactionError::failed("the transfer has no source"));
             };
-            if signer.address == *output.address.address() {
-                return Err(TransactionError::failed(
-                    "Solana recipient must be an on-curve address other than the sender",
-                ));
-            }
+            ensure!(
+                signer.address != *output.address.address(),
+                TransactionError::failed(
+                    "Solana recipient must be an on-curve address other than the sender"
+                )
+            );
             let network = self.rpc.network();
             let key = KeyPair::from_signer(signer, network)?;
             let sender = key.native_address();
             let old = self.state.as_ref();
-            if old.is_some_and(|old| old.source != key.address().value) {
-                return Err(TransactionError::failed(
-                    "the payment continued is not the source's",
-                ));
-            }
+            ensure!(
+                old.is_none_or(|old| old.source == key.address().value),
+                TransactionError::failed("the payment continued is not the source's")
+            );
             let units = old.map_or_else(|| limit(self.token.is_some()), |old| old.limit);
             let (blockhash, expires_height) = self.fees.blockhash().await?;
             let per_signature = self.fees.per_signature(Some(blockhash.clone())).await?;
@@ -155,7 +157,7 @@ impl base::Builder for Builder {
 
     fn save(&self) -> Result<serde_json::Value, TransactionError> {
         let Some(state) = &self.state else {
-            return Err(TransactionError::failed("nothing signed to save"));
+            bail!(TransactionError::failed("nothing signed to save"));
         };
         serde_json::to_value(state).map_err(TransactionError::failed)
     }

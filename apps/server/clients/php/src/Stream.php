@@ -10,7 +10,7 @@ use IteratorAggregate;
 use RuntimeException;
 
 /**
- * Hand-written: a stream's handle (`Client::open`, every generated stream
+ * Hand-written: a stream's handle (`HttpClient::open`, every generated stream
  * operation). The server ends each answer after its window (15 s) with
  * `event: close`; the handle then reconnects at once, sending the last event
  * `id` it read as the query's `cursor`, so its events go on across windows
@@ -76,8 +76,7 @@ final class Stream implements IteratorAggregate
     /**
      * @return Generator<int, T, mixed, void>
      *
-     * @throws ApiError a refusal other than 5xx or 429, or a scope the
-     *     session lacks, unsent
+     * @throws ApiError a refusal other than 5xx or 429
      */
     public function getIterator(): Generator
     {
@@ -106,7 +105,7 @@ final class Stream implements IteratorAggregate
                 }
                 continue;
             } catch (ApiError $error) {
-                if ($error->status < 500 && $error->status !== 429) {
+                if ($error->status !== 0 && $error->status < 500 && $error->status !== 429) {
                     throw $error;
                 }
             } catch (RuntimeException) {

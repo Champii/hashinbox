@@ -4,29 +4,22 @@ import Link from '@mui/material/Link';
 import Stack from '@mui/material/Stack';
 import TextField from '@mui/material/TextField';
 import { useState, type SubmitEvent } from 'react';
-import { HashinboxClient, ownUserUpdate } from '@hashinbox/client';
+import { HttpClient, ownUserUpdate, sessionCreate, token } from '@hashinbox/client';
 import { ApiError, Reason, api } from '@/api/client';
 import { Welcome } from '@/_components/welcome';
 import { settings } from '@/settings';
+import { useTotp } from '@/store/totp';
 import { mono } from '@/theme';
 
 const MIN = 8;
 
 function problemOf(error: unknown): string {
-  return ApiError.from(error).message;
-}
-
-/**
- * The passphrase session's own client: it only sets the new password, so
- * the dashboard does not open with it (`api`'s session is the store's).
- */
-function recovery(): HashinboxClient {
-  return new HashinboxClient(settings.apiBase, { checkScopes: false });
+  return ApiError.wrap(error).message;
 }
 
 /**
  * Email and password, or (forgot password) the recovery passphrase, then
- * the two-factor code when the server asks for it (`totp_required`); hands
+ * the two-factor code when the server asks for it (`useTotp`); hands
  * the session's JWT to `onSession`. After a passphrase sign-in a new
  * password is asked first.
  */
@@ -43,47 +36,52 @@ export function Login({
   const [passphrase, setPassphrase] = useState('');
   const [recovering, setRecovering] = useState(false);
   const [totp, setTotp] = useState('');
-  const [asksCode, setAsksCode] = useState(false);
-  const [resetting, setResetting] = useState(false);
+  const asked = useTotp((s) => s.asked);
+  // A code sent, its answer not here yet.
+  const [verifying, setVerifying] = useState(false);
+  const asksCode = asked !== null || verifying;
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [client] = useState(recovery);
+  // The passphrase session's own client: it only sets the new password.
+  const [client, setClient] = useState<HttpClient | null>(null);
   const wrong = recovering
     ? 'email, passphrase or code is wrong'
     : 'email, password or code is wrong';
 
   const submit = (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (asked) {
+      setVerifying(true);
+      asked.answer(totp.trim());
+      return;
+    }
     setBusy(true);
     setProblem(null);
     const secret = recovering
       ? { passphrase: passphrase.trim().split(/\s+/).join(' ') }
       : { password };
-    const login = { email: email.trim(), ...secret, ...(asksCode && { totp: totp.trim() }) };
-    // `api` keeps the session, and the dashboard opens; a passphrase's waits for the new password.
-    (recovering ? client : api)
-      .login(login)
+    const login = { email: email.trim(), ...secret };
+    // The dashboard opens with the session; a passphrase's waits for the new password.
+    sessionCreate(api, { body: login })
       .then((session) => {
-        if (!recovering) {
-          onSession(session.token);
-          return;
-        }
-        // A passphrase session: it sets the new password before the dashboard opens.
-        setResetting(true);
+        if (recovering) setClient(new HttpClient(settings.apiBase).use(token(session.token)));
+        else onSession(session.token);
       })
       .catch((error: unknown) => {
-        const failure = ApiError.from(error);
-        if (failure.reason === Reason.TotpRequired) {
-          setAsksCode(true);
-          return;
-        }
+        const failure = ApiError.wrap(error);
+        // The code was asked, and cancelled.
+        if (failure.reason === Reason.TotpRequired) return;
         if (failure.reason === Reason.WrongCredentials) setProblem(wrong);
         else setProblem(failure.message);
       })
-      .finally(() => setBusy(false));
+      .finally(() => {
+        setBusy(false);
+        setVerifying(false);
+        setTotp('');
+      });
   };
 
-  if (resetting) return <NewPassword client={client} instance={instance} onSession={onSession} />;
+  if (client) return <NewPassword client={client} instance={instance} onSession={onSession} />;
 
   return (
     <Welcome
@@ -144,21 +142,23 @@ export function Login({
             required
           />
         )}
+        {asked?.error.reason === Reason.WrongCredentials && (
+          <Alert severity="error">The code is wrong.</Alert>
+        )}
         {problem && <Alert severity="error">{problem}</Alert>}
         <Stack direction="row" spacing={1} sx={{ justifyContent: 'flex-end' }}>
           {asksCode && (
             <Button
               color="inherit"
               onClick={() => {
-                setAsksCode(false);
-                setTotp('');
                 setProblem(null);
+                asked?.answer(undefined);
               }}
             >
               Back
             </Button>
           )}
-          <Button type="submit" variant="contained" disabled={busy}>
+          <Button type="submit" variant="contained" disabled={busy && !asked}>
             {asksCode ? 'Verify' : 'Log in'}
           </Button>
         </Stack>
@@ -191,7 +191,7 @@ function NewPassword({
   onSession,
 }: {
   /** Holds the passphrase session. */
-  client: HashinboxClient;
+  client: HttpClient;
   instance: string;
   onSession: (token: string) => void;
 }) {

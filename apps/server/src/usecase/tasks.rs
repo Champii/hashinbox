@@ -2,6 +2,7 @@
 //! is the [`Task`] model's), and [`Queue`], it telling each kind's queue
 //! when to look again.
 
+use error::{Wrap as _, ensure};
 use tasks::{Admission, Claim, Id, Job, Notifying, OnLock, Store, StoreError, StoreFuture};
 
 use crate::{
@@ -25,11 +26,6 @@ pub(crate) struct Sqlite {
     db: Db,
 }
 
-/// A store failure, without any bound value.
-fn backend(error: anyhow::Error) -> StoreError {
-    StoreError::Backend(format!("{error:#}"))
-}
-
 /// `value` as a SQLite integer, or the job is not storable.
 fn stored(value: u64) -> Result<i64, StoreError> {
     int(value).map_err(|error| StoreError::Invalid(format!("{error:#}")))
@@ -44,19 +40,23 @@ impl Store for Sqlite {
     fn enqueue(&self, job: Job, unique: bool) -> StoreFuture<'_, Admission> {
         Box::pin(async move {
             let (row, now) = (row(&job)?, stored(tasks::now())?);
-            let mut conn = self.db.conn().await.map_err(backend)?;
+            let mut conn = self.db.conn().await?;
             let admitted = dsql::begin(&mut conn, async |tx| {
                 let held = match unique {
                     true => task::db::find_unfinished(tx, &row.kind, &row.topic).await?,
                     false => None,
                 };
                 if let Some(held) = held {
-                    return Ok(Admission::Duplicate(Id(u64::try_from(held)?)));
+                    return Ok(Admission::Duplicate(Id(
+                        u64::try_from(held).wrap(error::Kind::Internal)?
+                    )));
                 }
                 let id = task::db::insert(tx, &row, now).await?;
-                anyhow::Ok(Admission::Queued(Id(u64::try_from(id)?)))
+                Ok::<_, error::Error>(Admission::Queued(Id(
+                    u64::try_from(id).wrap(error::Kind::Internal)?
+                )))
             });
-            admitted.await.map_err(backend)
+            Ok(admitted.await?)
         })
     }
 
@@ -66,11 +66,11 @@ impl Store for Sqlite {
             let (now, until) = (stored(claim.now)?, stored(claim.until)?);
             let limit = claim.limit;
             let skip = claim.on_lock == OnLock::Skip;
-            let mut conn = self.db.conn().await.map_err(backend)?;
+            let mut conn = self.db.conn().await?;
             // A read first: most looks find nothing due, and a write would
             // queue behind every other writer of the file.
             let due = task::db::any_due(&mut conn, &kind, now).await;
-            if !due.map_err(|error| backend(error.into()))? {
+            if !due.map_err(error::Error::from)? {
                 return Ok(Vec::new());
             }
             // In one write, so no job is claimed twice.
@@ -87,12 +87,11 @@ impl Store for Sqlite {
                         None => {}
                     }
                 }
-                anyhow::Ok(task::db::lease(tx, &ids, now, until).await?)
+                Ok::<_, error::Error>(task::db::lease(tx, &ids, now, until).await?)
             });
-            rows.await
-                .map_err(backend)?
+            rows.await?
                 .into_iter()
-                .map(|(id, row)| row.into_job(id).map_err(backend))
+                .map(|(id, row)| Ok(row.into_job(id)?))
                 .collect()
         })
     }
@@ -102,13 +101,11 @@ impl Store for Sqlite {
             let (row, now) = (row(&job)?, stored(tasks::now())?);
             let id = stored(job.id.0)?;
             let attempt = i32::try_from(attempt).map_err(|_| StoreError::Stale)?;
-            let mut conn = self.db.conn().await.map_err(backend)?;
+            let mut conn = self.db.conn().await?;
             let written = dsql::begin(&mut conn, async |tx| {
-                anyhow::Ok(task::db::update(tx, id, attempt, &row, now).await?)
+                Ok::<_, error::Error>(task::db::update(tx, id, attempt, &row, now).await?)
             });
-            if !written.await.map_err(backend)? {
-                return Err(StoreError::Stale);
-            }
+            ensure!(written.await?, StoreError::Stale);
             Ok(())
         })
     }
@@ -117,9 +114,8 @@ impl Store for Sqlite {
         Box::pin(async move {
             let id = stored(id.0)?;
             let row = dsql::with_conn(&self.db, async |c| task::db::find_by_id(c, id).await);
-            row.await
-                .map_err(backend)?
-                .map(|(id, row, _, _)| row.into_job(id).map_err(backend))
+            row.await?
+                .map(|(id, row, _, _)| Ok(row.into_job(id)?))
                 .transpose()
         })
     }

@@ -4,8 +4,8 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Error, anyhow};
 use base::Decimal;
+use error::Error;
 use serde_json::Value;
 
 use super::{
@@ -58,7 +58,9 @@ impl Market for Bitstamp {
 /// `[{"pair": "BTC/USD", "last": "64000.5", ...}, ...]`, by the ticker of
 /// each of `assets`.
 fn parse(body: &Value, assets: &[NetworkAsset]) -> Result<BTreeMap<String, Decimal>, Error> {
-    let markets = body.as_array().ok_or_else(|| anyhow!("not a list"))?;
+    let markets = body
+        .as_array()
+        .ok_or_else(|| Error::unavailable("not a list"))?;
     let mut prices = BTreeMap::new();
     for row in markets {
         let Some(asset) = assets

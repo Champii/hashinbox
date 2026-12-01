@@ -2,8 +2,9 @@
 
 use std::time::Duration;
 
-use anyhow::{Error, anyhow};
 use base::Decimal;
+use error::{Context as _, Error, Kind, ResultExt as _, bail, ensure};
+
 use serde_json::Value;
 
 /// How long one request may take: less than a tick.
@@ -34,18 +35,21 @@ pub(crate) async fn get(
     url: &str,
     query: &[(&str, String)],
 ) -> Result<Value, Error> {
-    let response = client
-        .get(url)
-        .query(query)
-        .send()
-        .await
-        .map_err(reqwest::Error::without_url)?;
+    // Deadline exceeded when it timed out, else unavailable; its URL dropped.
+    let failed = |error: reqwest::Error| {
+        let timeout = error.is_timeout();
+        let kind = if timeout {
+            Kind::DeadlineExceeded
+        } else {
+            Kind::Unavailable
+        };
+        Error::wrap(kind, error.without_url())
+    };
+    let response = client.get(url).query(query).send().await.map_err(failed)?;
     let status = response.status();
     tracing::Span::current().record("status", status.as_u16());
-    if !status.is_success() {
-        return Err(anyhow!("HTTP {status}"));
-    }
-    Ok(response.json().await.map_err(reqwest::Error::without_url)?)
+    ensure!(status.is_success(), Unavailable, "HTTP {status}");
+    response.json().await.map_err(failed)
 }
 
 /// A price as a JSON string (`"64000.5"`) or number (`64000.5`), as
@@ -58,7 +62,9 @@ pub(crate) fn decimal_of(value: &Value) -> Result<Decimal, Error> {
     let text = match value {
         Value::String(text) => text.clone(),
         Value::Number(number) => number.to_string(),
-        _ => return Err(anyhow!("{value} is not a price")),
+        _ => bail!(Unavailable, "{value} is not a price"),
     };
-    text.parse().map_err(|_| anyhow!("{text} is not a decimal"))
+    text.parse::<Decimal>()
+        .with_kind(Kind::Unavailable)
+        .context(format_args!("{text} is not a decimal"))
 }

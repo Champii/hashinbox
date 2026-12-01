@@ -18,12 +18,15 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use crate::models::Caller;
 use crate::models::Session;
 
-use crate::error::Error;
 use crate::{
     api::AppState,
-    models::{market::Market, market_candle_1h::MarketCandle1h},
-    usecase::markets::{self, Quoted},
+    models::{
+        market::{Market, Quoted},
+        market_candle_1h::MarketCandle1h,
+    },
+    usecase::markets,
 };
+use error::Error;
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
     OpenApiRouter::new()
@@ -87,7 +90,7 @@ async fn list(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<ListResponse>, Error> {
     let markets = dsql::with_conn(&state.db, markets::list).await?.into_iter();
-    let prices = markets::prices(&state.candles).into_iter();
+    let prices = state.candles.prices().into_iter();
     Ok(Json(ListResponse {
         markets: markets.map(MarketResponse::from).collect(),
         prices: prices

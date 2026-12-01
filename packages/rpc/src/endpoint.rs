@@ -1,8 +1,9 @@
 use std::{collections::BTreeMap, str::FromStr};
 
+use error::ensure;
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, ErrorKind};
+use crate::Error;
 
 /// The query parameter prefix naming a static header.
 const HEADER: &str = "header.";
@@ -33,28 +34,29 @@ impl Url {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::InvalidConfiguration`] otherwise.
+    /// [`Error::InvalidConfiguration`] otherwise.
     pub fn parse(text: &str) -> Result<Self, Error> {
-        let mut node =
-            url::Url::parse(text).map_err(|_| invalid("JSON-RPC endpoint URL is invalid"))?;
-        if !matches!(node.scheme(), "http" | "https") {
-            return Err(invalid("JSON-RPC endpoint scheme must be http or https"));
-        }
-        if node.host_str().is_none() {
-            return Err(invalid("JSON-RPC endpoint must name a host"));
-        }
-        if node.fragment().is_some() {
-            return Err(invalid("JSON-RPC endpoint must not carry a fragment"));
-        }
+        let mut node = url::Url::parse(text)
+            .map_err(|_| Error::InvalidConfiguration("JSON-RPC endpoint URL is invalid".into()))?;
+        ensure!(
+            matches!(node.scheme(), "http" | "https"),
+            Error::InvalidConfiguration("JSON-RPC endpoint scheme must be http or https".into())
+        );
+        ensure!(
+            node.host_str().is_some(),
+            Error::InvalidConfiguration("JSON-RPC endpoint must name a host".into())
+        );
+        ensure!(
+            node.fragment().is_none(),
+            Error::InvalidConfiguration("JSON-RPC endpoint must not carry a fragment".into())
+        );
         let mut params = Params::default();
         for (key, value) in node.query_pairs() {
-            if params
-                .values
-                .insert(key.to_string(), value.into_owned())
-                .is_some()
-            {
-                return Err(invalid(format!("JSON-RPC endpoint names `{key}` twice")));
-            }
+            let twice = params.values.insert(key.to_string(), value.into_owned());
+            ensure!(
+                twice.is_none(),
+                Error::InvalidConfiguration(format!("JSON-RPC endpoint names `{key}` twice"))
+            );
         }
         let kept: Vec<(String, String)> = node
             .query_pairs()
@@ -89,13 +91,13 @@ impl Params {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::InvalidConfiguration`] when it is not a `T`.
+    /// [`Error::InvalidConfiguration`] when it is not a `T`.
     pub fn get_int<T: FromStr>(&self, name: &str) -> Result<Option<T>, Error> {
         let Some(value) = self.get(name) else {
             return Ok(None);
         };
         let parsed = value.parse().map_err(|_| {
-            invalid(format!(
+            Error::InvalidConfiguration(format!(
                 "JSON-RPC endpoint `{}{name}` must be a positive integer",
                 self.prefix
             ))
@@ -128,12 +130,12 @@ impl Params {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::InvalidConfiguration`] naming the first unknown one.
+    /// [`Error::InvalidConfiguration`] naming the first unknown one.
     pub fn only(&self, known: &[&str]) -> Result<(), Error> {
         let Some((name, _)) = self.iter().find(|(name, _)| !known.contains(name)) else {
             return Ok(());
         };
-        Err(invalid(format!(
+        Err(Error::InvalidConfiguration(format!(
             "JSON-RPC endpoint names an unknown setting `{}{name}`",
             self.prefix
         )))
@@ -210,10 +212,6 @@ impl Endpoint {
     pub fn validate(&self) -> Result<(), Error> {
         crate::node(self).map(drop)
     }
-}
-
-pub(crate) fn invalid(message: impl Into<String>) -> Error {
-    Error::transport(ErrorKind::InvalidConfiguration, message)
 }
 
 #[cfg(test)]

@@ -17,10 +17,7 @@ import zlib
 from .scope import Scopes
 from .session import Session
 
-__all__ = ["MAX_TTL", "Secret"]
-
-# The longest a session lasts: 24 hours, in seconds.
-MAX_TTL = 24 * 60 * 60
+__all__ = ["Secret"]
 
 _ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
@@ -57,10 +54,10 @@ class Secret:
     ) -> Session:
         """A session of the key, HS256-signed here (`iss` = `kid` = its id):
         `scopes` (none when None; the server refuses any the key does not
-        cover), for `subject`, lasting `ttl` seconds (1 to `MAX_TTL`) from
+        cover), for `subject`, lasting `ttl` seconds (1 at least) from
         `issued_at` (the clock's by default)."""
-        if not 0 < ttl <= MAX_TTL:
-            raise ValueError(f"ttl is 1 to {MAX_TTL} seconds")
+        if ttl < 1:
+            raise ValueError("ttl is 1 second at least")
         held = scopes if isinstance(scopes, Scopes) else Scopes.parse(scopes or "")
         iat = int(time.time()) if issued_at is None else issued_at
         claims: dict[str, object] = {"iss": self.id}

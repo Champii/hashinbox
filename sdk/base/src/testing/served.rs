@@ -81,7 +81,7 @@ impl Networked for Served {
 }
 
 impl Chained for Served {
-    fn tips(&self) -> Future<'_, anyhow::Result<Tips>> {
+    fn tips(&self) -> Future<'_, error::Result<Tips>> {
         let position = self.blocks.last().map_or(0, |block| block.header.position);
         Box::pin(async move { Ok(Tips { position }) })
     }
@@ -94,7 +94,7 @@ impl Chained for Served {
         self.line
     }
 
-    fn block(&self, position: u64) -> Future<'_, anyhow::Result<Option<Block>>> {
+    fn block(&self, position: u64) -> Future<'_, error::Result<Option<Block>>> {
         if position < self.first.load(Ordering::SeqCst) {
             return Box::pin(async move { Err(NotServed { position }.into()) });
         }

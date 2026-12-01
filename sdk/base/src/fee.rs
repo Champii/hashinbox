@@ -210,7 +210,7 @@ pub trait Estimator: Networked + Send + Sync {
     ///
     /// An asset the network does not send, an address of another network,
     /// or a node or store failure while refreshing.
-    fn estimate<'a>(&'a self, spends: &'a Spends) -> Future<'a, anyhow::Result<Decimal>>;
+    fn estimate<'a>(&'a self, spends: &'a Spends) -> Future<'a, error::Result<Decimal>>;
 }
 
 /// One send an [`Estimator`] prices: who sends, which asset, and to whom.
@@ -292,7 +292,7 @@ pub trait Holdings: Send + Sync {
     /// # Errors
     ///
     /// A store failure.
-    fn holds<'a>(&'a self, spends: &'a Spends) -> Future<'a, anyhow::Result<Vec<bool>>>;
+    fn holds<'a>(&'a self, spends: &'a Spends) -> Future<'a, error::Result<Vec<bool>>>;
 }
 
 /// [`Holdings`] that know of no holder: every send is priced as to a new
@@ -301,7 +301,7 @@ pub trait Holdings: Send + Sync {
 pub struct NoHoldings;
 
 impl Holdings for NoHoldings {
-    fn holds<'a>(&'a self, spends: &'a Spends) -> Future<'a, anyhow::Result<Vec<bool>>> {
+    fn holds<'a>(&'a self, spends: &'a Spends) -> Future<'a, error::Result<Vec<bool>>> {
         Box::pin(async { Ok(vec![false; spends.len()]) })
     }
 }

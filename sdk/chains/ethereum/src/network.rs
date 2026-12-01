@@ -1,6 +1,5 @@
 //! [`Network`]: an EVM network's identity, and the native currency.
 
-use anyhow::ensure;
 use base::Chain;
 
 /// The native currency's name.
@@ -70,9 +69,11 @@ impl Network {
     /// # Errors
     ///
     /// When either is missing.
-    pub fn validate(&self) -> anyhow::Result<()> {
-        ensure!(
+    pub fn validate(&self) -> error::Result<()> {
+        error::ensure!(
             self.chain_id != 0 && !self.slug.trim().is_empty(),
+            InvalidArgument,
+            reason = "invalid_config",
             "Ethereum network needs a non-zero chain ID and a non-empty slug"
         );
         Ok(())

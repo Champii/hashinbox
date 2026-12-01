@@ -17,9 +17,6 @@ use SensitiveParameter;
  */
 final class Secret
 {
-    /** The longest a session lasts: 24 hours, in seconds. */
-    public const MAX_TTL = 86400;
-
     private const ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
     private function __construct(
@@ -51,16 +48,16 @@ final class Secret
     /**
      * A session of the key, HS256-signed here (`iss` = `kid` = its id, the
      * `his/…` text the key): `$scopes` (none when null; the server refuses any
-     * the key does not cover), for `$subject`, lasting `$ttl` seconds (1 to
-     * `MAX_TTL`) from `$issuedAt` (the clock's by default). Its header and
+     * the key does not cover), for `$subject`, lasting `$ttl` seconds (1 or
+     * more) from `$issuedAt` (the clock's by default). Its header and
      * claims are written as the server writes them, byte for byte.
      *
-     * @throws InvalidArgumentException a ttl out of range
+     * @throws InvalidArgumentException a ttl under 1
      */
     public function issue(?Scopes $scopes = null, ?string $subject = null, int $ttl = 600, ?int $issuedAt = null): Session
     {
-        if ($ttl < 1 || $ttl > self::MAX_TTL) {
-            throw new InvalidArgumentException('ttl is 1 to ' . self::MAX_TTL . ' seconds');
+        if ($ttl < 1) {
+            throw new InvalidArgumentException('ttl is 1 second at least');
         }
         $iat = $issuedAt ?? time();
         $claims = ['iss' => $this->id];

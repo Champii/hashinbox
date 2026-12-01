@@ -11,15 +11,17 @@ use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use error::{Error, Kind, ResultExt as _};
+
 use crate::models::Session;
 
 use super::networks::NetworkPath;
+use crate::api::IndexParams;
 use crate::{
     api::AppState,
     models::{Block, int},
     usecase::networks,
 };
-use crate::{api::IndexParams, error::Error};
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
     OpenApiRouter::new()
@@ -92,8 +94,10 @@ impl BlockPath {
     /// The network, when configured (a 404 when not), and the position.
     pub(super) fn at(&self) -> Result<(base::Network, i64), Error> {
         let network = base::Network::new(base::Chain::new(&self.chain), self.network.clone());
-        let position =
-            int(self.position).map_err(|error| Error::invalid_argument(error.to_string()))?;
+        let position = int(self.position)
+            .with_kind(Kind::InvalidArgument)
+            .field("position", "above SQLite's integer range")?;
+
         Ok((network, position))
     }
 }

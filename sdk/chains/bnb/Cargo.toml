@@ -6,9 +6,9 @@ rust-version.workspace = true
 description = "BNB Smart Chain for hashinbox: chain-ethereum's EVM machinery under the `bnb` chain, BNB and BEP-20 wallets."
 
 [dependencies]
-anyhow.workspace = true
 base = { path = "../../base" }
 chain-ethereum = { path = "../ethereum" }
+error = { path = "../../../packages/error" }
 rpc = { path = "../../../packages/rpc" }
 serde_json.workspace = true
 

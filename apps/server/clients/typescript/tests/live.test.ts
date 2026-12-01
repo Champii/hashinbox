@@ -4,10 +4,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  HashinboxClient,
+  session,
+  totp as totpCode,
+  HttpClient,
   networksList,
   sessionCreate,
   Session,
+  SessionStore,
   versionGet,
   walletsList,
 } from "../src/index";
@@ -21,33 +24,24 @@ test(
   "login, version, a scoped call allowed and one refused",
   { skip: !url },
   async () => {
-    const client = new HashinboxClient(url, { timeout: 10_000 });
+    const store = new SessionStore({ totp: async () => totp });
+    const client = new HttpClient(url, { timeout: 10_000 })
+      .use(totpCode(store))
+      .use(session(store));
     assert.ok((await versionGet(client)).version);
-    await client.login({ email, password, totp });
-    assert.ok(client.session);
-
-    const issued = await sessionCreate(new HashinboxClient(url), {
+    const issued = await sessionCreate(client, {
       body: {
         email,
         password,
-        totp,
         scopes: { "com.hashinbox": ["wallets:read"] },
       },
     });
-    const narrow = Session.parse(issued.token);
-    const checked = new HashinboxClient(url, { session: narrow });
-    assert.ok(Array.isArray((await walletsList(checked)).wallets));
-    await assert.rejects(networksList(checked), {
+    store.session = Session.parse(issued.token);
+    assert.ok(Array.isArray((await walletsList(client)).wallets));
+    await assert.rejects(networksList(client), {
       status: 403,
       reason: "missing_scope",
     });
-    const unchecked = new HashinboxClient(url, {
-      session: narrow,
-      checkScopes: false,
-    });
-    await assert.rejects(networksList(unchecked), {
-      status: 403,
-      reason: "missing_scope",
-    });
+    assert.ok(store.session, "a 403 keeps the session");
   },
 );

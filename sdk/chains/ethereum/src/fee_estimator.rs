@@ -6,8 +6,8 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use alloy_consensus::TxEip1559;
 use alloy_primitives::{Bytes, TxKind, U256};
-use anyhow::Context as _;
 use base::{Cache, Decimal, FeeRateProvider, Holdings, Reason, Spend, Spends, TransactionError};
+use error::Context as _;
 use num_bigint::BigUint;
 
 use crate::{Address, Client, Tokens, erc20, fee::FeeLimits};
@@ -105,7 +105,7 @@ impl Estimator {
         let contract = self.tokens.contract(&spend.asset)?;
         let held = held && spend.to.is_some();
         let Some(cache) = self.gas.get(&(contract, held)) else {
-            return Err(TransactionError::failed("no gas kept for this asset"));
+            error::bail!(TransactionError::failed("no gas kept for this asset"));
         };
         let ask = || async {
             let native = self.rpc.network();
@@ -151,7 +151,7 @@ impl base::FeeEstimator for Estimator {
     /// Σ per spend `gas limit × max fee per gas`, each sender its own
     /// transaction, each under `limits`' ceiling: exactly the fee leg a
     /// builder signs.
-    fn estimate<'a>(&'a self, spends: &'a Spends) -> base::Future<'a, anyhow::Result<Decimal>> {
+    fn estimate<'a>(&'a self, spends: &'a Spends) -> base::Future<'a, error::Result<Decimal>> {
         Box::pin(async move {
             let held = self.holds(spends).await?;
             let fees = self.rates.rate().await?;

@@ -29,7 +29,6 @@ rust-version = "1.91"
 
 [workspace.dependencies]
 clap = { version = "4.6", features = ["derive"] }
-anyhow = "1"
 alloy-primitives = { version = "1", default-features = false, features = ["std"] }
 alloy-consensus = { version = "1.8", features = ["k256"] }
 alloy-eips = "1.8"

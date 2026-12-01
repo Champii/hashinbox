@@ -28,7 +28,11 @@ func TestLive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := NewClient(base, WithSecret(secret))
+	session, err := secret.Issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(base).Use(Token(session.Token))
 	read, err := SessionGet(ctx, client, SessionGetRequest{})
 	if err != nil || read.Key == nil || read.Key.ID != id {
 		t.Fatal(read, err)

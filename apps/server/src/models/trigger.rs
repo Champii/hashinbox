@@ -3,7 +3,7 @@
 //! package's building blocks this server offers (design 077).
 
 use ::trigger::{
-    Class, Context, Error, LastRound,
+    Context, LastRound,
     actions::{Call, Registry},
     amounts::{self, Arithmetic},
     conditions::{self, Condition, Logic},
@@ -56,7 +56,7 @@ impl amounts::Amount for AmountTerm {
         &'a self,
         on: &'a mut Context<'_>,
         asset: &'a Asset,
-    ) -> Future<'a, anyhow::Result<Option<Decimal>>> {
+    ) -> Future<'a, ::error::Result<Option<Decimal>>> {
         match self {
             Self::Value(one) => one.atomic(on, asset),
             Self::Balance(one) => one.atomic(on, asset),
@@ -64,7 +64,7 @@ impl amounts::Amount for AmountTerm {
         }
     }
 
-    fn validate(&self) -> Result<(), Error> {
+    fn validate(&self) -> ::error::Result<()> {
         match self {
             Self::Value(one) => one.validate(),
             Self::Balance(one) => one.validate(),
@@ -90,13 +90,13 @@ impl amounts::Amount for AmountTerm {
 }
 
 impl Condition for Filter {
-    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, anyhow::Result<bool>> {
+    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, ::error::Result<bool>> {
         match self {
             Self::Compare(one) => one.holds(on),
         }
     }
 
-    fn validate(&self) -> Result<(), Error> {
+    fn validate(&self) -> ::error::Result<()> {
         match self {
             Self::Compare(one) => one.validate(),
         }
@@ -110,14 +110,14 @@ impl Condition for Filter {
 }
 
 impl Condition for Check {
-    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, anyhow::Result<bool>> {
+    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, ::error::Result<bool>> {
         match self {
             Self::Since(one) => one.holds(on),
             Self::Compare(one) => one.holds(on),
         }
     }
 
-    fn validate(&self) -> Result<(), Error> {
+    fn validate(&self) -> ::error::Result<()> {
         match self {
             Self::Since(one) => one.validate(),
             Self::Compare(one) => one.validate(),
@@ -197,11 +197,14 @@ impl Trigger {
         actions: &Registry<Job>,
         network: &Network,
         assets: &Assets,
-    ) -> Result<(), Error> {
-        if !super::wallet::is_tag(&self.id) {
-            let why = "a trigger id is 1 to 64 of [a-z0-9-]";
-            return Err(Error::new(Class::Malformed, why));
-        }
+    ) -> ::error::Result<()> {
+        ::error::ensure!(
+            super::wallet::is_tag(&self.id),
+            InvalidArgument,
+            reason = "malformed",
+            "a trigger id is 1 to 64 of [a-z0-9-]"
+        );
+
         self.definition().validate(actions, network, assets)
     }
 }
@@ -300,7 +303,7 @@ pub(crate) mod db {
     pub(crate) async fn find_enabled(
         conn: &mut Conn,
         network: &Network,
-    ) -> anyhow::Result<Vec<Enabled<Filter, Check>>> {
+    ) -> error::Result<Vec<Enabled<Filter, Check>>> {
         let rows: Vec<(Trigger, Option<TriggerRun>)> = triggers::table
             .left_join(trigger_run::table.on(trigger_run::id.nullable().eq(triggers::last_run)))
             .filter(triggers::chain.eq(network.chain.as_str()))

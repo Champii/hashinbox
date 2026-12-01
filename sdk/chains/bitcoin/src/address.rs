@@ -3,11 +3,11 @@
 
 use std::{fmt, str::FromStr as _};
 
-use anyhow::Context as _;
 use bitcoin::{
     CompressedPublicKey, Script, ScriptBuf, XOnlyPublicKey, address::NetworkUnchecked,
     secp256k1::Secp256k1,
 };
+use error::{Context as _, Kind, ResultExt as _, Wrap as _};
 
 use crate::Network;
 
@@ -89,10 +89,14 @@ impl Address {
     /// # Errors
     ///
     /// For invalid text or an address of another network.
-    pub fn parse(text: &str, network: Network) -> anyhow::Result<Self> {
+    pub fn parse(text: &str, network: Network) -> error::Result<Self> {
         let native = bitcoin::Address::<NetworkUnchecked>::from_str(text)
+            .wrap(Kind::InvalidArgument)
+            .with_reason("invalid_address")
             .context("invalid Bitcoin address")?
             .require_network(network.native())
+            .wrap(Kind::InvalidArgument)
+            .with_reason("invalid_address")
             .context("Bitcoin address is for another network")?;
         Ok(Self::new(native, network))
     }
@@ -102,8 +106,10 @@ impl Address {
     /// # Errors
     ///
     /// For invalid hex or a script with no address.
-    pub fn from_script_hex(hex: &str, network: Network) -> anyhow::Result<Self> {
-        let script = ScriptBuf::from_hex(hex).context("invalid Bitcoin script hex")?;
+    pub fn from_script_hex(hex: &str, network: Network) -> error::Result<Self> {
+        let script = ScriptBuf::from_hex(hex)
+            .wrap(Kind::InvalidArgument)
+            .context("invalid Bitcoin script hex")?;
         Self::from_script(&script, network).context("Bitcoin script has no address")
     }
 

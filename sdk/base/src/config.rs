@@ -166,12 +166,12 @@ pub trait ServiceFactory: Sized {
     /// # Errors
     ///
     /// Settings that do not decode, or a network of another chain.
-    fn new(config: &NetworkConfig) -> anyhow::Result<Self>;
+    fn new(config: &NetworkConfig) -> error::Result<Self>;
 
     /// Its service over `storage` and `client`; asks no node.
     ///
     /// # Errors
     ///
     /// An invalid configuration.
-    fn service(&self, storage: &Storage, client: Arc<dyn rpc::Client>) -> anyhow::Result<Service>;
+    fn service(&self, storage: &Storage, client: Arc<dyn rpc::Client>) -> error::Result<Service>;
 }

@@ -8,6 +8,7 @@ mod api;
 pub(crate) mod db;
 pub(crate) mod scripted;
 
+use error::Wrap as _;
 use std::{future::Future, sync::Arc, time::Duration};
 
 use base::{
@@ -161,8 +162,10 @@ async fn seed(db: &crate::db::Db, network: NetworkConfig, urls: Vec<String>) {
         .bind::<Text, _>(&name)
         .bind::<Nullable<Text>, _>(&network.chain_id)
         .bind::<Bool, _>(network.testnet)
-        .bind::<BigInt, _>(i64::try_from(network.block_time.as_millis())?)
-        .bind::<BigInt, _>(i64::try_from(network.confirmations)?)
+        .bind::<BigInt, _>(
+            i64::try_from(network.block_time.as_millis()).wrap(error::Kind::Internal)?,
+        )
+        .bind::<BigInt, _>(i64::try_from(network.confirmations).wrap(error::Kind::Internal)?)
         .bind::<Text, _>(network.settings.to_string())
         .execute(tx)
         .await?;
@@ -181,7 +184,7 @@ async fn seed(db: &crate::db::Db, network: NetworkConfig, urls: Vec<String>) {
             .bind::<Text, _>(kind)
             .bind::<Nullable<Text>, _>(&asset.contract)
             .bind::<Text, _>(&asset.ticker)
-            .bind::<Integer, _>(i32::try_from(asset.decimals)?)
+            .bind::<Integer, _>(i32::try_from(asset.decimals).wrap(error::Kind::Internal)?)
             .execute(tx)
             .await?;
         }
@@ -192,11 +195,11 @@ async fn seed(db: &crate::db::Db, network: NetworkConfig, urls: Vec<String>) {
             .bind::<Text, _>(&chain)
             .bind::<Text, _>(&name)
             .bind::<Text, _>(url)
-            .bind::<BigInt, _>(i64::try_from(position)?)
+            .bind::<BigInt, _>(i64::try_from(position).wrap(error::Kind::Internal)?)
             .execute(tx)
             .await?;
         }
-        anyhow::Ok(())
+        Ok::<_, error::Error>(())
     })
     .await
     .expect("the test network is seeded");

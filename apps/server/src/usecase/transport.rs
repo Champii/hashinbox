@@ -39,10 +39,10 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use anyhow::ensure;
 use base::{InfoClient, NetworkConfig, NodeInfo};
+use error::ensure;
 use futures_util::future::join_all;
-use rpc::{Answer, Batch, BoxFuture, Error, ErrorKind, RawJson, Repetition, Request, Retry};
+use rpc::{Answer, Batch, BoxFuture, Error, RawJson, Repetition, Request, Retry};
 
 use super::nodes::{Node, NodeFactory, Nodes, Open, reader};
 use crate::{
@@ -144,7 +144,7 @@ impl Transport {
     ///
     /// A stored URL that does not build: that node is left out, the others
     /// load.
-    pub(crate) fn load(&self, endpoints: &Endpoints, routes: &[Route]) -> anyhow::Result<()> {
+    pub(crate) fn load(&self, endpoints: &Endpoints, routes: &[Route]) -> error::Result<()> {
         let old = self.clients();
         let mut nodes = Vec::new();
         let mut ids = Vec::new();
@@ -187,7 +187,7 @@ impl Transport {
             routes: routes.collect(),
         };
         self.check_served();
-        ensure!(failed.is_empty(), "{}", failed.join("; "));
+        ensure!(failed.is_empty(), InvalidArgument, "{}", failed.join("; "));
         Ok(())
     }
 
@@ -201,7 +201,7 @@ impl Transport {
         not(test),
         allow(dead_code, reason = "082: no route swaps one node yet")
     )]
-    pub(crate) fn replace(&self, node: &Node, endpoint: &rpc::Endpoint) -> anyhow::Result<()> {
+    pub(crate) fn replace(&self, node: &Node, endpoint: &rpc::Endpoint) -> error::Result<()> {
         let fresh = Arc::new(self.0.factory.open(endpoint, node.endpoint_id)?);
         let mut table = write(&self.0.table);
         let slot = table
@@ -209,7 +209,7 @@ impl Transport {
             .iter_mut()
             .find(|held| std::ptr::eq(&***held, node));
         let Some(slot) = slot else {
-            anyhow::bail!("the node is no longer this network's");
+            error::bail!(NotFound, "the node is no longer this network's");
         };
         *slot = fresh;
         Ok(())
@@ -221,11 +221,12 @@ impl Transport {
     /// # Errors
     ///
     /// An invalid endpoint, a node failure, or a node of another chain.
-    pub(crate) async fn verify(&self, endpoint: &rpc::Endpoint) -> anyhow::Result<NodeInfo> {
+    pub(crate) async fn verify(&self, endpoint: &rpc::Endpoint) -> error::Result<NodeInfo> {
         let info = self.0.factory.open(endpoint, None)?.info().await?;
         let expected = &self.0.factory.chain_id;
         ensure!(
             info.chain_id == *expected,
+            InvalidArgument,
             "the node serves {}, not this network's {expected}",
             info.chain_id
         );
@@ -303,7 +304,8 @@ impl Transport {
     ) -> Result<T, Error> {
         let candidates = self.candidates(method).await;
         let method = method.unwrap_or("batch");
-        let mut outcome = Err(no_node());
+        // Why a call reached no node.
+        let mut outcome = Err(Error::InvalidConfiguration(NO_ENABLED_ENDPOINT.to_owned()));
         let mut from: Option<&Arc<Node>> = None;
         for node in &candidates {
             if let (Some(from), Err(error)) = (from, &outcome) {
@@ -349,12 +351,12 @@ impl Transport {
         for outcome in join_all(sends).await {
             match outcome {
                 Ok(()) => return Ok(()),
-                Err(error @ Error::Transport { .. }) => failed = Some(error),
+                Err(error) if !matches!(error, Error::Remote(_)) => failed = Some(error),
                 Err(refusal) => failed = failed.or(Some(refusal)),
             }
         }
         self.check_served();
-        Err(failed.unwrap_or_else(no_node))
+        Err(failed.unwrap_or_else(|| Error::InvalidConfiguration(NO_ENABLED_ENDPOINT.to_owned())))
     }
 }
 
@@ -416,14 +418,6 @@ impl Rotation {
     }
 }
 
-/// Why a call reached no node.
-fn no_node() -> Error {
-    Error::Transport {
-        kind: ErrorKind::InvalidConfiguration,
-        message: NO_ENABLED_ENDPOINT.to_owned(),
-    }
-}
-
 // Each critical section is one assignment or one clone, so a panic cannot
 // leave the state torn: recovering the guard is sound.
 fn read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
@@ -443,7 +437,7 @@ mod tests {
 
     use base::{Chain, Network, NetworkConfig, testing::TipInfo};
     use rpc::{
-        Client as _, Error, ErrorKind, Request,
+        Client as _, Error, Request,
         testing::{Fault, Faults, Reply, Script, Switch},
     };
     use serde_json::json;
@@ -527,9 +521,7 @@ mod tests {
     #[tokio::test]
     async fn a_retryable_failure_moves_on_and_a_lagging_node_goes_after_those_in_sync() {
         let (transport, nodes) = transport(&[10, 5, 9]);
-        nodes[0]
-            .1
-            .fail_next(Some("m"), Fault::Transport(ErrorKind::Unavailable));
+        nodes[0].1.fail_next(Some("m"), Fault::Unreachable);
         nodes[2].0.push([Reply::ok("m", json!(2))]);
         assert_eq!(
             ask(&transport, "m").await.unwrap(),
@@ -647,9 +639,7 @@ mod tests {
         }
         assert_eq!(answers, [1, 2, 1, 2]);
 
-        nodes[1]
-            .1
-            .fail_next(None, Fault::Transport(ErrorKind::Unavailable));
+        nodes[1].1.fail_next(None, Fault::Unreachable);
         nodes[2].0.push([Reply::ok("m", json!(2))]);
         assert_eq!(
             ask(&transport, "m").await.unwrap(),
@@ -657,12 +647,10 @@ mod tests {
             "moves on in the route"
         );
 
-        nodes[2]
-            .1
-            .fail_next(None, Fault::Transport(ErrorKind::Unavailable));
+        nodes[2].1.fail_next(None, Fault::Unreachable);
         let asked = nodes[1].1.requests();
         let once = transport.request(Request::once("m", json!([]))).await;
-        assert_eq!(once.unwrap_err().kind(), Some(ErrorKind::Unavailable));
+        assert!(matches!(once.unwrap_err(), Error::Unreachable(_)));
         assert_eq!(
             nodes[1].1.requests(),
             asked,

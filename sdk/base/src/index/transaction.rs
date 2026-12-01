@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use tracing::Instrument as _;
 
-use anyhow::{Result, ensure};
+use error::{Result, ensure};
 
 use super::{CLOSES, IndexState, Indexed, IntoIndex, Progress, Skipped, behind, lowest_next};
 use crate::{
@@ -183,6 +183,8 @@ impl IntoIndex<TransactionIndex> for TransactionIndexTarget {
             let network = self.chain.network();
             ensure!(
                 self.transaction.network == *network,
+                InvalidArgument,
+                reason = "wrong_network",
                 "{:?} is not of {network:?}",
                 self.transaction
             );

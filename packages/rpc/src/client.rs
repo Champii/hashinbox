@@ -2,7 +2,7 @@ use std::{future::Future, num::NonZeroUsize, pin::Pin, sync::Arc, time::Duration
 
 use serde_json::Value;
 
-use crate::{Call, Endpoint, Error, ErrorKind, Failure, RawJson};
+use crate::{Call, Endpoint, Error, Failure, RawJson};
 
 /// One call's outcome in a [`Batch`]: its result, or the node's error object
 /// for that call alone.
@@ -174,7 +174,7 @@ impl Batch {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::InvalidRequest`] when `calls` is empty.
+    /// [`Error::InvalidRequest`] when `calls` is empty.
     pub fn new(calls: Vec<Call>) -> Result<Self, Error> {
         Self::build(calls, Repetition::Permitted)
     }
@@ -183,7 +183,7 @@ impl Batch {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::InvalidRequest`] when `calls` is empty.
+    /// [`Error::InvalidRequest`] when `calls` is empty.
     pub fn once(calls: Vec<Call>) -> Result<Self, Error> {
         Self::build(calls, Repetition::Forbidden)
     }
@@ -254,12 +254,10 @@ impl Batch {
     }
 
     fn build(calls: Vec<Call>, repetition: Repetition) -> Result<Self, Error> {
-        if calls.is_empty() {
-            return Err(Error::transport(
-                ErrorKind::InvalidRequest,
-                "JSON-RPC batch must not be empty",
-            ));
-        }
+        error::ensure!(
+            !calls.is_empty(),
+            Error::InvalidRequest("JSON-RPC batch must not be empty".into())
+        );
         let count = u32::try_from(calls.len()).unwrap_or(u32::MAX);
         let timeout = BATCH_BASE.saturating_add(BATCH_PER_CALL.saturating_mul(count));
         Ok(Self {

@@ -7,6 +7,8 @@
 
 use std::{fmt, ops::Deref};
 
+use error::{bail, ensure};
+
 /// The plumbing of typed id `$id`, whose text is its field `id` and whose
 /// `parse` reads that back: `Networked` (its network at `$network`),
 /// `AsRef<str>`, `Into<String>`, and its text in serde and in a diesel
@@ -87,7 +89,7 @@ impl Id {
             .iter()
             .find(|part| part.is_empty() || part.contains('.'))
         {
-            return Err(IdError(format!(
+            bail!(IdError(format!(
                 "an id part is empty or holds a dot: {part:?}"
             )));
         }
@@ -115,9 +117,10 @@ impl Id {
     ) -> Result<[&'a str; N], IdError> {
         let mut split = text.splitn(N, '.');
         let parts: [&str; N] = std::array::from_fn(|_| split.next().unwrap_or_default());
-        if parts.iter().any(|part| part.is_empty()) {
-            return Err(IdError(format!("an id must be {shape}, not {text:?}")));
-        }
+        ensure!(
+            parts.iter().all(|part| !part.is_empty()),
+            IdError(format!("an id must be {shape}, not {text:?}"))
+        );
         Ok(parts)
     }
 }
@@ -161,9 +164,22 @@ impl fmt::Display for IdError {
 
 impl std::error::Error for IdError {}
 
+/// Invalid argument.
+impl error::Classify for IdError {
+    fn kind(&self) -> error::Kind {
+        error::Kind::InvalidArgument
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Id;
+
+    #[test]
+    fn a_malformed_id_is_an_invalid_argument() {
+        let error = error::Error::from(Id::new(&[""]).unwrap_err());
+        assert_eq!(error.kind, error::Kind::InvalidArgument);
+    }
 
     #[test]
     fn an_id_joins_its_parts_and_splits_back() {

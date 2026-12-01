@@ -70,7 +70,7 @@ export function logsStream(
   request: LogsStreamRequest = {},
   signal?: AbortSignal,
 ): EventStream<RawEvent> {
-  return streamer.open<RawEvent>(logsStreamOperation, request, signal);
+  return streamer.stream<RawEvent>(logsStreamOperation, request, signal);
 }
 
 /** `GET /v1/health`. */
@@ -149,7 +149,7 @@ export function petEventsStream(
   request: PetEventsStreamRequest,
   signal?: AbortSignal,
 ): EventStream<PetEventsStreamEvent> {
-  return streamer.open<PetEventsStreamEvent>(
+  return streamer.stream<PetEventsStreamEvent>(
     petEventsStreamOperation,
     request,
     signal,

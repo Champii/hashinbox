@@ -15,7 +15,7 @@ use std::{
 
 use base::{CachedInfo, InfoClient, NodeInfo};
 use futures_util::future::join_all;
-use rpc::{Error, ErrorKind};
+use rpc::Error;
 use tracing::Instrument as _;
 
 use super::{
@@ -81,7 +81,7 @@ impl NodeFactory {
         &self,
         endpoint: &rpc::Endpoint,
         endpoint_id: Option<i64>,
-    ) -> anyhow::Result<Node> {
+    ) -> error::Result<Node> {
         let url = endpoint.parse()?;
         self.build((self.open)(&url, endpoint.clone())?, &url, endpoint_id)
     }
@@ -93,7 +93,7 @@ impl NodeFactory {
         inner: Arc<dyn rpc::Client>,
         url: &rpc::Url,
         endpoint_id: Option<i64>,
-    ) -> anyhow::Result<Node> {
+    ) -> error::Result<Node> {
         let stored = endpoint_id.zip(self.db.clone());
         let switch = stored.clone().map(|(id, db)| NodeSwitch::new(db, id));
 
@@ -218,7 +218,7 @@ impl Node {
     /// # Errors
     ///
     /// A node failure.
-    pub(crate) async fn info(&self) -> anyhow::Result<NodeInfo> {
+    pub(crate) async fn info(&self) -> error::Result<NodeInfo> {
         self.info.info().await
     }
 
@@ -388,10 +388,9 @@ const NOT_ON_PLAN: &str = "paid plans only";
 /// of [`UNRECOVERABLE`], or a method refused as not on the node's plan.
 pub(crate) fn unrecoverable(endpoint_id: i64, error: &Error) -> Option<EndpointFailure> {
     let message = match error {
-        Error::Transport {
-            kind: ErrorKind::HttpStatus(status),
-            ..
-        } if *status >= 500 || UNRECOVERABLE.contains(&i64::from(*status)) => {
+        Error::HttpStatus(status, _)
+            if *status >= 500 || UNRECOVERABLE.contains(&i64::from(*status)) =>
+        {
             format!("the node answered HTTP {status}")
         }
         Error::Remote(failure) if UNRECOVERABLE.contains(&failure.code) => {

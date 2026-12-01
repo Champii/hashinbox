@@ -1,8 +1,8 @@
 //! The server's business over its models, with nothing transport-shaped in
 //! it: what any caller (the HTTP API, a worker, another transport) asks.
-//! One file per resource (`networks`, `wallets`, `triggers`, `jobs`,
-//! `stats`): functions over the container and the database (and the queue
-//! or the actions where they need them) that take typed inputs and answer
+//! One file per resource (`networks`, `wallets`, `triggers`, `stats`):
+//! functions over the container and the database (and the queue or the
+//! actions where they need them) that take typed inputs and answer
 //! models or plain results, or an `Error` by kind. Beside them, the ports:
 //! `transport` is a network's nodes and the selection over them (each
 //! stored node built with `decorators`: guarded, which turns one that
@@ -16,7 +16,6 @@ pub(crate) mod blocks;
 pub(crate) mod bootstrap;
 mod decorators;
 pub(crate) mod indexes;
-pub(crate) mod jobs;
 pub(crate) mod keys;
 pub(crate) mod logs;
 pub(crate) mod market;

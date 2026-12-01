@@ -90,7 +90,7 @@ final readonly class Segment implements Stringable
             if (preg_match('/^(?:[0-9A-Fa-f]{2}|\+[0-9A-Fa-f])$/D', $hex) !== 1) {
                 throw new ScopeError("bad escape in `{$text}`");
             }
-            $out .= chr(intval($hex, 16));
+            $out .= chr(intval($hex, 16) & 0xff);
             $at += 2;
         }
         return preg_match('//u', $out) === 1 ? $out : throw new ScopeError("bad escape in `{$text}`");

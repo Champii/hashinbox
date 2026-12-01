@@ -7,6 +7,7 @@ use std::{
 };
 
 use crypto::{Curve, SecretBytes};
+use error::{ResultExt as _, Wrap as _};
 
 use super::lock;
 use crate::{
@@ -95,21 +96,23 @@ impl Keys {
 }
 
 impl WalletFactory for Keys {
-    fn generate(&self) -> Future<'_, anyhow::Result<SecretBytes>> {
+    fn generate(&self) -> Future<'_, error::Result<SecretBytes>> {
         Box::pin(async { Ok(SecretBytes::new(b"generated")) })
     }
 
-    fn from_pk(&self, secret: SecretBytes) -> Future<'_, anyhow::Result<Arc<dyn Wallet>>> {
-        let text = String::from_utf8(secret.as_bytes().to_vec());
+    fn from_pk(&self, secret: SecretBytes) -> Future<'_, error::Result<Arc<dyn Wallet>>> {
+        let text = String::from_utf8(secret.as_bytes().to_vec())
+            .wrap(error::Kind::InvalidArgument)
+            .with_reason("invalid_secret");
         Box::pin(async move { Ok(Arc::new(self.keyed(&text?)) as Arc<dyn Wallet>) })
     }
 
     /// The key text is the address text.
-    fn from_pk_text(&self, text: &str) -> Future<'_, anyhow::Result<Arc<dyn Wallet>>> {
+    fn from_pk_text(&self, text: &str) -> Future<'_, error::Result<Arc<dyn Wallet>>> {
         self.from_pk(SecretBytes::new(text.as_bytes()))
     }
 
-    fn parse_address(&self, text: &str) -> anyhow::Result<Address> {
+    fn parse_address(&self, text: &str) -> error::Result<Address> {
         Ok(Address::new(self.0.network.clone(), text))
     }
 
@@ -200,7 +203,7 @@ impl Builder for Building {
 
     fn load(&mut self, state: &serde_json::Value) -> Result<(), TransactionError> {
         let Some(txid) = state.as_str() else {
-            return Err(TransactionError::failed("not a txid"));
+            error::bail!(TransactionError::failed("not a txid"));
         };
         self.state = Some(txid.to_owned());
         Ok(())
@@ -227,11 +230,11 @@ impl Building {
         if let Some(txid) = &self.state {
             let failed = if self.cancel { keys.cancel } else { keys.bump };
             if let Some(kind) = failed {
-                return Err(TransactionError::new(kind, "scripted"));
+                error::bail!(TransactionError::new(kind, "scripted"));
             }
             let log = lock(&keys.signed);
             let Some(existing) = log.iter().find(|signed| signed.id.id == *txid) else {
-                return Err(TransactionError::failed("never signed"));
+                error::bail!(TransactionError::failed("never signed"));
             };
             return Ok(replacement(existing, self.cancel));
         }

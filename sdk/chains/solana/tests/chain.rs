@@ -266,7 +266,10 @@ fn a_slot_below_the_first_kept_block_is_not_served() {
         Reply::ok("getFirstAvailableBlock", json!(9)),
     ]);
     let error = block_on(chain(&script).blocks(6, 9)).unwrap_err();
-    assert_eq!(NotServed::find(&error), Some(NotServed { position: 6 }));
+    assert_eq!(
+        error.find::<NotServed>().copied(),
+        Some(NotServed { position: 6 })
+    );
     let script = Script::new([
         Reply::ok("getBlocks", json!([6])),
         Reply::failure(
@@ -276,7 +279,10 @@ fn a_slot_below_the_first_kept_block_is_not_served() {
         ),
     ]);
     let error = block_on(chain(&script).block(6)).unwrap_err();
-    assert_eq!(NotServed::find(&error), Some(NotServed { position: 6 }));
+    assert_eq!(
+        error.find::<NotServed>().copied(),
+        Some(NotServed { position: 6 })
+    );
     script.exhausted();
 }
 

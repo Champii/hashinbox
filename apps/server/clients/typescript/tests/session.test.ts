@@ -49,7 +49,7 @@ test("a key's session is the server's, byte for byte", async () => {
   }
 });
 
-test("a secret with a typo, too long a session are refused", async () => {
+test("a secret with a typo is refused", () => {
   const typo =
     vectors.secret.slice(0, 10) + (vectors.secret[10] === "a" ? "b" : "a");
   assert.throws(() =>
@@ -57,8 +57,6 @@ test("a secret with a typo, too long a session are refused", async () => {
   );
   assert.throws(() => Secret.parse(vectors.id, "his/0OIl"));
   assert.throws(() => Secret.parse("user/x", vectors.secret));
-  const secret = Secret.parse(vectors.id, vectors.secret);
-  await assert.rejects(secret.issue({ scopes: "", ttl: 86401 }));
 });
 
 test("a server-made user session parses", () => {

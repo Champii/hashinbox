@@ -19,13 +19,17 @@ use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use error::{Error, ensure};
+
 use crate::models::Caller;
 use crate::models::Session;
 
 use crate::{
     api::{AppState, IndexParams, create_status},
-    error::Error,
-    models::{Wallet, wallet::WalletId},
+    models::{
+        Wallet,
+        wallet::{self, WalletId},
+    },
     usecase::wallets::{self, NewWallet},
 };
 
@@ -65,25 +69,31 @@ struct CreateRequest {
 }
 
 impl CreateRequest {
-    /// The wallet asked for, its `external_id` trimmed.
-    ///
-    /// # Errors
-    ///
-    /// When `external_id` is empty once trimmed or longer than 128
-    /// characters.
-    fn wallet(self) -> Result<NewWallet, Error> {
+    /// Checks it, reading nothing: an `external_id` of 1 to 128
+    /// characters once trimmed.
+    pub(crate) fn validate(&self) -> Result<(), Error> {
         let external_id = self.external_id.as_deref().map(str::trim);
-        if external_id.is_some_and(|text| !(1..=128).contains(&text.chars().count())) {
-            return Err(Error::invalid_argument(
-                "external_id must be 1 to 128 characters once trimmed",
-            ));
-        }
-        Ok(NewWallet {
-            external_id: external_id.map(str::to_owned),
+        ensure!(
+            external_id.is_none_or(|text| (1..=128).contains(&text.chars().count())),
+            InvalidArgument,
+            field = "external_id",
+            "must be 1 to 128 characters once trimmed"
+        );
+        Ok(())
+    }
+
+    /// The wallet asked for, its `external_id` trimmed.
+    fn wallet(self) -> NewWallet {
+        NewWallet {
+            external_id: self
+                .external_id
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_owned),
             network: base::Network::new(base::Chain::new(self.chain), self.network),
             secret: self.secret,
             address: self.address,
-        })
+        }
     }
 }
 
@@ -122,7 +132,8 @@ async fn create(
 ) -> Result<(StatusCode, Json<Wallet>), Error> {
     scope::require!(caller, "com.hashinbox.wallets");
     let Json(request) = request?;
-    let new = request.wallet()?;
+    request.validate()?;
+    let new = request.wallet();
     let (created, wallet) = dsql::with_conn(&state.db, async |c| {
         wallets::create(&state.container, c, new).await
     })
@@ -169,7 +180,8 @@ async fn list(
     let Query(index) = index?;
     let page = index.page("wallet list")?;
     let limit = page.limit;
-    let wallets = dsql::with_conn(&state.db, async |c| wallets::list_page(c, page).await).await?;
+    let wallets =
+        dsql::with_conn(&state.db, async |c| wallet::db::find_page(c, page).await).await?;
     Ok(Json(ListResponse {
         next_cursor: wallets.cursor(limit),
         wallets,

@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use ::rpc::{Answer, Batch, RawJson, Request};
-use anyhow::Context as _;
 use base::{InfoClient, NodeInfo};
+use error::Context as _;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -23,7 +23,7 @@ impl Info {
         &self,
         method: &str,
         body: Value,
-    ) -> anyhow::Result<T> {
+    ) -> error::Result<T> {
         let reply = self.transport.request(Request::new(method, body)).await;
         decode(method, reply)
     }
@@ -31,7 +31,7 @@ impl Info {
     /// The header of block `at` (`None`: the newest) by `method`
     /// (`getblock`, or `solidity_getblock` for the solidified one); `None`
     /// for a block the node does not hold.
-    pub(crate) async fn head(&self, method: &str, at: Option<u64>) -> anyhow::Result<Option<Head>> {
+    pub(crate) async fn head(&self, method: &str, at: Option<u64>) -> error::Result<Option<Head>> {
         let body = match at {
             Some(position) => json!({ "id_or_num": position.to_string(), "detail": false }),
             None => json!({ "detail": false }),
@@ -69,14 +69,14 @@ impl InfoClient for Info {
         Self { transport }
     }
 
-    fn tip(&self) -> base::Future<'_, anyhow::Result<u64>> {
+    fn tip(&self) -> base::Future<'_, error::Result<u64>> {
         Box::pin(async move {
             let head = self.head(GET_BLOCK, None).await?;
             Ok(head.context("Tron node holds no block")?.number())
         })
     }
 
-    fn info(&self) -> base::Future<'_, anyhow::Result<NodeInfo>> {
+    fn info(&self) -> base::Future<'_, error::Result<NodeInfo>> {
         Box::pin(async move {
             let genesis = self.head(GET_BLOCK, Some(0)).await?;
             let genesis = genesis.context("Tron node holds no genesis block")?;
@@ -131,7 +131,7 @@ impl Head {
 pub(crate) fn decode<T: DeserializeOwned>(
     method: &str,
     reply: Result<RawJson, ::rpc::Error>,
-) -> anyhow::Result<T> {
+) -> error::Result<T> {
     let raw = reply.with_context(|| format!("Tron {method}"))?;
     raw.deserialize()
         .with_context(|| format!("Tron {method} result"))

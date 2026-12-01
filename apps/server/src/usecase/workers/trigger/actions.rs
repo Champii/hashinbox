@@ -2,13 +2,14 @@
 //! `trigger` package [`Action`] returning the jobs to start, never starting
 //! one itself. `send` ([`Transfer`]) is the one there is.
 
+use ::error::{Error, bail, ensure};
+
 use ::trigger::{
-    Class, Context, Error,
+    Context,
     actions::{Action, Registry},
     amounts::Amount as _,
     selection::Target,
 };
-use anyhow::{bail, ensure};
 use base::{Asset, Assets, Decimal, Future, Network};
 use serde::{Deserialize, Serialize};
 use tasks::{Job, Worker as _};
@@ -56,16 +57,21 @@ impl Action<Job> for Transfer {
             network: network.clone(),
             id: send.asset.clone(),
         };
-        if assets.get(&asset).is_none() {
-            return Err(Error::new(Class::NotConfigured, "asset is not configured"));
-        }
+        ensure!(
+            assets.get(&asset).is_some(),
+            NotFound,
+            reason = "not_configured",
+            "asset is not configured"
+        );
         send.source.validate()?;
         send.destination.validate()?;
         send.amount.validate()?;
-        if send.source.is_this() && send.destination.is_this() {
-            let why = "a send from This to This is many to many";
-            return Err(Error::new(Class::Refused, why));
-        }
+        ensure!(
+            !(send.source.is_this() && send.destination.is_this()),
+            InvalidArgument,
+            reason = "refused",
+            "a send from This to This is many to many"
+        );
         Ok(())
     }
 
@@ -82,20 +88,22 @@ impl Action<Job> for Transfer {
         &'a self,
         send: &'a SendInput,
         on: &'a mut Context<'_>,
-    ) -> Future<'a, anyhow::Result<Vec<Job>>> {
+    ) -> Future<'a, ::error::Result<Vec<Job>>> {
         Box::pin(async move {
             let Some(sources) = on.wallets(&send.source).await? else {
-                bail!("a source is not fully indexed");
+                bail!(FailedPrecondition, "a source is not fully indexed");
             };
             let Some(destinations) = on.wallets(&send.destination).await? else {
-                bail!("a destination is not fully indexed");
+                bail!(FailedPrecondition, "a destination is not fully indexed");
             };
             ensure!(
                 sources.values().all(|one| one.asset.id == send.asset),
+                FailedPrecondition,
                 "a source is not in the sent asset"
             );
             ensure!(
                 sources.len() <= 1 || destinations.len() <= 1,
+                FailedPrecondition,
                 "a send has many sources and many destinations"
             );
             // The side that is many is walked, the other is its one address;

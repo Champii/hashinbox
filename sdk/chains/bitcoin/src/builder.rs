@@ -6,6 +6,7 @@ use base::{
     Addressed as _, Asset, Coin, Decimal, Fee, FeeRateProvider, FeeRule as _, Future, Input,
     InputStore, Inputs, Output, Reason, Signer, TransactionError, TransactionId, Transfer,
 };
+use error::{bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{Address, Network};
@@ -125,7 +126,10 @@ impl Builder {
             .largest_first()
             .filter(|kept, _| kept.total() < &requested + &fee(kept, false));
         if chosen.total() < &requested + &fee(&chosen, false) {
-            return Err(short("insufficient funds for the transfer and fee"));
+            bail!(
+                TransactionError::failed("insufficient funds for the transfer and fee")
+                    .with_reason(Reason::InsufficientFunds)
+            );
         }
         let dust = Decimal::from(own.minimal_non_dust().to_sat());
         let with_change = &requested + &fee(&chosen, true);
@@ -213,7 +217,10 @@ impl Builder {
             .checked_sub(fee)
             .filter(|left| *left >= own.minimal_non_dust().to_sat())
         else {
-            return Err(short("the coins cannot pay a cancel's fee"));
+            bail!(
+                TransactionError::failed("the coins cannot pay a cancel's fee")
+                    .with_reason(Reason::InsufficientFunds)
+            );
         };
         let output = Output {
             address: source,
@@ -247,7 +254,10 @@ impl Builder {
         rate: base::FeeRate,
     ) -> Result<(NativeTransaction, State), TransactionError> {
         let Some(change) = &state.change else {
-            return Err(short("no change to pay a higher fee"));
+            bail!(
+                TransactionError::failed("no change to pay a higher fee")
+                    .with_reason(Reason::InsufficientFunds)
+            );
         };
         let network = self.rpc.network();
         let owner = Address::parse(change, network).map_err(TransactionError::failed)?;
@@ -271,7 +281,10 @@ impl Builder {
             .checked_sub(state.amount.saturating_add(fee))
             .filter(|left| *left >= dust)
         else {
-            return Err(short("the change cannot pay a higher fee"));
+            bail!(
+                TransactionError::failed("the change cannot pay a higher fee")
+                    .with_reason(Reason::InsufficientFunds)
+            );
         };
         let change = Output {
             address: owner,
@@ -308,11 +321,6 @@ fn signed(
     Ok(transaction)
 }
 
-/// Short of funds: `message`.
-fn short(message: &str) -> TransactionError {
-    TransactionError::failed(message).with_reason(Reason::InsufficientFunds)
-}
-
 /// `amount` in satoshis.
 fn sats(amount: &Decimal) -> Result<u64, TransactionError> {
     amount
@@ -329,16 +337,14 @@ impl base::Builder for Builder {
         let Transfer { to, amount, from } = transfer;
         let network = self.rpc.network();
         let address = Address::parse(&to.value, network).map_err(TransactionError::failed)?;
-        if *address.address() != to {
-            return Err(TransactionError::failed(
-                "not a canonical address of this Bitcoin network",
-            ));
-        }
-        if amount.to_atomic_u64(0).ok().is_none_or(|value| value == 0) {
-            return Err(TransactionError::failed(
-                "Bitcoin amount must be a positive number of satoshis",
-            ));
-        }
+        ensure!(
+            *address.address() == to,
+            TransactionError::failed("not a canonical address of this Bitcoin network")
+        );
+        ensure!(
+            amount.to_atomic_u64(0).ok().is_some_and(|value| value != 0),
+            TransactionError::failed("Bitcoin amount must be a positive number of satoshis")
+        );
         let output = Output {
             address,
             asset: Asset::native(network.into()),
@@ -356,18 +362,17 @@ impl base::Builder for Builder {
     fn sign(&mut self) -> Future<'_, Result<base::Transaction, TransactionError>> {
         Box::pin(async move {
             let Some((output, from)) = &self.payment else {
-                return Err(TransactionError::failed("no transfer to sign"));
+                bail!(TransactionError::failed("no transfer to sign"));
             };
             let Some(signer) = from.as_ref().or(self.default.as_ref()) else {
-                return Err(TransactionError::failed("the transfer has no source"));
+                bail!(TransactionError::failed("the transfer has no source"));
             };
             let key = KeyPair::from_signer(signer, self.rpc.network())?;
             let old = self.state.as_ref();
-            if old.is_some_and(|old| old.source != key.address().value) {
-                return Err(TransactionError::failed(
-                    "the payment continued is not the source's",
-                ));
-            }
+            ensure!(
+                old.is_none_or(|old| old.source == key.address().value),
+                TransactionError::failed("the payment continued is not the source's")
+            );
             let now = self.rates.rate().await?;
             let rate = self.floored(self.fee.rate(now, old.map(|old| old.rate)));
             let rate = old.map_or(rate, |old| rate.higher(old.rate.times(1.1)));
@@ -383,7 +388,7 @@ impl base::Builder for Builder {
 
     fn save(&self) -> Result<serde_json::Value, TransactionError> {
         let Some(state) = &self.state else {
-            return Err(TransactionError::failed("nothing signed to save"));
+            bail!(TransactionError::failed("nothing signed to save"));
         };
         serde_json::to_value(state).map_err(TransactionError::failed)
     }
@@ -409,7 +414,7 @@ impl base::Replace for Builder {
     /// [`Self::from_transfer`] does.
     fn replace(&mut self, transfer: Transfer) -> Result<(), TransactionError> {
         let Some(state) = &mut self.state else {
-            return Err(TransactionError::failed("nothing loaded to replace"));
+            bail!(TransactionError::failed("nothing loaded to replace"));
         };
         let network = self.rpc.network();
         let parse = |text: &str| Address::parse(text, network).map_err(TransactionError::failed);
@@ -419,11 +424,10 @@ impl base::Replace for Builder {
             state.cancel = true;
             return Ok(());
         }
-        if state.cancel {
-            return Err(TransactionError::failed(
-                "a cancel is replaced only by a cancel",
-            ));
-        }
+        ensure!(
+            !state.cancel,
+            TransactionError::failed("a cancel is replaced only by a cancel")
+        );
         let Some(mut state) = self.state.take() else {
             return Ok(());
         };

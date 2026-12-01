@@ -17,12 +17,13 @@ use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use error::{Error, bail, ensure};
+
 use crate::{
     api::{AppState, IndexParams},
-    error::Error,
-    models::{Caller, User},
+    models::{Caller, User, user},
     usecase::{
-        sessions::{Packed, bearer_required},
+        sessions::{self, Packed, bearer_required},
         users::{self, NewUser, UserChange},
     },
 };
@@ -70,7 +71,7 @@ async fn list(
     let Query(index) = index?;
     let page = index.page("user list")?;
     let limit = page.limit;
-    let users = dsql::with_conn(&state.db, async |c| users::list_page(c, page).await).await?;
+    let users = dsql::with_conn(&state.db, async |c| user::db::find_page(c, page).await).await?;
     Ok(Json(ListResponse {
         next_cursor: users.cursor(limit),
         users,
@@ -99,9 +100,8 @@ struct CreateRequest {
 }
 
 impl CreateRequest {
-    /// The user asked for, checked: an email with `@`, a name, a password
-    /// of 8 characters at least.
-    fn user(self) -> Result<NewUser, Error> {
+    /// The user asked for, unchecked ([`NewUser::validate`]).
+    fn user(self) -> NewUser {
         NewUser::new(&self.email, &self.name, self.password, self.scopes)
     }
 }
@@ -157,13 +157,17 @@ async fn create(
         })
         .await?
         {
-            return Err(bearer_required());
+            bail!(bearer_required());
         }
         let Json(request) = request?;
-        let new = request.user()?;
-        if new.password.is_none() {
-            return Err(Error::invalid_argument("the root user needs a password"));
-        }
+        let new = request.user();
+        new.validate()?;
+        ensure!(
+            new.password.is_some(),
+            InvalidArgument,
+            field = "password",
+            "the root user needs a password"
+        );
         // Hashed before the connection is taken.
         let root = users::root_of(new).await?;
         let (user, issued) = dsql::with_conn(&state.db, async |c| {
@@ -180,7 +184,9 @@ async fn create(
     scope::require!(caller, "com.hashinbox.users");
     let Json(request) = request?;
     let (user, within) = (&caller.user, &caller.session.scopes);
-    let new = users::user_within(request.user()?, within).await?;
+    let new = request.user();
+    new.validate()?;
+    let new = users::user_within(new, within).await?;
     let user = dsql::with_conn(&state.db, async |c| users::create(c, user, new).await).await?;
     let created = CreateResponse {
         user,
@@ -213,6 +219,16 @@ struct UpdateRequest {
     disabled: Option<bool>,
 }
 
+impl UpdateRequest {
+    /// Checks it, reading nothing: `scopes` this server knows.
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        if let Some(scopes) = &self.scopes {
+            sessions::unpacked(scopes)?;
+        }
+        Ok(())
+    }
+}
+
 #[scope::utoipa(
     patch,
     path = "/v1/users/{id}",
@@ -241,6 +257,7 @@ async fn update(
 ) -> Result<Json<User>, Error> {
     scope::require!(caller, "com.hashinbox.users");
     let Json(request) = request?;
+    request.validate()?;
     let change = UserChange {
         scopes: request.scopes,
         disabled: request.disabled,

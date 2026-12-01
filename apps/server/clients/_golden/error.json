@@ -1,0 +1,519 @@
+{
+  "answers": [
+    {
+      "body": "<html>bad gateway</html>",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": "<html>bad gateway</html>"
+          }
+        },
+        "kind": "unavailable",
+        "message": "could not parse the response (HTTP 502)",
+        "reason": null,
+        "status": 502
+      },
+      "status": 502
+    },
+    {
+      "body": "",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": ""
+          }
+        },
+        "kind": "unavailable",
+        "message": "could not parse the response (HTTP 503)",
+        "reason": null,
+        "status": 503
+      },
+      "status": 503
+    },
+    {
+      "body": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+          }
+        },
+        "kind": "unavailable",
+        "message": "could not parse the response (HTTP 502)",
+        "reason": null,
+        "status": 502
+      },
+      "status": 502
+    },
+    {
+      "body": "null",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": "null"
+          }
+        },
+        "kind": "unavailable",
+        "message": "could not parse the response (HTTP 500)",
+        "reason": null,
+        "status": 500
+      },
+      "status": 500
+    },
+    {
+      "body": "\"down\"",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": "\"down\""
+          }
+        },
+        "kind": "unavailable",
+        "message": "could not parse the response (HTTP 500)",
+        "reason": null,
+        "status": 500
+      },
+      "status": 500
+    },
+    {
+      "body": "{\"status\":\"down\"}",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": "{\"status\":\"down\"}"
+          }
+        },
+        "kind": "unavailable",
+        "message": "could not parse the response (HTTP 503)",
+        "reason": null,
+        "status": 503
+      },
+      "status": 503
+    },
+    {
+      "body": "{\"kind\":\"internal\"}",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": "{\"kind\":\"internal\"}"
+          }
+        },
+        "kind": "unavailable",
+        "message": "could not parse the response (HTTP 500)",
+        "reason": null,
+        "status": 500
+      },
+      "status": 500
+    },
+    {
+      "body": "{\"kind\":\"internal\",\"message\":5}",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": "{\"kind\":\"internal\",\"message\":5}"
+          }
+        },
+        "kind": "unavailable",
+        "message": "could not parse the response (HTTP 500)",
+        "reason": null,
+        "status": 500
+      },
+      "status": 500
+    },
+    {
+      "body": "{\"kind\":\"strange\",\"message\":\"no\"}",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": "{\"kind\":\"strange\",\"message\":\"no\"}"
+          }
+        },
+        "kind": "unavailable",
+        "message": "could not parse the response (HTTP 500)",
+        "reason": null,
+        "status": 500
+      },
+      "status": 500
+    },
+    {
+      "body": "{\"kind\":5,\"message\":\"no\"}",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": "{\"kind\":5,\"message\":\"no\"}"
+          }
+        },
+        "kind": "unavailable",
+        "message": "could not parse the response (HTTP 500)",
+        "reason": null,
+        "status": 500
+      },
+      "status": 500
+    },
+    {
+      "body": "{\"kind\":\"internal\",\"message\":\"no\",\"reason\":5}",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": "{\"kind\":\"internal\",\"message\":\"no\",\"reason\":5}"
+          }
+        },
+        "kind": "unavailable",
+        "message": "could not parse the response (HTTP 500)",
+        "reason": null,
+        "status": 500
+      },
+      "status": 500
+    },
+    {
+      "body": "{\"kind\":\"invalid_argument\",\"message\":\"no\",\"details\":\"x\"}",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": "{\"kind\":\"invalid_argument\",\"message\":\"no\",\"details\":\"x\"}"
+          }
+        },
+        "kind": "invalid_argument",
+        "message": "could not parse the response (HTTP 400)",
+        "reason": null,
+        "status": 400
+      },
+      "status": 400
+    },
+    {
+      "body": "{\"kind\":\"invalid_argument\",\"message\":\"no\",\"details\":{\"fields\":{\"field\":\"a\",\"message\":\"b\"}}}",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": "{\"kind\":\"invalid_argument\",\"message\":\"no\",\"details\":{\"fields\":{\"field\":\"a\",\"message\":\"b\"}}}"
+          }
+        },
+        "kind": "invalid_argument",
+        "message": "could not parse the response (HTTP 400)",
+        "reason": null,
+        "status": 400
+      },
+      "status": 400
+    },
+    {
+      "body": "{\"kind\":\"invalid_argument\",\"message\":\"no\",\"details\":{\"fields\":[\"a\"]}}",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": "{\"kind\":\"invalid_argument\",\"message\":\"no\",\"details\":{\"fields\":[\"a\"]}}"
+          }
+        },
+        "kind": "invalid_argument",
+        "message": "could not parse the response (HTTP 400)",
+        "reason": null,
+        "status": 400
+      },
+      "status": 400
+    },
+    {
+      "body": "{\"kind\":\"invalid_argument\",\"message\":\"no\",\"details\":{\"fields\":[{\"field\":\"a\"}]}}",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": "{\"kind\":\"invalid_argument\",\"message\":\"no\",\"details\":{\"fields\":[{\"field\":\"a\"}]}}"
+          }
+        },
+        "kind": "invalid_argument",
+        "message": "could not parse the response (HTTP 400)",
+        "reason": null,
+        "status": 400
+      },
+      "status": 400
+    },
+    {
+      "body": "{\"kind\":\"invalid_argument\",\"message\":\"no\",\"details\":{\"fields\":[{\"field\":1,\"message\":\"b\"}]}}",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": "{\"kind\":\"invalid_argument\",\"message\":\"no\",\"details\":{\"fields\":[{\"field\":1,\"message\":\"b\"}]}}"
+          }
+        },
+        "kind": "invalid_argument",
+        "message": "could not parse the response (HTTP 400)",
+        "reason": null,
+        "status": 400
+      },
+      "status": 400
+    },
+    {
+      "body": "{\"kind\":\"invalid_argument\",\"message\":\"no\",\"details\":{\"metadata\":\"x\"}}",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": "{\"kind\":\"invalid_argument\",\"message\":\"no\",\"details\":{\"metadata\":\"x\"}}"
+          }
+        },
+        "kind": "invalid_argument",
+        "message": "could not parse the response (HTTP 400)",
+        "reason": null,
+        "status": 400
+      },
+      "status": 400
+    },
+    {
+      "body": "{\"kind\":\"invalid_argument\",\"message\":\"no\",\"details\":{\"metadata\":{\"a\":1}}}",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": "{\"kind\":\"invalid_argument\",\"message\":\"no\",\"details\":{\"metadata\":{\"a\":1}}}"
+          }
+        },
+        "kind": "invalid_argument",
+        "message": "could not parse the response (HTTP 400)",
+        "reason": null,
+        "status": 400
+      },
+      "status": 400
+    },
+    {
+      "body": "{\"kind\":\"not_found\",\"message\":\"no\"}",
+      "error": {
+        "details": {},
+        "kind": "not_found",
+        "message": "no",
+        "reason": null,
+        "status": 404
+      },
+      "status": 404
+    },
+    {
+      "body": "{\"kind\":\"not_found\",\"message\":\"no\",\"reason\":null,\"details\":null}",
+      "error": {
+        "details": {},
+        "kind": "not_found",
+        "message": "no",
+        "reason": null,
+        "status": 404
+      },
+      "status": 404
+    },
+    {
+      "body": "{\"kind\":\"not_found\",\"message\":\"no\",\"details\":{}}",
+      "error": {
+        "details": {},
+        "kind": "not_found",
+        "message": "no",
+        "reason": null,
+        "status": 404
+      },
+      "status": 404
+    },
+    {
+      "body": "{\"kind\":\"not_found\",\"message\":\"no\",\"details\":{\"fields\":null,\"metadata\":null}}",
+      "error": {
+        "details": {},
+        "kind": "not_found",
+        "message": "no",
+        "reason": null,
+        "status": 404
+      },
+      "status": 404
+    },
+    {
+      "body": "{\"kind\":\"data_loss\",\"message\":\"gone\",\"extra\":1}",
+      "error": {
+        "details": {},
+        "kind": "data_loss",
+        "message": "gone",
+        "reason": null,
+        "status": 500
+      },
+      "status": 500
+    },
+    {
+      "body": "{\"kind\":\"permission_denied\",\"message\":\"no\",\"reason\":\"missing_scope\",\"details\":{\"metadata\":{\"scope\":\"s\"}}}",
+      "error": {
+        "details": {
+          "metadata": {
+            "scope": "s"
+          }
+        },
+        "kind": "permission_denied",
+        "message": "no",
+        "reason": "missing_scope",
+        "status": 403
+      },
+      "status": 403
+    },
+    {
+      "body": "{\"kind\":\"invalid_argument\",\"message\":\"bad input\",\"reason\":\"x\",\"details\":{\"fields\":[{\"field\":\"email\",\"message\":\"not an email\"},{\"field\":\"outputs.0.amount\",\"message\":\"too small\"}],\"metadata\":{\"a\":\"b\"}}}",
+      "error": {
+        "details": {
+          "fields": [
+            {
+              "field": "email",
+              "message": "not an email"
+            },
+            {
+              "field": "outputs.0.amount",
+              "message": "too small"
+            }
+          ],
+          "metadata": {
+            "a": "b"
+          }
+        },
+        "kind": "invalid_argument",
+        "message": "bad input",
+        "reason": "x",
+        "status": 400
+      },
+      "status": 400
+    },
+    {
+      "body": "",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": ""
+          }
+        },
+        "kind": "unauthenticated",
+        "message": "could not parse the response (HTTP 401)",
+        "reason": null,
+        "status": 401
+      },
+      "status": 401
+    },
+    {
+      "body": "",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": ""
+          }
+        },
+        "kind": "permission_denied",
+        "message": "could not parse the response (HTTP 403)",
+        "reason": null,
+        "status": 403
+      },
+      "status": 403
+    },
+    {
+      "body": "",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": ""
+          }
+        },
+        "kind": "not_found",
+        "message": "could not parse the response (HTTP 404)",
+        "reason": null,
+        "status": 404
+      },
+      "status": 404
+    },
+    {
+      "body": "",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": ""
+          }
+        },
+        "kind": "already_exists",
+        "message": "could not parse the response (HTTP 409)",
+        "reason": null,
+        "status": 409
+      },
+      "status": 409
+    },
+    {
+      "body": "",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": ""
+          }
+        },
+        "kind": "invalid_argument",
+        "message": "could not parse the response (HTTP 413)",
+        "reason": null,
+        "status": 413
+      },
+      "status": 413
+    },
+    {
+      "body": "",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": ""
+          }
+        },
+        "kind": "failed_precondition",
+        "message": "could not parse the response (HTTP 422)",
+        "reason": null,
+        "status": 422
+      },
+      "status": 422
+    },
+    {
+      "body": "",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": ""
+          }
+        },
+        "kind": "resource_exhausted",
+        "message": "could not parse the response (HTTP 429)",
+        "reason": null,
+        "status": 429
+      },
+      "status": 429
+    },
+    {
+      "body": "",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": ""
+          }
+        },
+        "kind": "cancelled",
+        "message": "could not parse the response (HTTP 499)",
+        "reason": null,
+        "status": 499
+      },
+      "status": 499
+    },
+    {
+      "body": "",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": ""
+          }
+        },
+        "kind": "unimplemented",
+        "message": "could not parse the response (HTTP 501)",
+        "reason": null,
+        "status": 501
+      },
+      "status": 501
+    },
+    {
+      "body": "",
+      "error": {
+        "details": {
+          "metadata": {
+            "response": ""
+          }
+        },
+        "kind": "deadline_exceeded",
+        "message": "could not parse the response (HTTP 504)",
+        "reason": null,
+        "status": 504
+      },
+      "status": 504
+    }
+  ]
+}

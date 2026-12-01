@@ -4,12 +4,12 @@
 use std::{str::FromStr as _, sync::Arc};
 
 use ::rpc::{Answer, Batch, Call, Client as _, RawJson, Request};
-use anyhow::{Context as _, bail, ensure};
 use base::{
     Asset, Block, BlockHash, BlockHeader, BlockParent, Blocks, Decimal, Holding, InfoClient as _,
     NotServed, Reason, Reward, Tips, TransactionError, TransactionErrorKind, Transactions,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use error::{Context as _, Kind, ResultExt as _, Wrap as _, bail, ensure};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use solana_hash::Hash;
@@ -63,7 +63,7 @@ impl Client {
     /// # Errors
     ///
     /// A node failure.
-    pub async fn tips(&self) -> anyhow::Result<Tips> {
+    pub async fn tips(&self) -> error::Result<Tips> {
         let position: u64 = self
             .0
             .node
@@ -80,7 +80,7 @@ impl Client {
     ///
     /// A node failure, a block the node no longer keeps ([`NotServed`]), or
     /// a run that does not link (the chain moved mid-fetch; retry).
-    pub async fn blocks(&self, start: u64, end: u64, tokens: &Tokens) -> anyhow::Result<Blocks> {
+    pub async fn blocks(&self, start: u64, end: u64, tokens: &Tokens) -> error::Result<Blocks> {
         let network = self.network();
         let mut run = Blocks::new(network.into());
         if start > end {
@@ -102,9 +102,7 @@ impl Client {
                 .node
                 .call("getFirstAvailableBlock", json!([]))
                 .await?;
-            if start < first {
-                return Err(NotServed { position: start }.into());
-            }
+            ensure!(start >= first, NotServed { position: start });
         }
         for chunk in slots.chunks(BATCH) {
             let calls = chunk
@@ -127,19 +125,26 @@ impl Client {
             for (slot, reply) in chunk.iter().copied().zip(self.batch(calls).await?) {
                 match &reply {
                     Err(failure) if SKIPPED.contains(&failure.code) => {
-                        bail!("Solana slot {slot} was listed and then skipped; retry");
+                        bail!(
+                            Aborted,
+                            reason = "skipped",
+                            "Solana slot {slot} was listed and then skipped; retry"
+                        );
                     }
                     Err(failure) if failure.code == CLEANED_UP => {
-                        return Err(NotServed { position: slot }.into());
+                        bail!(NotServed { position: slot });
                     }
                     _ => {}
                 }
                 let wire: WireBlock = decode("getBlock", reply)?;
                 let block = block(slot, wire, network, tokens)
                     .with_context(|| format!("Solana block {slot}"))?;
-                if !run.push(block) {
-                    bail!("Solana block {slot} does not link; retry");
-                }
+                ensure!(
+                    run.push(block),
+                    Aborted,
+                    reason = "unlinked",
+                    "Solana block {slot} does not link; retry"
+                );
             }
         }
         Ok(run)
@@ -151,7 +156,7 @@ impl Client {
     /// # Errors
     ///
     /// A node failure, or a block it no longer keeps ([`NotServed`]).
-    pub async fn time(&self, slot: u64) -> anyhow::Result<Option<u64>> {
+    pub async fn time(&self, slot: u64) -> error::Result<Option<u64>> {
         let reply = self
             .0
             .node
@@ -179,7 +184,7 @@ impl Client {
         owner: &solana_address::Address,
         mint: Option<&solana_address::Address>,
         at: u64,
-    ) -> anyhow::Result<Option<Holding>> {
+    ) -> error::Result<Option<Holding>> {
         let mut config = json!({ "commitment": "finalized", "minContextSlot": at });
         let Some(mint) = mint else {
             let read: Option<Context<u64>> = self
@@ -209,7 +214,7 @@ impl Client {
                     .parse::<Decimal>()
                     .context("Solana token amount")
             })
-            .sum::<anyhow::Result<Decimal>>()?;
+            .sum::<error::Result<Decimal>>()?;
         Ok(Some(Holding {
             position: read.context.slot,
             amount,
@@ -222,7 +227,7 @@ impl Client {
         &self,
         method: &str,
         params: Value,
-    ) -> anyhow::Result<Option<Context<T>>> {
+    ) -> error::Result<Option<Context<T>>> {
         let reply = self.0.node.request(Request::new(method, params)).await;
         if let Err(::rpc::Error::Remote(failure)) = &reply
             && failure.code == MIN_CONTEXT_SLOT_NOT_REACHED
@@ -238,7 +243,7 @@ impl Client {
     /// # Errors
     ///
     /// A node failure.
-    pub async fn blockhash(&self) -> anyhow::Result<(Hash, u64)> {
+    pub async fn blockhash(&self) -> error::Result<(Hash, u64)> {
         let latest: Context<Latest> = self
             .0
             .node
@@ -256,7 +261,7 @@ impl Client {
     ///
     /// A node failure, or a node that does not price it (its blockhash is
     /// unknown to the node).
-    pub async fn fee(&self, message: &Message) -> anyhow::Result<u64> {
+    pub async fn fee(&self, message: &Message) -> error::Result<u64> {
         let fee: Context<Option<u64>> = self
             .0
             .node
@@ -275,7 +280,7 @@ impl Client {
     /// # Errors
     ///
     /// A node failure.
-    pub(crate) async fn priority_fees(&self) -> anyhow::Result<Vec<u64>> {
+    pub(crate) async fn priority_fees(&self) -> error::Result<Vec<u64>> {
         let fees: Vec<Prioritization> = self
             .0
             .node
@@ -289,7 +294,7 @@ impl Client {
     /// # Errors
     ///
     /// A node failure.
-    pub(crate) async fn rent(&self, bytes: u64) -> anyhow::Result<u64> {
+    pub(crate) async fn rent(&self, bytes: u64) -> error::Result<u64> {
         self.0
             .node
             .call("getMinimumBalanceForRentExemption", json!([bytes]))
@@ -302,7 +307,7 @@ impl Client {
     ///
     /// A node failure, or an account that is not an initialized SPL Token
     /// mint (Token-2022 included).
-    pub async fn decimals(&self, mint: &solana_address::Address) -> anyhow::Result<u8> {
+    pub async fn decimals(&self, mint: &solana_address::Address) -> error::Result<u8> {
         let account = self
             .account(mint)
             .await?
@@ -312,6 +317,8 @@ impl Client {
             .context("Solana account owner")?;
         let data = STANDARD
             .decode(&account.data.0)
+            .wrap(Kind::Unavailable)
+            .with_reason("invalid_response")
             .context("Solana account data")?;
         spl::decimals(&owner, &data).with_context(|| format!("Solana mint {mint}"))
     }
@@ -340,7 +347,7 @@ impl Client {
             Ok(()) => return Ok(()),
             Err(::rpc::Error::Remote(failure)) => failure,
             Err(error) => {
-                return Err(TransactionError::unavailable(format!(
+                bail!(TransactionError::unavailable(format!(
                     "Solana sendTransaction: {error}"
                 )));
             }
@@ -368,7 +375,7 @@ impl Client {
     /// # Errors
     ///
     /// A node failure.
-    pub async fn finalized_in(&self, signature: &str) -> anyhow::Result<Option<(u64, bool)>> {
+    pub async fn finalized_in(&self, signature: &str) -> error::Result<Option<(u64, bool)>> {
         let statuses: Context<Vec<Option<Status>>> = self
             .0
             .node
@@ -388,7 +395,7 @@ impl Client {
     }
 
     /// The finalized account at `address`; `None` when it does not exist.
-    async fn account(&self, address: &solana_address::Address) -> anyhow::Result<Option<Account>> {
+    async fn account(&self, address: &solana_address::Address) -> error::Result<Option<Account>> {
         let account: Context<Option<Account>> = self
             .0
             .node
@@ -401,7 +408,7 @@ impl Client {
     }
 
     /// Repeatable calls as one batch; one answer per call, in call order.
-    async fn batch(&self, calls: Vec<Call>) -> anyhow::Result<Vec<Answer>> {
+    async fn batch(&self, calls: Vec<Call>) -> error::Result<Vec<Answer>> {
         let count = calls.len();
         let replies = self
             .0
@@ -411,6 +418,8 @@ impl Client {
             .context("Solana JSON-RPC batch")?;
         ensure!(
             replies.len() == count,
+            Unavailable,
+            reason = "invalid_response",
             "Solana JSON-RPC batch answered {} of {count} calls",
             replies.len()
         );
@@ -451,7 +460,7 @@ impl ::rpc::Client for Client {
 
 /// `wire`, produced at `slot`, as a base block: position is the slot, height
 /// the block height; its rewards (rent, staking, fees) are signed rewards.
-fn block(slot: u64, wire: WireBlock, network: &Network, tokens: &Tokens) -> anyhow::Result<Block> {
+fn block(slot: u64, wire: WireBlock, network: &Network, tokens: &Tokens) -> error::Result<Block> {
     let parent = match slot {
         0 => None,
         _ => Some(BlockParent {
@@ -471,7 +480,7 @@ fn block(slot: u64, wire: WireBlock, network: &Network, tokens: &Tokens) -> anyh
         .map(|(order, transaction)| {
             Ok(Transaction::from_rpc(transaction, order, network, tokens)?.into())
         })
-        .collect::<anyhow::Result<_>>()?;
+        .collect::<error::Result<_>>()?;
     let rewards = (0_u64..)
         .zip(wire.rewards.unwrap_or_default())
         .map(|(index, reward)| {
@@ -497,7 +506,7 @@ fn block(slot: u64, wire: WireBlock, network: &Network, tokens: &Tokens) -> anyh
 }
 
 /// A Base58 blockhash's bytes.
-fn hash(text: &str) -> anyhow::Result<BlockHash> {
+fn hash(text: &str) -> error::Result<BlockHash> {
     let hash = Hash::from_str(text)
         .ok()
         .context("Solana blockhash is not Base58")?;

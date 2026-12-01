@@ -20,15 +20,17 @@ use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use error::Error;
+
 use crate::models::Session;
 
+use crate::api::IndexParams;
 use crate::{
     api::AppState,
     events,
-    models::{Log, LogFilter},
+    models::{Log, LogFilter, log},
     usecase::logs::{self, Heard},
 };
-use crate::{api::IndexParams, error::Error};
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
     OpenApiRouter::new()
@@ -99,13 +101,15 @@ impl LogQuery {
             .transpose()
             .map_err(|_| {
                 Error::invalid_argument("log level is not error, warn, info, debug or trace")
+                    .field("level", "not error, warn, info, debug or trace")
             })?;
         let network = match self.network {
             None => None,
             Some(label) => {
-                let (chain, name) = label
-                    .split_once('/')
-                    .ok_or_else(|| Error::invalid_argument("network is not chain/name"))?;
+                let (chain, name) = label.split_once('/').ok_or_else(|| {
+                    Error::invalid_argument("network is not chain/name")
+                        .field("network", "not chain/name")
+                })?;
                 Some(base::Network::new(base::Chain::new(chain), name.to_owned()))
             }
         };
@@ -164,7 +168,10 @@ async fn list(
     let Query(query) = query?;
     let (filter, page) = (query.filter()?, page(index)?);
     let limit = page.limit;
-    let logs = dsql::with_conn(&state.db, async |c| logs::find_page(c, filter, page).await).await?;
+    let logs = dsql::with_conn(&state.db, async |c| {
+        log::db::find_page(c, &filter, page).await
+    })
+    .await?;
     Ok(Json(ListResponse::new(logs, limit)))
 }
 
@@ -197,7 +204,7 @@ async fn list_targets(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<TargetsResponse>, Error> {
     scope::require!(session, "com.hashinbox.logs:read");
-    let targets = dsql::with_conn(&state.db, logs::targets).await?;
+    let targets = dsql::with_conn(&state.db, log::db::find_targets).await?;
     Ok(Json(TargetsResponse { targets }))
 }
 
@@ -290,7 +297,9 @@ async fn stream(
         .as_deref()
         .map(str::parse)
         .transpose()
-        .map_err(|_| Error::invalid_argument("logs cursor is invalid"))?;
+        .map_err(|_| {
+            Error::invalid_argument("logs cursor is invalid").field("cursor", "invalid")
+        })?;
     let conn = state.db.conn().await?;
     let events = logs::listen(conn, &state.logs, filter, after);
     let events = events.map(|heard| event(&heard));

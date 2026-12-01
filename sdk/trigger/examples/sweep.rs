@@ -11,13 +11,13 @@
 
 use std::sync::Arc;
 
-use anyhow::{bail, ensure};
 use base::{Address, Asset, AssetInfo, Assets, Chain, Decimal, Future, Network, testing::Fees};
+use error::{Error, Wrap as _, bail, ensure};
 use futures_executor::block_on;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use trigger::{
-    Class, Context, Enabled, Error, Round, Trigger,
+    Context, Enabled, Round, Trigger,
     actions::{Action, Registry},
     amounts::{self, Amount as _, Arithmetic},
     conditions::{self, Condition},
@@ -62,7 +62,7 @@ impl amounts::Amount for Term {
         &'a self,
         on: &'a mut Context<'_>,
         asset: &'a Asset,
-    ) -> Future<'a, anyhow::Result<Option<Decimal>>> {
+    ) -> Future<'a, error::Result<Option<Decimal>>> {
         match self {
             Self::Value(one) => one.atomic(on, asset),
             Self::Balance(one) => one.atomic(on, asset),
@@ -96,7 +96,7 @@ impl amounts::Amount for Term {
 }
 
 impl Condition for Filter {
-    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, anyhow::Result<bool>> {
+    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, error::Result<bool>> {
         match self {
             Self::Compare(one) => one.holds(on),
         }
@@ -116,7 +116,7 @@ impl Condition for Filter {
 }
 
 impl Condition for Check {
-    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, anyhow::Result<bool>> {
+    fn holds<'a>(&'a self, on: &'a mut Context<'_>) -> Future<'a, error::Result<bool>> {
         match self {
             Self::Since(one) => one.holds(on),
             Self::Compare(one) => one.holds(on),
@@ -173,13 +173,18 @@ impl Action<Sent> for Send {
         send.source.validate()?;
         send.destination.validate()?;
         send.amount.validate()?;
-        if send.source.is_this() && send.destination.is_this() {
-            let why = "a send from This to This is many to many";
-            return Err(Error::new(Class::Refused, why));
-        }
-        if assets.get(&asset(network, &send.asset)).is_none() {
-            return Err(Error::new(Class::NotConfigured, "asset is not configured"));
-        }
+        ensure!(
+            !(send.source.is_this() && send.destination.is_this()),
+            InvalidArgument,
+            reason = "refused",
+            "a send from This to This is many to many"
+        );
+        ensure!(
+            assets.get(&asset(network, &send.asset)).is_some(),
+            NotFound,
+            reason = "not_configured",
+            "asset is not configured"
+        );
         Ok(())
     }
 
@@ -187,16 +192,17 @@ impl Action<Sent> for Send {
         &'a self,
         send: &'a SendInput,
         on: &'a mut Context<'_>,
-    ) -> Future<'a, anyhow::Result<Vec<Sent>>> {
+    ) -> Future<'a, error::Result<Vec<Sent>>> {
         Box::pin(async move {
             let Some(sources) = on.wallets(&send.source).await? else {
-                bail!("a source is not fully indexed");
+                bail!(FailedPrecondition, "a source is not fully indexed");
             };
             let Some(destinations) = on.wallets(&send.destination).await? else {
-                bail!("a destination is not fully indexed");
+                bail!(FailedPrecondition, "a destination is not fully indexed");
             };
             ensure!(
                 sources.len() <= 1 || destinations.len() <= 1,
+                FailedPrecondition,
                 "a send has many sources and many destinations"
             );
             let per_source = match (sources.len(), destinations.len()) {
@@ -223,7 +229,12 @@ impl Action<Sent> for Send {
                 } else {
                     (&other, one)
                 };
-                ensure!(from.keyed, "source {} is not keyed here", from.address);
+                ensure!(
+                    from.keyed,
+                    FailedPrecondition,
+                    "source {} is not keyed here",
+                    from.address
+                );
                 let (from, to) = (from.address.clone(), to.address.clone());
                 let asset = send.asset.clone();
                 sent.push(Sent {
@@ -298,7 +309,7 @@ fn index(network: &Network, address: &str, asset: &str, confirmed: u64, pending:
     one
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> error::Result<()> {
     let network = Network::new(Chain::new("ethereum"), "sepolia");
     let ether = AssetInfo::token(Asset::native(network.clone()), 18);
     let assets: Assets = [ether, AssetInfo::token(asset(&network, TOKEN), 6)]
@@ -342,7 +353,8 @@ fn main() -> anyhow::Result<()> {
     let gas = "ethereum.sepolia.0x9a5.native";
     let mut triggers = Vec::new();
     for (id, stored) in template(gas) {
-        let trigger: Definition = serde_json::from_value(stored)?;
+        let trigger: Definition =
+            serde_json::from_value(stored).wrap(error::Kind::InvalidArgument)?;
         trigger.validate(&actions, &network, &assets)?;
         triggers.push(Enabled {
             id: id.to_owned(),

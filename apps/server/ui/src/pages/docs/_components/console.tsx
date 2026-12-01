@@ -99,7 +99,7 @@ export function Console({ document, endpoint, secured, onNotify }: Props) {
     exchange(endpoint.method, path, body)
       .then(setAnswer)
       .catch((error: unknown) => {
-        onNotify(ApiError.from(error).message, true);
+        onNotify(ApiError.wrap(error).message, true);
       })
       .finally(() => setBusy(false));
   };

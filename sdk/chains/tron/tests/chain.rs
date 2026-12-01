@@ -305,7 +305,7 @@ fn a_block_without_its_infos_waits_near_the_tip_and_is_not_served_below() {
     ]);
     let error = block_on(chain.blocks(HEIGHT, HEIGHT)).unwrap_err();
     assert_eq!(
-        NotServed::find(&error),
+        error.find::<NotServed>().copied(),
         Some(NotServed { position: HEIGHT })
     );
     script.push([

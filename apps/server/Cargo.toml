@@ -14,7 +14,6 @@ path = "src/main.rs"
 solana-node = []
 
 [dependencies]
-anyhow.workspace = true
 # Session JWTs (`models::session`); passwords, TOTP and mnemonics are `crypto`'s.
 jsonwebtoken.workspace = true
 # The scopes a user, key or session holds, and each endpoint's check.
@@ -23,6 +22,7 @@ clap = { workspace = true, features = ["env"] }
 axum = "0.8"
 base = { path = "../../sdk/base" }
 crypto = { path = "../../packages/crypto" }
+error = { path = "../../packages/error", features = ["axum", "diesel", "utoipa"] }
 chain-bitcoin = { path = "../../sdk/chains/bitcoin" }
 chain-bnb = { path = "../../sdk/chains/bnb" }
 chain-ethereum = { path = "../../sdk/chains/ethereum" }

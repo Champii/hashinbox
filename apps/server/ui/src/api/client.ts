@@ -1,26 +1,36 @@
-// The API: one HashinboxClient (@hashinbox/client) for the whole app. Pages
+// The API: one HttpClient (@hashinbox/client) for the whole app. Pages
 // call its generated operations (`walletGet(api, { id })`) and take their
 // types from its models; it sends the session `useSession` holds.
-import { HashinboxClient } from '@hashinbox/client';
+import { HttpClient, renew, session, SessionStore, totp } from '@hashinbox/client';
 import { settings } from '@/settings';
 import { useSession } from '@/store/session';
+import { askTotp } from '@/store/totp';
 
 export { ApiError, Reason } from '@hashinbox/client';
 
 const kept = useSession.getState().session;
 
-export const api = new HashinboxClient(settings.apiBase, {
+/** The session `api` sends: the store's. */
+const store = new SessionStore({
   ...(kept && { session: kept }),
-  onSession: (session) => useSession.getState().setSession(session),
-  // A 401 for a session sent (not a wrong password or code): it is gone.
-  onUnauthorized: () => useSession.getState().logout(true),
-  // The server decides; a missing scope is its 403, shown as it words it.
-  checkScopes: false,
+  // A renewed one (`X-Session`) is kept; one `session` dropped (a 401 for it)
+  // while this tab still held it is gone.
+  onSession: (session) => {
+    const state = useSession.getState();
+    if (session && state.session !== session) state.setSession(session);
+    if (!session && state.session) state.logout(true);
+  },
+  totp: (_sent, error) => askTotp(error),
 });
+
+export const api = new HttpClient(settings.apiBase)
+  .use(totp(store))
+  .use(session(store))
+  .use(renew(store));
 
 // The store's session is the one sent: a login or a logout there reaches here.
 useSession.subscribe(({ session }) => {
-  if (api.session !== session) api.session = session;
+  if (store.session !== session) store.session = session;
 });
 
 /** A key's id as its routes take it: without `hip/`. */
@@ -60,7 +70,7 @@ export interface Exchange {
 export async function exchange(method: string, path: string, body?: string): Promise<Exchange> {
   const headers = new Headers({ Accept: 'application/json' });
   if (body !== undefined) headers.set('Content-Type', 'application/json');
-  if (api.session) headers.set('Authorization', `Bearer ${api.session.token}`);
+  if (store.session) headers.set('Authorization', `Bearer ${store.session.token}`);
   const started = performance.now();
   const response = await fetch(`${baseUrl}${path}`, {
     method: method.toUpperCase(),

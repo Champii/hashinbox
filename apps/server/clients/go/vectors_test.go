@@ -2,6 +2,8 @@ package hashinbox
 
 import (
 	"encoding/json"
+	"io"
+	"net/http"
 	"os"
 	"reflect"
 	"strings"
@@ -187,9 +189,6 @@ func TestSecretSignsTheServersBytes(t *testing.T) {
 			t.Errorf("parsed %q: %+v", c.Token, parsed)
 		}
 	}
-	if _, err := secret.Issue(WithTTL(MaxTTL + time.Second)); err == nil {
-		t.Error("a session over 24 h signed")
-	}
 	if secret.String() != v.ID {
 		t.Error("a secret prints more than its id")
 	}
@@ -248,5 +247,31 @@ func TestFillEscapesInOnePass(t *testing.T) {
 	}
 	if got := Fill("a[{missing}]:read", nil); got != "a[{missing}]:read" {
 		t.Error(got)
+	}
+}
+
+// TestErrorVectors reads each answer of ../_golden/error.json as an error.
+func TestErrorVectors(t *testing.T) {
+	var v struct {
+		Answers []struct {
+			Status int
+			Body   string
+			Error  any
+		}
+	}
+	read(t, "error.json", &v)
+	for _, c := range v.Answers {
+		e := ErrorFromResponse(&http.Response{StatusCode: c.Status, Body: io.NopCloser(strings.NewReader(c.Body))})
+		var reason *string
+		if e.Reason != "" {
+			reason = &e.Reason
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"status": e.Status, "kind": e.Kind, "message": e.Message, "reason": reason, "details": e.Details,
+		})
+		var got any
+		if err := json.Unmarshal(raw, &got); err != nil || !reflect.DeepEqual(got, c.Error) {
+			t.Errorf("%s: got %s", c.Body, raw)
+		}
 	}
 }

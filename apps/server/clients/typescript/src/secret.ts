@@ -4,16 +4,13 @@
 import { packEntries, Scopes, type Packed } from "./scope";
 import { Session } from "./session";
 
-/** The longest a session lasts: 24 hours, in seconds. */
-export const MAX_TTL = 24 * 60 * 60;
-
 /** What `Secret.issue` signs. */
 export interface Issue {
   /** What it may do: covered by the key's, or the server refuses it. */
   scopes: Scopes | Packed | string;
   /** Who it is for (a customer): logged, grants nothing. */
   subject?: string;
-  /** Seconds it lasts, at most `MAX_TTL`; 600 by default. */
+  /** Seconds it lasts; 600 by default. */
   ttl?: number;
   /** `iat`, Unix seconds; the clock's by default. */
   issuedAt?: number;
@@ -54,8 +51,7 @@ export class Secret {
     ttl = 600,
     issuedAt = Math.floor(Date.now() / 1000),
   }: Issue): Promise<Session> {
-    if (!(ttl > 0 && ttl <= MAX_TTL))
-      throw new RangeError(`ttl is 1 to ${MAX_TTL} seconds`);
+    if (!(ttl > 0)) throw new RangeError("ttl is 1 second at least");
     const held = scopes instanceof Scopes ? scopes : Scopes.parse(scopes);
     const header = `{"typ":"JWT","alg":"HS256","kid":${JSON.stringify(this.id)}}`;
     const packed = packEntries(held)

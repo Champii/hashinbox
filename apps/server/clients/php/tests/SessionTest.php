@@ -81,9 +81,9 @@ final class SessionTest extends TestCase
         self::assertStringNotContainsString($value, print_r(self::secret(), true));
     }
 
-    public function testATtlPastADayIsRefused(): void
+    public function testATtlUnderASecondIsRefused(): void
     {
         $this->expectException(InvalidArgumentException::class);
-        self::secret()->issue(ttl: Secret::MAX_TTL + 1);
+        self::secret()->issue(ttl: 0);
     }
 }

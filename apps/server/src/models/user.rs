@@ -6,12 +6,14 @@ use diesel::prelude::*;
 use scope::Scopes;
 use serde::Serialize;
 
+use error::{Error, ensure};
+
 use super::{
     Session, UserKey,
     json::{PackedScopes, serialize_is_some, serialize_packed},
     schema::users,
 };
-use crate::{auth, error::Error};
+use crate::auth;
 
 /// The fewest characters a password has.
 const MIN_PASSWORD: usize = 8;
@@ -23,11 +25,27 @@ const MIN_PASSWORD: usize = 8;
 ///
 /// [`Error::invalid_argument`] when it is shorter.
 pub(crate) fn check_password(password: &str) -> Result<(), Error> {
-    if password.chars().count() < MIN_PASSWORD {
-        return Err(Error::invalid_argument(format!(
-            "a password needs {MIN_PASSWORD} characters at least"
-        )));
-    }
+    ensure!(
+        password.chars().count() >= MIN_PASSWORD,
+        InvalidArgument,
+        field = "password",
+        "a password needs {MIN_PASSWORD} characters at least"
+    );
+    Ok(())
+}
+
+/// Checks `name` (a user's or a key's, trimmed): 1 to 128 characters.
+///
+/// # Errors
+///
+/// [`Error::invalid_argument`] naming the field `name`.
+pub(crate) fn check_name(name: &str) -> Result<(), Error> {
+    ensure!(
+        (1..=128).contains(&name.chars().count()),
+        InvalidArgument,
+        field = "name",
+        "must be 1 to 128 characters"
+    );
     Ok(())
 }
 
@@ -80,7 +98,7 @@ impl User {
         password_hash: Option<String>,
         scopes: Scopes,
         now: i64,
-    ) -> anyhow::Result<Self> {
+    ) -> error::Result<Self> {
         Ok(Self {
             id: uuid::Uuid::now_v7().to_string(),
             email,

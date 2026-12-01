@@ -20,6 +20,7 @@ type seen struct {
 	mu       sync.Mutex
 	requests []string // "METHOD escaped-path?query body"
 	bearers  []string
+	totps    []string
 }
 
 func (s *seen) add(r *http.Request) {
@@ -35,6 +36,7 @@ func (s *seen) add(r *http.Request) {
 	}
 	s.requests = append(s.requests, line)
 	s.bearers = append(s.bearers, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	s.totps = append(s.totps, r.Header.Get(HeaderTOTP))
 }
 
 // serve is a test server answering with handle, recording each request.
@@ -69,8 +71,7 @@ func TestDoFillsThePathQueryBodyAndBearer(t *testing.T) {
 			answer(w, 201, `{"asset":"native"}`)
 		}
 	})
-	session := Session{Token: "jwt", Scopes: MustScopes("com.hashinbox.wallets[a%20b/c]", "com.hashinbox.wallets:read")}
-	client := NewClient(server.URL+"/", WithSession(session))
+	client := NewClient(server.URL + "/").Use(Token("jwt"))
 	ctx := context.Background()
 
 	start := int64(7)
@@ -107,180 +108,21 @@ func TestDoFillsThePathQueryBodyAndBearer(t *testing.T) {
 func TestDoMapsTheErrorBody(t *testing.T) {
 	server, _ := serve(t, func(w http.ResponseWriter, r *http.Request, n int) {
 		if n == 1 {
-			answer(w, 403, `{"kind":"permission_denied","message":"no","reason":"missing_scope","metadata":{"scope":"com.hashinbox.wallets:read"}}`)
+			answer(w, 403, `{"kind":"permission_denied","message":"no","reason":"missing_scope","details":{"metadata":{"scope":"com.hashinbox.wallets:read"}}}`)
 			return
 		}
 		answer(w, 503, `{"status":"down"}`)
 	})
-	client := NewClient(server.URL, WithoutScopeCheck())
+	client := NewClient(server.URL)
 	_, err := WalletsList(context.Background(), client, WalletsListRequest{})
 	var api *APIError
 	if !errors.As(err, &api) || api.Status != 403 || api.Kind != KindPermissionDenied || api.Message != "no" ||
-		api.Metadata["scope"] != "com.hashinbox.wallets:read" || APIErrorFrom(err).Reason != ReasonMissingScope {
+		api.Details.Metadata["scope"] != "com.hashinbox.wallets:read" || WrapError(err, KindUnknown).Reason != ReasonMissingScope {
 		t.Fatalf("%#v", err)
 	}
 	_, err = WalletsList(context.Background(), client, WalletsListRequest{})
-	if !errors.As(err, &api) || api.Status != 503 || api.Kind != KindUnavailable || api.Metadata["response"] != `{"status":"down"}` {
+	if !errors.As(err, &api) || api.Status != 503 || api.Kind != KindUnavailable || api.Details.Metadata["response"] != `{"status":"down"}` {
 		t.Fatalf("%#v", err)
-	}
-}
-
-func TestDoRefusesAMissingScopeLocally(t *testing.T) {
-	server, seen := serve(t, func(w http.ResponseWriter, r *http.Request, n int) {
-		answer(w, 200, `{}`)
-	})
-	session := Session{Token: "jwt", Scopes: MustScopes("com.hashinbox.wallets[x]:read")}
-	client := NewClient(server.URL, WithSession(session))
-	_, err := WalletGet(context.Background(), client, WalletGetRequest{ID: "y"})
-	var api *APIError
-	if !errors.As(err, &api) || api.Status != 403 || api.Kind != KindPermissionDenied ||
-		api.Reason != ReasonMissingScope || api.Message != "wallet_get needs scope com.hashinbox.wallets[y]:read" ||
-		api.Metadata["scope"] != "com.hashinbox.wallets[y]:read" || api.Metadata["operation"] != "wallet_get" ||
-		APIErrorFrom(err).Reason != ReasonMissingScope {
-		t.Fatalf("%#v", err)
-	}
-	if _, err := WalletGet(context.Background(), client, WalletGetRequest{ID: "x"}); err != nil {
-		t.Fatal(err)
-	}
-	if len(seen.requests) != 1 {
-		t.Errorf("sent %q", seen.requests)
-	}
-}
-
-// testSecret is the vectors' key.
-func testSecret(t *testing.T) Secret {
-	t.Helper()
-	var v sessionVectors
-	read(t, "session.json", &v)
-	secret, err := ParseSecret(v.ID, v.Secret)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return secret
-}
-
-// keyServer answers GET /v1/session with the key's scopes, and each other
-// call with call's answer.
-func keyServer(t *testing.T, call func(w http.ResponseWriter, n int)) (*httptest.Server, *seen) {
-	calls := 0
-	return serve(t, func(w http.ResponseWriter, r *http.Request, n int) {
-		if r.URL.Path == "/v1/session" {
-			answer(w, 200, `{"kind":"key","key":{"id":"hip/x","scopes":{"com.hashinbox":["wallets"]}},"scopes":{}}`)
-			return
-		}
-		calls++
-		call(w, calls)
-	})
-}
-
-func TestWithSecretSignsItsOwnSessions(t *testing.T) {
-	secret := testSecret(t)
-	at(t, 1_700_000_000)
-	server, seen := keyServer(t, func(w http.ResponseWriter, n int) {
-		answer(w, 200, `{"wallets":[],"next_cursor":null}`)
-	})
-	client := NewClient(server.URL, WithSecret(secret))
-	ctx := context.Background()
-	for range 2 {
-		if _, err := WalletsList(ctx, client, WalletsListRequest{}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	at(t, 1_700_000_000+int64((defaultTTL-renewBefore)/time.Second))
-	if _, err := WalletsList(ctx, client, WalletsListRequest{}); err != nil {
-		t.Fatal(err)
-	}
-	want := "[GET /v1/session GET /v1/wallets GET /v1/wallets GET /v1/wallets]"
-	if fmt.Sprint(seen.requests) != want {
-		t.Errorf("sent %q", seen.requests)
-	}
-	probe, err := ParseSession(seen.bearers[0])
-	if err != nil || len(probe.Scopes) != 0 {
-		t.Fatal("the probe holds scopes", probe, err)
-	}
-	first, err := ParseSession(seen.bearers[1])
-	if err != nil || first.Scopes.String() != "com.hashinbox.jobs com.hashinbox.wallets" || first.ExpiresAt.Sub(first.IssuedAt) != defaultTTL {
-		t.Fatal(first, err)
-	}
-	if seen.bearers[2] != seen.bearers[1] || seen.bearers[3] == seen.bearers[1] {
-		t.Error("not cached, or not renewed near expiry")
-	}
-	for _, bearer := range seen.bearers {
-		if strings.Contains(bearer, "his/") || strings.Count(bearer, ".") != 2 {
-			t.Errorf("bearer %q is not a JWT", bearer)
-		}
-	}
-}
-
-func TestWithSecretRenewsOnceAfterSessionExpired(t *testing.T) {
-	secret := testSecret(t)
-	expired := `{"kind":"unauthenticated","message":"expired","reason":"session_expired"}`
-	server, seen := keyServer(t, func(w http.ResponseWriter, n int) {
-		if n == 1 || n >= 3 {
-			answer(w, 401, expired)
-			return
-		}
-		answer(w, 200, `{"wallets":[],"next_cursor":null}`)
-	})
-	client := NewClient(server.URL, WithSecret(secret), WithSecretScopes(MustScopes("com.hashinbox.wallets:read")))
-	ctx := context.Background()
-	if _, err := WalletsList(ctx, client, WalletsListRequest{}); err != nil {
-		t.Fatal("not retried:", err)
-	}
-	if _, err := WalletsList(ctx, client, WalletsListRequest{}); APIErrorFrom(err).Reason != ReasonSessionExpired {
-		t.Fatal("retried more than once, or hid the error:", err)
-	}
-	want := "[GET /v1/wallets GET /v1/wallets GET /v1/wallets GET /v1/wallets]"
-	if fmt.Sprint(seen.requests) != want {
-		t.Errorf("sent %q", seen.requests)
-	}
-}
-
-func TestLoginSurfacesItsReasonsAndKeepsTheSession(t *testing.T) {
-	var v sessionVectors
-	read(t, "session.json", &v)
-	server, seen := serve(t, func(w http.ResponseWriter, r *http.Request, n int) {
-		switch n {
-		case 1:
-			answer(w, 401, `{"kind":"unauthenticated","message":"code","reason":"totp_required"}`)
-		case 2:
-			answer(w, 401, `{"kind":"unauthenticated","message":"wrong","reason":"wrong_credentials"}`)
-		case 3:
-			body, _ := json.Marshal(map[string]any{"token": v.User.Token, "expires_at": v.User.Exp, "scopes": map[string]any{}})
-			answer(w, 201, string(body))
-		default:
-			w.WriteHeader(204)
-		}
-	})
-	client := NewClient(server.URL)
-	ctx := context.Background()
-	login := LoginRequest{Email: "a@b.c", Password: "pw"}
-	if _, err := client.Login(ctx, login); APIErrorFrom(err).Reason != ReasonTOTPRequired {
-		t.Fatal(err)
-	}
-	login.TOTP = "123456"
-	if _, err := client.Login(ctx, login); APIErrorFrom(err).Reason != ReasonWrongCredentials {
-		t.Fatal(err)
-	}
-	session, err := client.Login(ctx, login)
-	if err != nil || session.Issuer != v.User.Iss {
-		t.Fatal(session, err)
-	}
-	if current, ok := client.Session(); !ok || current.Token != v.User.Token {
-		t.Fatal("not kept")
-	}
-	if err := client.Logout(ctx, true); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := client.Session(); ok {
-		t.Fatal("kept after logout")
-	}
-	if seen.bearers[2] != "" || seen.bearers[3] != v.User.Token {
-		t.Errorf("bearers %q", seen.bearers)
-	}
-	if !strings.HasPrefix(seen.requests[2], `POST /v1/session {"email":"a@b.c","password":"pw","totp":"123456"}`) ||
-		seen.requests[3] != "DELETE /v1/session?all=true" {
-		t.Errorf("sent %q", seen.requests)
 	}
 }
 
@@ -294,8 +136,7 @@ func TestStreamReadsEventsUntilCancelled(t *testing.T) {
 		case <-time.After(10 * time.Second):
 		}
 	})
-	session := Session{Token: "jwt", Scopes: MustScopes("com.hashinbox.logs:read")}
-	client := NewClient(server.URL, WithSession(session))
+	client := NewClient(server.URL).Use(Token("jwt"))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	stream, err := LogsStream(ctx, client, LogsStreamRequest{})
@@ -336,14 +177,13 @@ func windows(t *testing.T, answers ...string) (*HTTPClient, *[]string, *sync.Mut
 		switch body := answers[n-1]; body {
 		case "503", "401":
 			status := map[string]int{"503": 503, "401": 401}[body]
-			answer(w, status, `{"kind":"unavailable","message":"no","metadata":{}}`)
+			answer(w, status, `{"kind":"unavailable","message":"no","details":{}}`)
 		default:
 			w.Header().Set("Content-Type", "text/event-stream")
 			io.WriteString(w, body)
 		}
 	})
-	session := Session{Token: "jwt", Scopes: MustScopes("com.hashinbox.logs:read")}
-	client := NewClient(server.URL, WithSession(session), WithStreamBackoff(time.Millisecond, 4*time.Millisecond))
+	client := NewClient(server.URL, WithStreamBackoff(time.Millisecond, 4*time.Millisecond)).Use(Token("jwt"))
 	return client, &ids, &mu
 }
 
@@ -441,54 +281,310 @@ func TestStreamBacksOffOnErrorsAndEndsOnARefusal(t *testing.T) {
 	}
 }
 
-func TestAPIErrorFrom(t *testing.T) {
+func TestWrapError(t *testing.T) {
 	api := &APIError{Status: 401, Kind: KindUnauthenticated, Reason: ReasonTOTPRequired}
-	if APIErrorFrom(api) != api || APIErrorFrom(fmt.Errorf("login: %w", api)) != api {
+	if WrapError(api, KindUnknown) != api || WrapError(fmt.Errorf("login: %w", api), KindUnknown) != api {
 		t.Fatal("not as is")
 	}
-	if APIErrorFrom(api).Reason != ReasonTOTPRequired {
-		t.Fatal(api)
-	}
 	transport := &url.Error{Op: "Get", URL: "http://x", Err: errors.New("refused")}
-	if got := APIErrorFrom(transport); got.Status != 0 || got.Kind != KindUnavailable || got.Reason != "" ||
+	if got := WrapError(transport, KindUnknown); got.Status != 0 || got.Kind != KindUnknown || got.Reason != "" ||
 		got.Message != transport.Error() || !errors.Is(got, transport) {
 		t.Fatalf("%#v", got)
 	}
-	if got := APIErrorFrom(context.DeadlineExceeded); got.Kind != KindUnavailable {
+	if got := WrapError(transport, KindUnavailable); got.Kind != KindUnavailable {
 		t.Fatalf("%#v", got)
 	}
-	plain := errors.New("boom")
-	if got := APIErrorFrom(plain); got.Kind != KindUnavailable || got.Message != "boom" || errors.Unwrap(got) != plain {
+	if WrapError(nil, KindUnknown) != nil {
+		t.Fatal("nil wrapped")
+	}
+}
+
+func TestATimeoutACancelANetworkErrorEachItsKind(t *testing.T) {
+	server, _ := serve(t, func(w http.ResponseWriter, r *http.Request, n int) {
+		<-r.Context().Done()
+	})
+	_, err := VersionGet(context.Background(), NewClient(server.URL, WithTimeout(10*time.Millisecond)), VersionGetRequest{})
+	if got := WrapError(err, KindUnknown); got.Kind != KindDeadlineExceeded {
 		t.Fatalf("%#v", got)
 	}
-	if got := APIErrorFrom("odd"); got.Status != 0 || got.Kind != KindUnavailable || got.Message != "odd" || got.Cause != nil {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = VersionGet(cancelled, NewClient(server.URL), VersionGetRequest{})
+	if got := WrapError(err, KindUnknown); got.Kind != KindCancelled {
 		t.Fatalf("%#v", got)
 	}
-	if got := APIErrorFrom(nil); got == nil || got.Kind != KindUnavailable || got.Cause != nil {
+	_, err = VersionGet(context.Background(), NewClient("http://127.0.0.1:1"), VersionGetRequest{})
+	if got := WrapError(err, KindUnknown); got.Kind != KindUnavailable || got.Status != 0 {
 		t.Fatalf("%#v", got)
 	}
 }
 
-func TestAPIErrorFromAnAnswerReadsOnlyAnErrorBody(t *testing.T) {
-	unparsed := func(status int, raw, response string) {
-		t.Helper()
-		got := APIErrorFrom(httpAnswer{status, []byte(raw)})
-		want := fmt.Sprintf("could not parse the response (HTTP %d)", status)
-		if got.Status != status || got.Kind != KindUnavailable || got.Reason != "" || got.Message != want ||
-			len(got.Metadata) != 1 || got.Metadata["response"] != response {
-			t.Fatalf("%s: %#v", raw, got)
+// userSession is the vectors' user session.
+func userSession(t *testing.T) Session {
+	t.Helper()
+	var v sessionVectors
+	read(t, "session.json", &v)
+	session, err := ParseSession(v.User.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return session
+}
+
+// unauthenticated is a 401 of reason.
+func unauthenticated(reason string) string {
+	return `{"kind":"unauthenticated","message":"` + reason + `","reason":"` + reason + `"}`
+}
+
+// answers is a test server answering call n (1-based) with handles[n-1].
+func answers(t *testing.T, handles ...func(w http.ResponseWriter)) (*httptest.Server, *seen) {
+	t.Helper()
+	return serve(t, func(w http.ResponseWriter, r *http.Request, n int) {
+		if n > len(handles) {
+			t.Errorf("unexpected call %d %s", n, r.URL)
+			w.WriteHeader(500)
+			return
+		}
+		handles[n-1](w)
+	})
+}
+
+// status answers status with body.
+func status(code int, body string) func(w http.ResponseWriter) {
+	return func(w http.ResponseWriter) { answer(w, code, body) }
+}
+
+// empty answers 204.
+func empty(w http.ResponseWriter) {
+	w.WriteHeader(204)
+}
+
+// sessions is a client with store's middleware: TOTP, SessionAuth, Renew.
+func sessions(url string, store *SessionStore) *HTTPClient {
+	return NewClient(url).Use(TOTP(store), SessionAuth(store), Renew(store))
+}
+
+func TestAny401ForTheSessionSentDropsIt(t *testing.T) {
+	user := userSession(t)
+	server, seen := answers(t,
+		status(404, `{"kind":"not_found","message":"no such wallet"}`),
+		status(401, unauthenticated(ReasonWrongCredentials)),
+		status(401, unauthenticated(ReasonSessionExpired)),
+	)
+	store := &SessionStore{}
+	store.SetSession(&user)
+	var changes []*Session
+	store.OnSession = func(session *Session) { changes = append(changes, session) }
+	client := sessions(server.URL, store)
+	ctx := context.Background()
+	_, err := WalletGet(ctx, client, WalletGetRequest{ID: "a.b.c"})
+	var api *APIError
+	if !errors.As(err, &api) || api.Status != 404 || api.Kind != KindNotFound || api.Message != "no such wallet" {
+		t.Fatalf("%#v", err)
+	}
+	if _, ok := store.Session(); !ok {
+		t.Fatal("dropped on a 404")
+	}
+	if _, err := WalletGet(ctx, client, WalletGetRequest{ID: "a.b.c"}); WrapError(err, KindUnknown).Reason != ReasonWrongCredentials {
+		t.Fatal(err)
+	}
+	if _, ok := store.Session(); ok {
+		t.Fatal("kept after a 401")
+	}
+	if _, err := WalletGet(ctx, client, WalletGetRequest{ID: "a.b.c"}); WrapError(err, KindUnknown).Reason != ReasonSessionExpired {
+		t.Fatal(err)
+	}
+	if seen.bearers[2] != "" || len(changes) != 1 || changes[0] != nil {
+		t.Fatal(seen.bearers, changes)
+	}
+}
+
+func TestLoginSendsNoBearerAndKeepsTheSession(t *testing.T) {
+	user := userSession(t)
+	issued := `{"token":"` + user.Token + `","expires_at":1,"scopes":{}}`
+	server, seen := answers(t, status(401, unauthenticated(ReasonTOTPRequired)), status(200, issued), empty)
+	store := &SessionStore{}
+	store.SetSession(&user)
+	client := sessions(server.URL, store)
+	ctx := context.Background()
+	email, password := "a@b", "p"
+	login := SessionCreateRequest{CreateSessionRequest{Email: &email, Password: &password}}
+	if _, err := SessionCreate(ctx, client, login); WrapError(err, KindUnknown).Reason != ReasonTOTPRequired {
+		t.Fatal(err)
+	}
+	if _, ok := store.Session(); !ok {
+		t.Fatal("a login's 401 dropped the session")
+	}
+	created, err := SessionCreate(ctx, client, login)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := ParseSession(created.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.SetSession(&session)
+	all := true
+	if _, err := SessionDelete(ctx, client, SessionDeleteRequest{All: &all}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		`POST /v1/session {"email":"a@b","password":"p"}`,
+		`POST /v1/session {"email":"a@b","password":"p"}`,
+		`DELETE /v1/session?all=true`,
+	}
+	if fmt.Sprint(seen.requests) != fmt.Sprint(want) || seen.bearers[0] != "" || seen.bearers[1] != "" ||
+		seen.bearers[2] != user.Token {
+		t.Fatal(seen.requests, seen.bearers)
+	}
+}
+
+func TestAnAnswersXSessionBecomesTheStoresSession(t *testing.T) {
+	var v sessionVectors
+	read(t, "session.json", &v)
+	renewed := v.Sessions[0].Token
+	user := userSession(t)
+	server, seen := answers(t,
+		func(w http.ResponseWriter) {
+			w.Header().Set(HeaderSession, renewed)
+			answer(w, 200, `{}`)
+		},
+		status(200, `{}`),
+	)
+	store := &SessionStore{}
+	store.SetSession(&user)
+	var changes []string
+	store.OnSession = func(session *Session) { changes = append(changes, session.Token) }
+	client := sessions(server.URL, store)
+	for range 2 {
+		if _, err := WalletGet(context.Background(), client, WalletGetRequest{ID: "a.b.c"}); err != nil {
+			t.Fatal(err)
 		}
 	}
-	html := "<html>" + strings.Repeat("x", 2000) + "</html>"
-	unparsed(502, html, html[:1024])
-	unparsed(503, "", "")
-	for _, raw := range []string{`{"status":"down"}`, `{"kind":"nope","message":"x"}`, `{"kind":"internal"}`} {
-		unparsed(503, raw, raw)
+	if current, _ := store.Session(); current.Token != renewed || fmt.Sprint(changes) != fmt.Sprint([]string{renewed}) ||
+		seen.bearers[1] != renewed {
+		t.Fatal(current.Token, changes, seen.bearers)
 	}
-	raw := `{"kind":"unauthenticated","message":"code","reason":"totp_required","metadata":{"a":"b"}}`
-	got := APIErrorFrom(httpAnswer{401, []byte(raw)})
-	if got.Status != 401 || got.Kind != KindUnauthenticated || got.Message != "code" || got.Reason != ReasonTOTPRequired ||
-		got.Metadata["a"] != "b" {
-		t.Fatalf("%#v", got)
+}
+
+func TestTOTPRequiredAsksTheStoreAndRetriesAWrongCodeAsksAgain(t *testing.T) {
+	user := userSession(t)
+	server, seen := answers(t,
+		status(401, unauthenticated(ReasonTOTPRequired)),
+		status(401, unauthenticated(ReasonWrongCredentials)),
+		empty,
+	)
+	var asked []string
+	codes := []string{"111111", "222222"}
+	store := &SessionStore{TOTP: func(_ context.Context, _ *Sent, err *APIError) (string, bool) {
+		asked = append(asked, err.Reason)
+		code := codes[0]
+		codes = codes[1:]
+		return code, true
+	}}
+	store.SetSession(&user)
+	if _, err := TwoFactorStop(context.Background(), sessions(server.URL, store), TwoFactorStopRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(asked) != fmt.Sprint([]string{ReasonTOTPRequired, ReasonWrongCredentials}) {
+		t.Fatal(asked)
+	}
+	if fmt.Sprint(seen.totps) != fmt.Sprint([]string{"", "111111", "222222"}) ||
+		fmt.Sprint(seen.bearers) != fmt.Sprint([]string{user.Token, user.Token, user.Token}) {
+		t.Fatal(seen.totps, seen.bearers)
+	}
+	if current, ok := store.Session(); !ok || current.Token != user.Token {
+		t.Fatal("the session was dropped")
+	}
+}
+
+func TestACancelledCodeReturnsThe401AndKeepsTheSession(t *testing.T) {
+	user := userSession(t)
+	server, seen := answers(t,
+		status(401, unauthenticated(ReasonTOTPRequired)),
+		status(401, unauthenticated(ReasonWrongCredentials)),
+	)
+	asked := 0
+	store := &SessionStore{TOTP: func(context.Context, *Sent, *APIError) (string, bool) {
+		asked++
+		return "111111", asked == 1
+	}}
+	store.SetSession(&user)
+	_, err := TwoFactorStop(context.Background(), sessions(server.URL, store), TwoFactorStopRequest{})
+	if got := WrapError(err, KindUnknown); got.Status != 401 || got.Reason != ReasonWrongCredentials {
+		t.Fatalf("%#v", err)
+	}
+	if len(seen.requests) != 2 {
+		t.Fatal(seen.requests)
+	}
+	if _, ok := store.Session(); !ok {
+		t.Fatal("the session was dropped")
+	}
+}
+
+func TestALoginsTOTPRequiredAsksTooItsWrongPasswordJustReturns(t *testing.T) {
+	user := userSession(t)
+	issued := `{"token":"` + user.Token + `","expires_at":1,"scopes":{}}`
+	server, seen := answers(t,
+		status(401, unauthenticated(ReasonTOTPRequired)),
+		status(200, issued),
+		status(401, unauthenticated(ReasonWrongCredentials)),
+	)
+	asked := 0
+	store := &SessionStore{TOTP: func(context.Context, *Sent, *APIError) (string, bool) {
+		asked++
+		return "123456", true
+	}}
+	client := sessions(server.URL, store)
+	email, password := "a@b", "p"
+	login := SessionCreateRequest{CreateSessionRequest{Email: &email, Password: &password}}
+	created, err := SessionCreate(context.Background(), client, login)
+	if err != nil || created.Token != user.Token {
+		t.Fatal(created, err)
+	}
+	if fmt.Sprint(seen.bearers[:2]) != "[ ]" || fmt.Sprint(seen.totps[:2]) != "[ 123456]" ||
+		seen.requests[1] != `POST /v1/session {"email":"a@b","password":"p"}` {
+		t.Fatal(seen.bearers, seen.totps, seen.requests)
+	}
+	if _, err := SessionCreate(context.Background(), client, login); WrapError(err, KindUnknown).Reason != ReasonWrongCredentials {
+		t.Fatal(err)
+	}
+	if asked != 1 {
+		t.Fatal("asked", asked)
+	}
+}
+
+func TestACallReturnsOnlyAfterEveryHookOfEveryAttempt(t *testing.T) {
+	server, seen := answers(t, status(200, `{"version":"1"}`), status(200, `{"version":"2"}`))
+	var done []string
+	client := NewClient(server.URL).Use(
+		Middleware{After: func(ctx context.Context, sent *Sent, _ *http.Response, retry Retry) (*http.Response, error) {
+			if sent.Header.Get("X-Again") != "" {
+				return nil, nil
+			}
+			sent.Header.Set("X-Again", "1")
+			again, err := retry(ctx, sent)
+			if err == nil {
+				again.Body.Close()
+			}
+			return nil, err
+		}},
+		Middleware{After: func(_ context.Context, _ *Sent, response *http.Response, _ Retry) (*http.Response, error) {
+			var got VersionGetResponse
+			if err := json.NewDecoder(response.Body).Decode(&got); err != nil {
+				return nil, err
+			}
+			response.Body = io.NopCloser(strings.NewReader(`{"version":"` + got.Version.Version + `"}`))
+			time.Sleep(5 * time.Millisecond)
+			done = append(done, got.Version.Version)
+			return nil, nil
+		}},
+	)
+	got, err := VersionGet(context.Background(), client, VersionGetRequest{})
+	if err != nil || got.Version.Version != "1" {
+		t.Fatal(got, err)
+	}
+	if len(seen.requests) != 2 || fmt.Sprint(done) != "[2 1]" {
+		t.Fatal(seen.requests, done)
 	}
 }

@@ -135,6 +135,10 @@ const FIELDS: &[(&str, &[&[&str]])] = &[
     ("auth.2fa.on", &[&["user"]]),
     ("auth.2fa.off", &[&["user"]]),
     ("auth.denied", &[&["scope"]]),
+    (
+        "api.error",
+        &[&["method", "path", "status", "kind", "reason", "error"]],
+    ),
     ("setting.changed", &[&["key", "value"]]),
 ];
 

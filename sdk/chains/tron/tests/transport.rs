@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use base::TransactionErrorKind;
 use chain_tron::{Client, REFUSAL, Rest, testing::fixtures::config};
-use rpc::{Batch, Call, Client as _, Endpoint, Error, ErrorKind, Request};
+use rpc::{Batch, Call, Client as _, Endpoint, Error, Request};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -211,7 +211,7 @@ async fn an_unknown_method_is_refused_locally() {
         Request::new("getblock", json!([1])),
     ] {
         let error = node.request(request).await.unwrap_err();
-        assert_eq!(error.kind(), Some(ErrorKind::InvalidRequest));
+        assert!(matches!(error, Error::InvalidRequest(_)));
         assert!(error.is_local());
     }
     let error = node

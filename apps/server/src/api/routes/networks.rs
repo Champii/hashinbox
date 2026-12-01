@@ -15,8 +15,8 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::models::{Caller, NetworkAsset, Session, network_asset::NetworkAssetKind};
 
-use crate::error::Error;
 use crate::{api::AppState, models::Network, usecase::networks};
+use error::Error;
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
     OpenApiRouter::new().routes(routes!(list, create))
@@ -185,9 +185,11 @@ async fn create(
 ) -> Result<(StatusCode, Json<NetworkResponse>), Error> {
     scope::require!(caller, "com.hashinbox.networks");
     let Json(request) = request?;
+    let network = Network::from(request);
+    network.validate()?;
     let (container, db, chains) = (&state.container, &state.db, &state.chains);
     let network = dsql::with_conn(db, async |c| {
-        networks::create(container, c, db, chains, request.into()).await
+        networks::create(container, c, db, chains, network).await
     })
     .await?;
     Ok((StatusCode::CREATED, Json((network, None).into())))

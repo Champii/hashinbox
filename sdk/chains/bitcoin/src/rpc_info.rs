@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use ::rpc::{Answer, Batch, RawJson, Request};
-use anyhow::Context as _;
 use base::NodeInfo;
+use error::Context as _;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -23,7 +23,7 @@ impl Info {
         &self,
         method: &str,
         params: Value,
-    ) -> anyhow::Result<T> {
+    ) -> error::Result<T> {
         let reply = self.transport.request(Request::new(method, params)).await;
         decode(method, reply)
     }
@@ -58,11 +58,11 @@ impl base::InfoClient for Info {
         Self { transport }
     }
 
-    fn tip(&self) -> base::Future<'_, anyhow::Result<u64>> {
+    fn tip(&self) -> base::Future<'_, error::Result<u64>> {
         Box::pin(self.call("getblockcount", json!([])))
     }
 
-    fn info(&self) -> base::Future<'_, anyhow::Result<NodeInfo>> {
+    fn info(&self) -> base::Future<'_, error::Result<NodeInfo>> {
         Box::pin(async move {
             let chain: Value = self.call("getblockchaininfo", json!([])).await?;
             let name = chain["chain"].as_str().unwrap_or_default();
@@ -80,7 +80,7 @@ impl base::InfoClient for Info {
 
 /// A call's result decoded as `T`, a call's or a batch entry's; a node error
 /// object is an error naming its code.
-pub(crate) fn decode<T, E>(method: &str, reply: Result<RawJson, E>) -> anyhow::Result<T>
+pub(crate) fn decode<T, E>(method: &str, reply: Result<RawJson, E>) -> error::Result<T>
 where
     T: DeserializeOwned,
     E: Into<::rpc::Error>,
@@ -88,9 +88,18 @@ where
     let raw = match reply.map_err(Into::into) {
         Ok(raw) => raw,
         Err(::rpc::Error::Remote(failure)) => {
-            anyhow::bail!("Bitcoin {method} failed with code {}", failure.code)
+            ::error::bail!(
+                ::error::Error::unavailable(format!(
+                    "Bitcoin {method} failed with code {}",
+                    failure.code
+                ))
+                .with_reason("remote")
+                .with("code", failure.code.to_string())
+            );
         }
-        Err(error) => return Err(anyhow::Error::new(error).context(format!("Bitcoin {method}"))),
+        Err(error) => {
+            ::error::bail!(::error::Error::from(error).context(format!("Bitcoin {method}")))
+        }
     };
     raw.deserialize()
         .with_context(|| format!("Bitcoin {method} result"))

@@ -12,9 +12,10 @@
 use std::{fmt, str::FromStr};
 
 use bigdecimal::{BigDecimal, Zero};
+use error::{Error, bail, ensure};
 use num_bigint::{BigInt, BigUint, Sign};
 
-use crate::{Decimal, Error};
+use crate::Decimal;
 
 /// The signed digit sections of one canonical base-10 literal.
 struct Digits<'a> {
@@ -32,9 +33,6 @@ impl<'a> Digits<'a> {
     /// non-ASCII digits, a bare or trailing point, or text longer than
     /// [`Decimal::MAX_LEN`] — is rejected.
     fn parse(text: &'a str) -> Result<Self, Error> {
-        if text.is_empty() || text.len() > Decimal::MAX_LEN || text.trim() != text {
-            return Err(Error::invalid());
-        }
         let (negative, unsigned) = match text.as_bytes().first() {
             Some(b'-') => (true, &text[1..]),
             Some(b'+') => (false, &text[1..]),
@@ -44,13 +42,18 @@ impl<'a> Digits<'a> {
         let mut sections = unsigned.split('.');
         let whole = sections.next().unwrap_or_default();
         let fraction = sections.next();
-        let malformed = sections.next().is_some()
+        let malformed = text.len() > Decimal::MAX_LEN
+            || text.trim() != text
+            || sections.next().is_some()
             || whole.is_empty()
             || !Self::is_digits(whole)
             || fraction.is_some_and(|digits| digits.is_empty() || !Self::is_digits(digits));
-        if malformed {
-            return Err(Error::invalid());
-        }
+        ensure!(
+            !malformed,
+            InvalidArgument,
+            reason = "invalid_decimal",
+            "decimal must use canonical base-10 notation"
+        );
 
         Ok(Self {
             negative,
@@ -65,9 +68,17 @@ impl<'a> Digits<'a> {
 
     /// The exact value these digits spell.
     fn decimal(&self) -> Result<Decimal, Error> {
-        let scale = i64::try_from(self.fraction.len()).map_err(|_| Error::invalid())?;
         let digits = format!("{}{}", self.whole, self.fraction);
-        let magnitude = BigUint::parse_bytes(digits.as_bytes(), 10).ok_or_else(Error::invalid)?;
+        let (Ok(scale), Some(magnitude)) = (
+            i64::try_from(self.fraction.len()),
+            BigUint::parse_bytes(digits.as_bytes(), 10),
+        ) else {
+            bail!(
+                InvalidArgument,
+                reason = "invalid_decimal",
+                "decimal must use canonical base-10 notation"
+            );
+        };
         let sign = if self.negative && !magnitude.is_zero() {
             Sign::Minus
         } else {

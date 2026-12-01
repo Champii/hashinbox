@@ -1,4 +1,5 @@
 {
+  "api.error": "{method} {path} failed with {status} {kind}: {error}",
   "app.bootstrap": "root user {email} created from the config, settings: {settings}",
   "app.db.created": "database {path} created",
   "app.start": "server {version} started on {bind}, {networks} networks",

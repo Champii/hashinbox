@@ -7,7 +7,7 @@ namespace Hashinbox;
 use RuntimeException;
 
 /**
- * Hand-written: how `Client` sends one request: `CurlTransport` by default, a
+ * Hand-written: how `HttpClient` sends one request: `CurlTransport` by default, a
  * fake in tests.
  *
  * @internal
@@ -20,7 +20,8 @@ interface Transport
      * `$stream`.
      *
      * @param array<string, string> $headers
-     * @throws RuntimeException the request could not be sent or answered
+     * @throws RuntimeException the request could not be sent or answered;
+     *     code `CURLE_OPERATION_TIMEDOUT` when it timed out
      */
     public function open(string $method, string $url, array $headers, ?string $body, float $timeout, bool $stream): Reply;
 }

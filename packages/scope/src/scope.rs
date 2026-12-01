@@ -3,6 +3,8 @@
 
 use std::{fmt, str::FromStr};
 
+use error::{bail, ensure};
+
 use crate::ParseError;
 
 /// One step of a scope's path: a resource, all of it (`wallets`), or only
@@ -45,12 +47,8 @@ impl Segment {
     ///
     /// When `name` is not a name or `id` is empty.
     pub fn new(name: &str, id: Option<String>) -> Result<Self, ParseError> {
-        if id.as_deref() == Some("") {
-            return Err(ParseError::Id(name.to_owned()));
-        }
-        if !is_name(name) {
-            return Err(ParseError::Name(name.to_owned()));
-        }
+        ensure!(id.as_deref() != Some(""), ParseError::Id(name.to_owned()));
+        ensure!(is_name(name), ParseError::Name(name.to_owned()));
         Ok(Self {
             name: name.to_owned(),
             id,
@@ -71,9 +69,7 @@ impl Scope {
     ///
     /// When `path` is empty.
     pub fn new(path: Vec<Segment>, read: bool) -> Result<Self, ParseError> {
-        if path.is_empty() {
-            return Err(ParseError::Empty);
-        }
+        ensure!(!path.is_empty(), ParseError::Empty);
         Ok(Self { path, read })
     }
 
@@ -227,17 +223,13 @@ impl FromStr for Scope {
                 _ => {}
             }
         }
-        if inside {
-            return Err(ParseError::Id(text.to_owned()));
-        }
+        ensure!(!inside, ParseError::Id(text.to_owned()));
         let read = match &text[end..] {
             "" => false,
             READ => true,
-            _ => return Err(ParseError::Level(text.to_owned())),
+            _ => bail!(ParseError::Level(text.to_owned())),
         };
-        if text.is_empty() {
-            return Err(ParseError::Empty);
-        }
+        ensure!(!text.is_empty(), ParseError::Empty);
         steps.push(&text[start..end]);
         let path = steps
             .into_iter()

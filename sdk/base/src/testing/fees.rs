@@ -56,13 +56,13 @@ impl Fees {
     }
 
     /// Keeps `spends` and prices them.
-    fn price(&self, spends: &Spends) -> anyhow::Result<Decimal> {
+    fn price(&self, spends: &Spends) -> error::Result<Decimal> {
         let Ok(mut asked) = self.asked.lock() else {
-            anyhow::bail!("a fee estimate panicked");
+            error::bail!(Internal, "a fee estimate panicked");
         };
         asked.push(spends.clone());
         if let Some(why) = &self.failure {
-            anyhow::bail!("{why}");
+            error::bail!(Unavailable, "{why}");
         }
         let price = |named: bool| if named { &self.to_known } else { &self.to_new };
         Ok(spends.iter().map(|one| price(one.to.is_some())).sum())
@@ -76,7 +76,7 @@ impl Networked for Fees {
 }
 
 impl FeeEstimator for Fees {
-    fn estimate<'a>(&'a self, spends: &'a Spends) -> Future<'a, anyhow::Result<Decimal>> {
+    fn estimate<'a>(&'a self, spends: &'a Spends) -> Future<'a, error::Result<Decimal>> {
         Box::pin(std::future::ready(self.price(spends)))
     }
 }

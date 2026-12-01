@@ -4,10 +4,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::bail;
 use base::{Address, Addressed, Chain, Network, Networked, Signer};
 use crypto::{Curve, SecretBytes};
 use diesel::{deserialize::FromSqlRow, expression::AsExpression};
+use error::bail;
 use serde::Serialize;
 
 use super::{Id, IdError, Json, id::typed_id, wallet_index::WalletIndex};
@@ -119,11 +119,7 @@ impl Wallet {
     /// # Errors
     ///
     /// When a part of the address holds a dot.
-    pub(crate) fn new(
-        address: &Address,
-        curve: Curve,
-        secret: SecretBytes,
-    ) -> anyhow::Result<Self> {
+    pub(crate) fn new(address: &Address, curve: Curve, secret: SecretBytes) -> error::Result<Self> {
         let curve = match curve {
             Curve::Secp256k1 => "secp256k1",
             Curve::Ed25519 => "ed25519",
@@ -141,7 +137,7 @@ impl Wallet {
     /// # Errors
     ///
     /// When a part of the address holds a dot.
-    pub(crate) fn from_address(address: &Address) -> anyhow::Result<Self> {
+    pub(crate) fn from_address(address: &Address) -> error::Result<Self> {
         Ok(Self {
             id: WalletId::of(address)?,
             chain: address.network.chain.as_str().to_owned(),
@@ -161,12 +157,12 @@ impl Wallet {
     /// # Errors
     ///
     /// When the stored name is unknown.
-    pub(crate) fn curve(&self) -> anyhow::Result<Option<Curve>> {
+    pub(crate) fn curve(&self) -> error::Result<Option<Curve>> {
         Ok(match self.curve.as_deref() {
             None => None,
             Some("secp256k1") => Some(Curve::Secp256k1),
             Some("ed25519") => Some(Curve::Ed25519),
-            Some(_) => bail!("a stored wallet curve is unknown"),
+            Some(_) => bail!(Internal, "a stored wallet curve is unknown"),
         })
     }
 
@@ -175,7 +171,7 @@ impl Wallet {
     /// # Errors
     ///
     /// When the stored curve is unknown.
-    pub(crate) fn into_signer(self) -> anyhow::Result<Option<Signer>> {
+    pub(crate) fn into_signer(self) -> error::Result<Option<Signer>> {
         let Some(curve) = self.curve()? else {
             return Ok(None);
         };
@@ -188,9 +184,9 @@ impl Wallet {
 
 /// A wallet with its key, as kept: its address, curve and key bytes.
 impl TryFrom<&dyn base::Wallet> for Wallet {
-    type Error = anyhow::Error;
+    type Error = error::Error;
 
-    fn try_from(wallet: &dyn base::Wallet) -> anyhow::Result<Self> {
+    fn try_from(wallet: &dyn base::Wallet) -> error::Result<Self> {
         let (curve, secret) = wallet.private_key();
         Self::new(wallet.address(), curve, secret)
     }
@@ -225,7 +221,6 @@ impl dsql::Keyed for Wallet {
 pub(crate) mod db {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use anyhow::ensure;
     use diesel::{
         dsl::sql,
         prelude::*,
@@ -233,6 +228,7 @@ pub(crate) mod db {
         sqlite::Sqlite,
     };
     use dsql::{Conn, Page, prelude::RunQueryDsl};
+    use error::ensure;
 
     use super::{Json, Secret, Wallet, WalletId, is_tag};
     use crate::models::{
@@ -295,15 +291,15 @@ pub(crate) mod db {
 
     /// The row as its wallet, without its key.
     impl TryFrom<AtTip> for Wallet {
-        type Error = anyhow::Error;
+        type Error = error::Error;
 
-        fn try_from(row: AtTip) -> anyhow::Result<Self> {
+        fn try_from(row: AtTip) -> error::Result<Self> {
             let indexes = row
                 .indexes
                 .0
                 .into_iter()
                 .map(|(asset, index)| Ok((asset, WalletIndex::try_from(index)?)))
-                .collect::<anyhow::Result<_>>()?;
+                .collect::<error::Result<_>>()?;
             Ok(Self {
                 id: row.id,
                 chain: row.chain,
@@ -328,7 +324,7 @@ pub(crate) mod db {
     pub(crate) async fn find(
         conn: &mut Conn,
         id: impl AsRef<str>,
-    ) -> anyhow::Result<Option<Wallet>> {
+    ) -> error::Result<Option<Wallet>> {
         let id = id.as_ref();
         // Wallet `?1` with its indexes (as `wallet_index_with_balance` reads
         // them) as one JSON object by asset. No key is read.
@@ -389,7 +385,7 @@ pub(crate) mod db {
     pub(crate) async fn find_page(
         conn: &mut Conn,
         page: Page<String>,
-    ) -> anyhow::Result<Vec<Wallet>> {
+    ) -> error::Result<Vec<Wallet>> {
         // As in [`find`], for at most `?2` wallets with an id after `?1`, by id.
         let rows: Vec<AtTip> = diesel::sql_query(
             r#"
@@ -516,7 +512,7 @@ pub(crate) mod db {
     pub(crate) async fn find_signer(
         conn: &mut Conn,
         id: &WalletId,
-    ) -> anyhow::Result<Option<base::Signer>> {
+    ) -> error::Result<Option<base::Signer>> {
         let row = wallet::table
             .find(id.as_ref())
             .select(Row::as_select())
@@ -598,9 +594,13 @@ pub(crate) mod db {
         id: impl AsRef<str>,
         tag: &str,
         add: bool,
-    ) -> anyhow::Result<Option<bool>> {
+    ) -> error::Result<Option<bool>> {
         let id = id.as_ref();
-        ensure!(is_tag(tag), "a tag is 1 to 64 of [a-z0-9-]: {tag:?}");
+        ensure!(
+            is_tag(tag),
+            InvalidArgument,
+            "a tag is 1 to 64 of [a-z0-9-]: {tag:?}"
+        );
         let Some(Json(mut tags)) = wallet::table
             .find(id)
             .select(wallet::tags)

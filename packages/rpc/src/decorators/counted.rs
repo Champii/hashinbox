@@ -168,7 +168,7 @@ mod tests {
 
     use super::{Counted, Snapshot};
     use crate::{
-        Client, Endpoint, ErrorKind, Request,
+        Client, Endpoint, Error, Request,
         testing::{Fault, Faults, Reply, Script},
     };
 
@@ -196,7 +196,7 @@ mod tests {
         ask().unwrap_err();
         let remote = Some("JSON-RPC call failed with code -32000");
         assert_eq!(counted.statistics().snapshot(), snapshot(2, 1, 1, remote));
-        switch.fail_next(None, Fault::Transport(ErrorKind::Timeout));
+        switch.fail_next(None, Fault::Timeout);
         ask().unwrap_err();
         let timeout = Some("JSON-RPC request timed out");
         assert_eq!(counted.statistics().snapshot(), snapshot(3, 2, 2, timeout));
@@ -221,7 +221,7 @@ mod tests {
     async fn an_invalid_parameter_is_not_counted() {
         let node = crate::node(&Endpoint::new("http://127.0.0.1:9/")).unwrap();
         let outcome = node.request(Request::new("m", json!(1))).await;
-        assert_eq!(outcome.unwrap_err().kind(), Some(ErrorKind::InvalidRequest));
+        assert!(matches!(outcome.unwrap_err(), Error::InvalidRequest(_)));
         assert_eq!(node.statistics().snapshot(), Snapshot::default());
     }
 }

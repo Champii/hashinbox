@@ -29,7 +29,9 @@ impl TryFrom<&Url> for ThrottleParams {
             .ok()
             .filter(|rps| spacing(*rps).is_some())
             .ok_or_else(|| {
-                crate::endpoint::invalid("JSON-RPC endpoint `rpc.rps` must be a positive number")
+                Error::InvalidConfiguration(
+                    "JSON-RPC endpoint `rpc.rps` must be a positive number".into(),
+                )
             })?;
         Ok(Self { rps: Some(rps) })
     }

@@ -62,9 +62,9 @@ pub(crate) struct TransactionIndex {
 }
 
 impl TryFrom<TransactionIndex> for base::TransactionIndex {
-    type Error = anyhow::Error;
+    type Error = error::Error;
 
-    fn try_from(index: TransactionIndex) -> anyhow::Result<Self> {
+    fn try_from(index: TransactionIndex) -> error::Result<Self> {
         Ok(Self {
             transaction: base::TransactionId::new(index.id.network, index.txid),
             broadcasted_at: uint(index.broadcasted_at)?,
@@ -134,7 +134,7 @@ pub(crate) mod db {
     pub(crate) async fn insert(
         conn: &mut Conn,
         index: &base::TransactionIndex,
-    ) -> anyhow::Result<()> {
+    ) -> error::Result<()> {
         let transaction = &index.transaction;
         diesel::insert_into(transaction_index::table)
             .values((
@@ -162,7 +162,7 @@ pub(crate) mod db {
     pub(crate) async fn find_all(
         conn: &mut Conn,
         network: &Network,
-    ) -> anyhow::Result<Vec<base::TransactionIndex>> {
+    ) -> error::Result<Vec<base::TransactionIndex>> {
         read!()
             .filter(transaction_index::chain.eq(network.chain.as_str()))
             .filter(transaction_index::network.eq(&network.name))
@@ -182,7 +182,7 @@ pub(crate) mod db {
     pub(crate) async fn find(
         conn: &mut Conn,
         id: impl AsRef<str>,
-    ) -> anyhow::Result<Option<base::TransactionIndex>> {
+    ) -> error::Result<Option<base::TransactionIndex>> {
         read!()
             .filter(transaction_index::id.eq(id.as_ref()))
             .first::<TransactionIndex>(conn)
@@ -284,7 +284,7 @@ pub(crate) mod db {
         conn: &mut Conn,
         id: impl AsRef<str>,
         start: u64,
-    ) -> anyhow::Result<()> {
+    ) -> error::Result<()> {
         diesel::update(
             transaction_index::table
                 .find(id.as_ref())
@@ -325,7 +325,7 @@ pub(crate) mod db {
         conn: &mut Conn,
         id: impl AsRef<str>,
         confirmed: &Confirmed,
-    ) -> anyhow::Result<()> {
+    ) -> error::Result<()> {
         let found = confirmed.found.map(int).transpose()?;
         diesel::update(transaction_index::table.find(id.as_ref()))
             .set((

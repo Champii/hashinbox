@@ -5,8 +5,7 @@ use std::sync::Arc;
 use ::rpc::testing::{Reply, Script};
 use base::{
     Address, Asset, Broadcaster as _, Coin, Input, Leg, Reason, Signer, TransactionErrorKind,
-    TransactionId, TransactionState, Transfer, WalletError, WalletErrorKind, WalletFactory as _,
-    testing::Memory,
+    TransactionId, TransactionState, Transfer, WalletFactory as _, testing::Memory,
 };
 use bitcoin::{Transaction, consensus};
 use chain_bitcoin::{
@@ -55,10 +54,6 @@ fn funded(owner: &Address, sats: u64) -> Input {
     }
 }
 
-fn kind(error: &anyhow::Error) -> Option<WalletErrorKind> {
-    error.downcast_ref::<WalletError>().map(|error| error.kind)
-}
-
 /// `sources` as spends to new addresses.
 fn spends(sources: &[(base::Address, Asset)]) -> base::Spends {
     sources.iter().cloned().collect()
@@ -89,12 +84,12 @@ async fn keys_and_addresses_round_trip() {
 
     let invalid = factory.from_pk(SecretBytes::new([0; 32])).await.err();
     assert_eq!(
-        invalid.as_ref().and_then(kind),
-        Some(WalletErrorKind::InvalidSecret)
+        invalid.and_then(|error| error.reason),
+        Some("invalid_secret".into())
     );
     let mainnet = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
     let other = factory.parse_address(mainnet).expect_err("another network");
-    assert_eq!(kind(&other), Some(WalletErrorKind::InvalidAddress));
+    assert_eq!(other.reason.as_deref(), Some("invalid_address"));
 }
 
 #[tokio::test]
@@ -548,11 +543,7 @@ async fn a_compressed_wif_of_its_network_imports() {
         "not a key".to_owned(),
     ] {
         let error = factory.from_pk_text(&bad).await.err().unwrap();
-        assert_eq!(
-            kind(&error),
-            Some(WalletErrorKind::InvalidSecret),
-            "{bad:?}"
-        );
+        assert_eq!(error.reason.as_deref(), Some("invalid_secret"), "{bad:?}");
     }
 }
 

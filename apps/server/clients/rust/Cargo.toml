@@ -7,7 +7,7 @@ publish = false
 
 [features]
 default = ["reqwest"]
-# The default transport: `Client::builder(url)…build()`.
+# The default transport: `HttpClient::new(url)`, and its middleware.
 reqwest = ["dep:reqwest", "dep:futures-util", "dep:tokio"]
 
 [dependencies]

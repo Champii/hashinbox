@@ -14,11 +14,17 @@ use serde::{Deserialize, Serialize};
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use error::{Error, ensure};
+
 use crate::models::Caller;
 use crate::models::Session;
 
-use crate::{api::AppState, models::wallet::WalletId, usecase::wallets};
-use crate::{api::IndexParams, error::Error};
+use crate::api::IndexParams;
+use crate::{
+    api::AppState,
+    models::wallet::{self, WalletId},
+    usecase::wallets,
+};
 
 pub(super) fn routes() -> OpenApiRouter<Arc<AppState>> {
     OpenApiRouter::new()
@@ -63,7 +69,10 @@ async fn list(
     let Query(index) = index?;
     let page = index.page("tags")?;
     let limit = page.limit;
-    let tags = dsql::with_conn(&state.db, async |c| wallets::tags_page(c, page).await).await?;
+    let tags = dsql::with_conn(&state.db, async |c| {
+        wallet::db::find_tags_page(c, page).await
+    })
+    .await?;
     Ok(Json(ListResponse {
         next_cursor: tags.cursor(limit),
         tags,
@@ -78,6 +87,20 @@ struct TagPath {
     id: String,
     /// 1 to 64 of `[a-z0-9-]`.
     tag: String,
+}
+
+impl TagPath {
+    /// Checks it, reading nothing: a tag of 1 to 64 of `[a-z0-9-]`.
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        let tag = &self.tag;
+        ensure!(
+            wallet::is_tag(tag),
+            InvalidArgument,
+            field = "tag",
+            "a tag is 1 to 64 of [a-z0-9-]: {tag:?}"
+        );
+        Ok(())
+    }
 }
 
 #[scope::utoipa(
@@ -104,6 +127,7 @@ async fn add(
     Path(path): Path<TagPath>,
 ) -> Result<StatusCode, Error> {
     scope::require!(caller, "com.hashinbox.wallets[{id}].tags", id = path.id);
+    path.validate()?;
     let id = WalletId::parse(&path.id)?;
     dsql::with_conn(&state.db, async |c| {
         wallets::set_tag(&state.container, c, &id, path.tag, true).await
@@ -136,6 +160,7 @@ async fn remove(
     Path(path): Path<TagPath>,
 ) -> Result<StatusCode, Error> {
     scope::require!(caller, "com.hashinbox.wallets[{id}].tags", id = path.id);
+    path.validate()?;
     let id = WalletId::parse(&path.id)?;
     dsql::with_conn(&state.db, async |c| {
         wallets::set_tag(&state.container, c, &id, path.tag, false).await
