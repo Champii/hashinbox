@@ -28,6 +28,10 @@ If you want to receive crypto, even from just a few customers, you need tools to
 
 hashinbox aims to solve all of these problems. We don't want third parties holding our funds.
 
+<p align="center">
+  <img src="docs/assets/screenshot.png" alt="hashinbox: a wallet's balances and its legs" width="900">
+</p>
+
 ## Install
 
 Needs Rust 1.91 or newer.
