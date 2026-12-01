@@ -1,12 +1,23 @@
 import Box from '@mui/material/Box';
+import Checkbox from '@mui/material/Checkbox';
+import FormControlLabel from '@mui/material/FormControlLabel';
 import Stack from '@mui/material/Stack';
 import TextField from '@mui/material/TextField';
-import ToggleButton from '@mui/material/ToggleButton';
-import ToggleButtonGroup from '@mui/material/ToggleButtonGroup';
 import Typography from '@mui/material/Typography';
 import { useState } from 'react';
 import { mono } from '@/theme';
-import { ROOT, allows, full, implied, pack, readable, short, type Resources } from './scopes';
+import {
+  ROOT,
+  about,
+  allows,
+  full,
+  implied,
+  label,
+  pack,
+  readable,
+  short,
+  type Resources,
+} from './scopes';
 
 /** A node's level: none, read only, or full. */
 type Level = '' | 'read' | 'full';
@@ -19,21 +30,29 @@ function scopeOf(path: string, level: Level): string {
   return level === 'read' ? `${base}:read` : base;
 }
 
-/** The strongest level an ancestor of `path` (the root included) holds in `levels`. */
-function inherited(path: string, levels: Record<string, Level>): Level {
-  const steps = path === '' ? [] : path.split('.');
-  const above = ['', ...steps.slice(0, -1).map((_, at) => steps.slice(0, at + 1).join('.'))];
-  return above.reduce<Level>(
-    (best, at) => (RANK[levels[at] ?? ''] > RANK[best] ? (levels[at] ?? '') : best),
-    '',
+/** The ancestors of `path`, the root first; never `path` itself, so the root has none. */
+function ancestors(path: string): string[] {
+  if (path === '') return [];
+  const steps = path.split('.');
+  return ['', ...steps.slice(0, -1).map((_, at) => steps.slice(0, at + 1).join('.'))];
+}
+
+/** The strongest level an ancestor of `path` (the root included) holds in `levels`, and the nearest one holding it. */
+function inherited(path: string, levels: Record<string, Level>): { level: Level; from: string } {
+  return ancestors(path).reduce<{ level: Level; from: string }>(
+    (best, at) => {
+      const level = levels[at] ?? '';
+      return level !== '' && RANK[level] >= RANK[best.level] ? { level, from: at } : best;
+    },
+    { level: '', from: '' },
   );
 }
 
 /**
- * The scope tree with a Read / Full choice per node, only `held` ones enabled,
- * plus scopes by id as text; starts at `initial` and reports every change to
- * `onChange`. A node covers its subtree, so a child below its parent's level
- * shows the parent's.
+ * The scope tree, a row per node with Read and Full checkboxes (only `held`
+ * ones present), plus scopes by id as text; starts at `initial` and reports
+ * every change to `onChange`. A node covers its subtree, so a child shows its
+ * ancestor's level checked and fixed, and can still go above it.
  */
 export function Picker({
   resources,
@@ -67,7 +86,7 @@ export function Picker({
   const scopesOf = (next: Record<string, Level>, nextExtra: string) => [
     ...nodes.flatMap((path) => {
       const own = next[path] ?? '';
-      return RANK[own] > RANK[inherited(path, next)] ? [scopeOf(path, own)] : [];
+      return RANK[own] > RANK[inherited(path, next).level] ? [scopeOf(path, own)] : [];
     }),
     ...nextExtra.split(/\s+/).filter(Boolean).map(full),
   ];
@@ -83,39 +102,50 @@ export function Picker({
         {nodes.map((path) => {
           const above = inherited(path, levels);
           const own = levels[path] ?? '';
-          const shown = RANK[above] > RANK[own] ? above : own;
+          const shown = Math.max(RANK[own], RANK[above.level]);
           const depth = path === '' ? 0 : path.split('.').length;
-          const also = path === '' ? [] : implied(path);
+          const also = path === '' ? [] : implied(path).map((scope) => readable(full(scope)));
+          // Read off: none; Full off: read; either on: that level.
+          const toggle = (level: 'read' | 'full', on: boolean) =>
+            change({ ...levels, [path]: on ? level : level === 'full' ? 'read' : '' }, extra);
           return (
-            <Stack key={path} direction="row" sx={{ alignItems: 'center', py: 0.25 }}>
-              <Typography
-                sx={{ fontFamily: mono, fontSize: 12.5, width: 180, flex: 'none', pl: depth * 1.5 }}
-              >
-                {path === '' ? 'everything' : (path.split('.').pop() ?? path)}
-              </Typography>
-              <ToggleButtonGroup
-                size="small"
-                exclusive
-                value={shown}
-                onChange={(_, level: Level | null) =>
-                  change({ ...levels, [path]: level ?? '' }, extra)
-                }
-              >
-                {(['read', 'full'] as const).map((level) => (
-                  <ToggleButton
-                    key={level}
-                    value={level}
-                    disabled={RANK[level] <= RANK[above] || !allows(held, scopeOf(path, level))}
-                    sx={{ py: 0, px: 1, fontSize: 12, textTransform: 'none' }}
-                  >
-                    {level === 'read' ? 'Read' : 'Full'}
-                  </ToggleButton>
-                ))}
-              </ToggleButtonGroup>
-              {also.length > 0 && (
-                <Typography color="text.secondary" sx={{ fontSize: 11.5, ml: 1.5 }}>
-                  also {also.join(', ')}
+            <Stack
+              key={path}
+              direction="row"
+              sx={{ alignItems: 'center', py: 0.25, pl: depth * 2.5, gap: 1 }}
+            >
+              <Box sx={{ flex: 1, minWidth: 0 }}>
+                <Typography sx={{ fontSize: 13 }}>{label(path)}</Typography>
+                <Typography color="text.secondary" sx={{ fontSize: 11.5 }}>
+                  {about(path)}
+                  {also.length > 0 && ` · also ${also.join(', ')}`}
                 </Typography>
+              </Box>
+              {above.level !== '' && (
+                <Typography color="text.secondary" sx={{ fontSize: 11.5 }} noWrap>
+                  from {label(above.from)}
+                </Typography>
+              )}
+              {(['read', 'full'] as const).map((level) =>
+                allows(held, scopeOf(path, level)) ? (
+                  <FormControlLabel
+                    key={level}
+                    label={level === 'read' ? 'Read' : 'Full'}
+                    disabled={RANK[above.level] >= RANK[level]}
+                    control={
+                      <Checkbox
+                        size="small"
+                        checked={shown >= RANK[level]}
+                        onChange={(e) => toggle(level, e.target.checked)}
+                        sx={{ py: 0.25 }}
+                      />
+                    }
+                    slotProps={{ typography: { sx: { fontSize: 12.5 } } }}
+                    sx={{ mr: 0, width: 64, flex: 'none' }}
+                  />
+                ) : (
+                  <Box key={level} sx={{ width: 64, flex: 'none' }} />
+                ),
               )}
             </Stack>
           );

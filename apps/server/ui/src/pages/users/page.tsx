@@ -4,7 +4,13 @@ import Box from '@mui/material/Box';
 import IconButton from '@mui/material/IconButton';
 import Tooltip from '@mui/material/Tooltip';
 import { useCallback, useEffect, useState } from 'react';
-import { usersCreateOperation, usersList, type User, type UserRead } from '@hashinbox/client';
+import {
+  userUpdateOperation,
+  usersCreateOperation,
+  usersList,
+  type User,
+  type UserRead,
+} from '@hashinbox/client';
 import { api, openapi } from '@/api/client';
 import { Empty } from '@/_components/empty';
 import { Side, SideItem } from '@/_components/side';
@@ -12,7 +18,7 @@ import { Split } from '@/_components/split';
 import { go, useSegments } from '@/route';
 import { AddUser } from './_components/add';
 import { resourcesOf, unpack, type Resources } from './_components/scopes';
-import { UserDetail } from './_components/user';
+import { ChangeScopes, UserDetail } from './_components/user';
 import { fail } from '@/store/app';
 import { useCan } from '@/store/session';
 
@@ -39,10 +45,10 @@ function dotOf(user: User): { color: string; label: string } {
 export function Users({ me, onMe }: { me: UserRead; onMe: () => void }) {
   const [users, setUsers] = useState<User[] | null>(null);
   const [resources, setResources] = useState<Resources>([]);
-  const [adding, setAdding] = useState(false);
-  const [, id] = useSegments();
+  const [, id, sub] = useSegments();
   const held = unpack(me.user.scopes);
   const creates = useCan(usersCreateOperation);
+  const updates = useCan(userUpdateOperation, { id: id ?? '' });
 
   const refresh = useCallback(() => {
     allUsers().then(setUsers).catch(fail);
@@ -57,11 +63,14 @@ export function Users({ me, onMe }: { me: UserRead; onMe: () => void }) {
   }, []);
 
   const current = users?.find((u) => u.id === id) ?? null;
+  // `users/new`: a new user; `users/{id}/scopes`: another user's scopes.
+  const adding = id === 'new' && creates;
+  const scoping = sub === 'scopes' && updates && current !== null && current.id !== me.user.id;
 
   return (
     <Split
       columns="minmax(220px, 280px) minmax(0, 1fr)"
-      open={current !== null}
+      open={current !== null || adding}
       onClose={() => go(['users'])}
       list={
         <Side
@@ -76,7 +85,7 @@ export function Users({ me, onMe }: { me: UserRead; onMe: () => void }) {
                   aria-label="Add user"
                   onClick={(e) => {
                     e.currentTarget.blur();
-                    setAdding(true);
+                    go(['users', 'new']);
                   }}
                 >
                   <Add fontSize="small" />
@@ -95,27 +104,25 @@ export function Users({ me, onMe }: { me: UserRead; onMe: () => void }) {
               onClick={() => go(['users', u.id])}
             />
           ))}
-          <AddUser
-            open={adding}
-            held={held}
-            resources={resources}
-            onClose={() => setAdding(false)}
-            onCreated={(user) => {
-              setAdding(false);
-              refresh();
-              go(['users', user.id]);
-            }}
-          />
         </Side>
       }
       detail={
         <Box sx={{ px: { xs: 2, md: 4 }, py: { xs: 2.5, md: 3.5 }, minWidth: 0 }}>
-          {current ? (
+          {adding ? (
+            <AddUser held={held} resources={resources} onCreated={refresh} />
+          ) : current && scoping ? (
+            <ChangeScopes
+              key={current.id}
+              user={current}
+              held={held}
+              resources={resources}
+              onChanged={refresh}
+            />
+          ) : current ? (
             <UserDetail
               key={current.id}
               me={me}
               user={current}
-              resources={resources}
               onChanged={() => {
                 refresh();
                 onMe();

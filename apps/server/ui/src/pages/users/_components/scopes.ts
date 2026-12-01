@@ -46,6 +46,41 @@ export function readable(scope: string): string {
   return parsed.read ? `read ${what}` : what === 'everything' ? what : `full ${what}`;
 }
 
+/** A tree node in words: `Networks › Endpoints`, `Everything` (`''`: the root). */
+export function label(path: string): string {
+  if (path === '') return 'Everything';
+  return path
+    .split('.')
+    .map((step) => step.charAt(0).toUpperCase() + step.slice(1))
+    .join(' › ');
+}
+
+const ABOUT: Record<string, string> = {
+  '': 'Every resource and action on this server',
+  jobs: 'The job queue: each job, its input, progress and failures',
+  logs: 'Log entries, the live log stream and event messages',
+  markets: 'Market data sources, prices and candles; feeds on or off',
+  'markets.tags': 'Tags on markets',
+  networks: 'Networks, their blocks and settings',
+  'networks.endpoints': 'Node endpoints of each network, with their API keys',
+  'networks.routes': 'Which endpoint serves which calls',
+  'networks.transactions': 'Transactions seen on each network',
+  recovery: 'Recovery settings',
+  settings: 'Server settings',
+  stats: 'Server statistics',
+  triggers: 'Triggers and what they do',
+  'triggers.runs': 'Past runs of each trigger',
+  users: 'Users and their scopes',
+  'users.keys': 'API keys of users',
+  wallets: 'Wallets, their indexes and transactions',
+  'wallets.tags': 'Tags on wallets',
+};
+
+/** What a tree node covers, one line; unknown ones as `readable`. */
+export function about(path: string): string {
+  return ABOUT[path] ?? readable(full(path === '' ? ROOT : path));
+}
+
 /** What holding `path` (full) also gives, beyond its subtree: `wallets`. */
 export function implied(path: string): string[] {
   return (DEPENDS[`${ROOT}.${path}`] ?? []).map(short);

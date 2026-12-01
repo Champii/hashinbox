@@ -23,6 +23,7 @@ import {
 import { ApiError, api } from '@/api/client';
 import { Confirm } from '@/_components/confirm';
 import { When } from '@/_components/when';
+import { go } from '@/route';
 import { mono } from '@/theme';
 import { Keys } from './keys';
 import { Picker, ScopeList } from './picker';
@@ -50,24 +51,20 @@ export interface Own {
 export function UserDetail({
   me,
   user,
-  resources,
   onChanged,
   own,
 }: {
   me: UserRead;
   user: User;
-  resources: Resources;
   onChanged: () => void;
   own?: Own;
 }) {
-  const held = unpack(me.user.scopes);
   const updates = useCan(userUpdateOperation, { id: user.id });
   const manages = updates && user.id !== me.user.id;
   const readsKeys = useCan(keysListOperation);
   const recovers = useCan(settingUpdateOperation);
   const disabled = user.disabled_at != null;
   const [password, setPassword] = useState(false);
-  const [editing, setEditing] = useState(false);
   const [disabling, setDisabling] = useState(false);
 
   const update = (body: UpdateUserRequest, done: string) => {
@@ -97,7 +94,9 @@ export function UserDetail({
         actions={
           <>
             {own && <Button onClick={() => setPassword(true)}>Change password</Button>}
-            {manages && <Button onClick={() => setEditing(true)}>Change scopes</Button>}
+            {manages && (
+              <Button onClick={() => go(['users', user.id, 'scopes'])}>Change scopes</Button>
+            )}
             {manages &&
               (disabled ? (
                 <Button onClick={() => update({ disabled: false }, `${user.name} enabled.`)}>
@@ -128,7 +127,7 @@ export function UserDetail({
 
       {own && (
         <>
-          {readsKeys && <Keys held={held} resources={resources} />}
+          {readsKeys && <Keys />}
           <TwoFactor state={me.two_factor} onChanged={onChanged} onSignedOut={own.onSignedOut} />
           <Sessions onLogout={own.onLogout} />
           {recovers && <Recovery />}
@@ -144,18 +143,6 @@ export function UserDetail({
         </>
       )}
 
-      <Dialog open={editing} onClose={() => setEditing(false)} fullWidth maxWidth="sm">
-        <ScopesForm
-          resources={resources}
-          held={held}
-          initial={unpack(user.scopes)}
-          onClose={() => setEditing(false)}
-          onSave={(scopes) => {
-            setEditing(false);
-            update({ scopes: pack(scopes) }, `${user.name}'s scopes changed.`);
-          }}
-        />
-      </Dialog>
       <Confirm
         open={disabling}
         title={`Disable ${user.name}`}
@@ -173,39 +160,57 @@ export function UserDetail({
   );
 }
 
-/** Another user's scopes, picked from the caller's. */
-function ScopesForm({
-  resources,
+/** Another user's scopes page, picked from the caller's (`held`). */
+export function ChangeScopes({
+  user,
   held,
-  initial,
-  onClose,
-  onSave,
+  resources,
+  onChanged,
 }: {
-  resources: Resources;
+  user: User;
   held: string[];
-  initial: string[];
-  onClose: () => void;
-  onSave: (scopes: string[]) => void;
+  resources: Resources;
+  onChanged: () => void;
 }) {
-  const [scopes, setScopes] = useState(initial);
+  const [scopes, setScopes] = useState(() => unpack(user.scopes));
+  const [busy, setBusy] = useState(false);
+  const back = () => go(['users', user.id]);
+
+  const save = () => {
+    setBusy(true);
+    userUpdate(api, { id: user.id, body: { scopes: pack(scopes) } })
+      .then(() => {
+        notify(`${user.name}'s scopes changed.`);
+        onChanged();
+        back();
+      })
+      .catch(fail)
+      .finally(() => setBusy(false));
+  };
+
   return (
-    <>
-      <DialogTitle variant="h3">Change scopes</DialogTitle>
-      <DialogContent>
-        <Typography color="text.secondary" sx={{ fontSize: 13, mb: 2 }}>
-          Narrowing a user narrows its keys and sessions at once.
+    <Box component="article" sx={{ maxWidth: 960 }}>
+      <Stack direction="row" spacing={2} sx={{ alignItems: 'center', mb: 2 }}>
+        <Typography variant="h2" component="h1" sx={{ flexGrow: 1, minWidth: 0 }} noWrap>
+          {user.name}'s scopes
         </Typography>
-        <Picker resources={resources} held={held} initial={initial} onChange={setScopes} />
-      </DialogContent>
-      <DialogActions>
-        <Button color="inherit" onClick={onClose}>
+        <Button color="inherit" onClick={back}>
           Cancel
         </Button>
-        <Button variant="contained" onClick={() => onSave(scopes)}>
+        <Button variant="contained" loading={busy} onClick={save}>
           Save
         </Button>
-      </DialogActions>
-    </>
+      </Stack>
+      <Typography color="text.secondary" sx={{ fontSize: 13, mb: 2 }}>
+        Narrowing a user narrows its keys and sessions at once.
+      </Typography>
+      <Picker
+        resources={resources}
+        held={held}
+        initial={unpack(user.scopes)}
+        onChange={setScopes}
+      />
+    </Box>
   );
 }
 

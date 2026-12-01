@@ -1,10 +1,13 @@
 import Box from '@mui/material/Box';
 import { useEffect, useState } from 'react';
-import type { UserRead } from '@hashinbox/client';
+import { keysCreateOperation, keysListOperation, type UserRead } from '@hashinbox/client';
 import { openapi } from '@/api/client';
-import { resourcesOf, type Resources } from './_components/scopes';
+import { useSegments } from '@/route';
+import { NewKey } from './_components/keys';
+import { resourcesOf, unpack, type Resources } from './_components/scopes';
 import { UserDetail, type Own } from './_components/user';
 import { fail } from '@/store/app';
+import { useCan } from '@/store/session';
 
 /** The logged-in user's own page (`GET /v1/user`), whatever its scopes. */
 export function Me({
@@ -18,6 +21,11 @@ export function Me({
   own: Own;
 }) {
   const [resources, setResources] = useState<Resources>([]);
+  const [, sub, action] = useSegments();
+  // `user/keys/new`: a new key.
+  const readsKeys = useCan(keysListOperation);
+  const creates = useCan(keysCreateOperation);
+  const creating = sub === 'keys' && action === 'new' && readsKeys && creates;
 
   useEffect(() => {
     openapi()
@@ -27,7 +35,11 @@ export function Me({
 
   return (
     <Box sx={{ px: { xs: 2, md: 4 }, py: { xs: 2.5, md: 3.5 }, minWidth: 0 }}>
-      <UserDetail me={me} user={me.user} resources={resources} onChanged={onMe} own={own} />
+      {creating ? (
+        <NewKey held={unpack(me.user.scopes)} resources={resources} />
+      ) : (
+        <UserDetail me={me} user={me.user} onChanged={onMe} own={own} />
+      )}
     </Box>
   );
 }

@@ -1,10 +1,6 @@
 import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
-import Dialog from '@mui/material/Dialog';
-import DialogActions from '@mui/material/DialogActions';
-import DialogContent from '@mui/material/DialogContent';
-import DialogTitle from '@mui/material/DialogTitle';
 import MenuItem from '@mui/material/MenuItem';
 import Stack from '@mui/material/Stack';
 import TextField from '@mui/material/TextField';
@@ -25,6 +21,7 @@ import { ApiError, Reason, api, keyPath } from '@/api/client';
 import { Confirm } from '@/_components/confirm';
 import { Dot } from '@/_components/dot';
 import { When } from '@/_components/when';
+import { go } from '@/route';
 import { mono } from '@/theme';
 import { Picker } from './picker';
 import { pack, short, unpack, type Resources } from './scopes';
@@ -59,11 +56,9 @@ function dotOf(key: UserKey, now: number): { color: string; label: string } {
 }
 
 /** The logged-in user's keys: list, create (its secret shown once), rotate, revoke. */
-export function Keys({ held, resources }: { held: string[]; resources: Resources }) {
+export function Keys() {
   const [keys, setKeys] = useState<UserKey[] | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
-  const [created, setCreated] = useState<CreatedKey | null>(null);
   const [rotating, setRotating] = useState<UserKey | null>(null);
   const [revoking, setRevoking] = useState<UserKey | null>(null);
   const [now] = useState(Date.now);
@@ -111,7 +106,7 @@ export function Keys({ held, resources }: { held: string[]; resources: Resources
       title="Keys"
       actions={
         creates && (
-          <Button onClick={() => setCreating(true)} disabled={problem !== null}>
+          <Button onClick={() => go(['user', 'keys', 'new'])} disabled={problem !== null}>
             Create key
           </Button>
         )
@@ -172,19 +167,6 @@ export function Keys({ held, resources }: { held: string[]; resources: Resources
         ))}
       </Stack>
 
-      <Dialog open={creating} onClose={() => setCreating(false)} fullWidth maxWidth="sm">
-        <Create
-          resources={resources}
-          held={held}
-          onClose={() => setCreating(false)}
-          onCreated={(answer) => {
-            setCreating(false);
-            setCreated(answer);
-            refresh();
-          }}
-        />
-      </Dialog>
-      <Secret created={created} onClose={() => setCreated(null)} />
       <Confirm
         open={rotating !== null}
         title={`Rotate ${rotating?.name ?? ''}`}
@@ -213,23 +195,14 @@ export function Keys({ held, resources }: { held: string[]; resources: Resources
   );
 }
 
-/** A new key: its name, scopes from the user's own, and when it expires. */
-function Create({
-  resources,
-  held,
-  onClose,
-  onCreated,
-}: {
-  resources: Resources;
-  held: string[];
-  onClose: () => void;
-  onCreated: (created: CreatedKey) => void;
-}) {
+/** A new key's page: its name, scopes from the user's own, and when it expires; its secret shown once after. */
+export function NewKey({ held, resources }: { held: string[]; resources: Resources }) {
   const [name, setName] = useState('');
   const [scopes, setScopes] = useState(held);
   const [days, setDays] = useState(90);
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [created, setCreated] = useState<CreatedKey | null>(null);
 
   const submit = (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -241,60 +214,32 @@ function Create({
       ...(days > 0 && { expires_at: Date.now() + days * DAY_MS }),
     };
     keysCreate(api, { body })
-      .then(onCreated)
+      .then(setCreated)
       .catch((error: unknown) => setProblem(ApiError.wrap(error).message))
       .finally(() => setBusy(false));
   };
 
-  return (
-    <Box component="form" onSubmit={submit}>
-      <DialogTitle variant="h3">Create a key</DialogTitle>
-      <DialogContent>
-        <Stack spacing={2} sx={{ pt: 1 }}>
-          <TextField
-            label="Name"
-            placeholder="shop backend"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            slotProps={{ htmlInput: { maxLength: 128 } }}
-            autoFocus
-            required
-          />
-          <TextField
-            select
-            label="Expires"
-            value={days}
-            onChange={(e) => setDays(Number(e.target.value))}
+  if (created)
+    return (
+      <Box component="article" sx={{ maxWidth: 960 }}>
+        <Stack direction="row" spacing={2} sx={{ alignItems: 'center', mb: 2 }}>
+          <Typography variant="h2" component="h1" sx={{ flexGrow: 1 }}>
+            {created.key.name} created
+          </Typography>
+          <Button
+            onClick={() => {
+              navigator.clipboard.writeText(created.secret).then(
+                () => notify('Secret copied.'),
+                () => notify('Copy failed: select the secret and copy it by hand.', true),
+              );
+            }}
           >
-            {EXPIRIES.map((d) => (
-              <MenuItem key={d} value={d}>
-                {d === 0 ? 'Never' : `In ${d} days`}
-              </MenuItem>
-            ))}
-          </TextField>
-          <Picker resources={resources} held={held} initial={held} onChange={setScopes} />
-          {problem && <Alert severity="error">{problem}</Alert>}
+            Copy secret
+          </Button>
+          <Button variant="contained" onClick={() => go(['user'])}>
+            I have stored it
+          </Button>
         </Stack>
-      </DialogContent>
-      <DialogActions>
-        <Button color="inherit" onClick={onClose}>
-          Cancel
-        </Button>
-        <Button type="submit" variant="contained" disabled={busy || scopes.length === 0}>
-          Create
-        </Button>
-      </DialogActions>
-    </Box>
-  );
-}
-
-/** A created key's `his/…` secret, this once. */
-function Secret({ created, onClose }: { created: CreatedKey | null; onClose: () => void }) {
-  const secret = created?.secret ?? '';
-  return (
-    <Dialog open={created !== null} fullWidth maxWidth="sm">
-      <DialogTitle variant="h3">{created?.key.name} created</DialogTitle>
-      <DialogContent>
         <Alert severity="warning" sx={{ mb: 2 }}>
           Copy the secret now: it is shown this once and never again. Anyone holding it acts as this
           key.
@@ -302,7 +247,7 @@ function Secret({ created, onClose }: { created: CreatedKey | null; onClose: () 
         <Typography color="text.secondary" sx={{ fontSize: 12 }}>
           Client id{' '}
           <Box component="span" sx={{ fontFamily: mono }}>
-            {created?.key.id}
+            {created.key.id}
           </Box>
         </Typography>
         <Box
@@ -318,24 +263,49 @@ function Secret({ created, onClose }: { created: CreatedKey | null; onClose: () 
             userSelect: 'all',
           }}
         >
-          {secret}
+          {created.secret}
         </Box>
-      </DialogContent>
-      <DialogActions>
-        <Button
-          onClick={() => {
-            navigator.clipboard.writeText(secret).then(
-              () => notify('Secret copied.'),
-              () => notify('Copy failed: select the secret and copy it by hand.', true),
-            );
-          }}
+      </Box>
+    );
+
+  return (
+    <Box component="form" onSubmit={submit} sx={{ maxWidth: 960 }}>
+      <Stack direction="row" spacing={2} sx={{ alignItems: 'center', mb: 2 }}>
+        <Typography variant="h2" component="h1" sx={{ flexGrow: 1 }}>
+          Create a key
+        </Typography>
+        <Button color="inherit" onClick={() => go(['user'])}>
+          Cancel
+        </Button>
+        <Button type="submit" variant="contained" loading={busy} disabled={scopes.length === 0}>
+          Create
+        </Button>
+      </Stack>
+      <Stack spacing={2}>
+        <TextField
+          label="Name"
+          placeholder="shop backend"
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          slotProps={{ htmlInput: { maxLength: 128 } }}
+          autoFocus
+          required
+        />
+        <TextField
+          select
+          label="Expires"
+          value={days}
+          onChange={(e) => setDays(Number(e.target.value))}
         >
-          Copy secret
-        </Button>
-        <Button variant="contained" onClick={onClose}>
-          I have stored it
-        </Button>
-      </DialogActions>
-    </Dialog>
+          {EXPIRIES.map((d) => (
+            <MenuItem key={d} value={d}>
+              {d === 0 ? 'Never' : `In ${d} days`}
+            </MenuItem>
+          ))}
+        </TextField>
+        <Picker resources={resources} held={held} initial={held} onChange={setScopes} />
+        {problem && <Alert severity="error">{problem}</Alert>}
+      </Stack>
+    </Box>
   );
 }
