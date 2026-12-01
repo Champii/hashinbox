@@ -89,6 +89,6 @@ Open <http://localhost:5173/>.
 - [ ] Introduce organizations
 - [ ] Introduce high-performance node proxy
 - [ ] Cloud version
-- [ ] Introduce hashpay and payment forms
+- [ ] Introduce hashpay and payment forms
 - [ ] Introduce atomic swaps
 - [ ] Onramp integrations
