@@ -110,7 +110,7 @@ impl Fixture {
         let (storage, db, directory) = seeded().await;
         let network = network();
         watch(&storage, &alice(), 0).await;
-        look_for(&storage, "s", 0, expires).await;
+        look_for(&db, "s", 0, expires).await;
         let funded = vec![
             block(
                 &network,

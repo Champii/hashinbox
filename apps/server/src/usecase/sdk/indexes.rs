@@ -2,7 +2,7 @@
 //! with it (watch-only when its key is not kept). A settle and a restart
 //! write on the `leg`, `transaction` and `transaction_index` models too.
 
-use base::{Holding, IndexState, IntoIndex, Network, WalletIndex, WalletIndexStore};
+use base::{Holding, IndexState, Network, WalletIndex, WalletIndexStore};
 
 use super::Stores;
 use crate::models::{
@@ -17,14 +17,12 @@ use crate::usecase::indexes::{transaction as transactions, wallet as wallets};
 
 #[async_trait::async_trait]
 impl WalletIndexStore for Stores {
-    /// The index first (the chain's reads), then one write: its wallet and
-    /// the index.
-    async fn insert(&self, index: &dyn IntoIndex<WalletIndex>) -> ::error::Result<()> {
-        let index = index.index().await?;
+    /// One write: its wallet and the index.
+    async fn insert(&self, index: &WalletIndex) -> ::error::Result<()> {
         let mut conn = self.db.conn().await?;
         dsql::begin(&mut conn, async |tx| {
             wallet::db::insert(tx, &Wallet::from_address(&index.address)?).await?;
-            wallet_index::db::insert(tx, &index).await
+            wallet_index::db::insert(tx, index).await
         })
         .await
     }

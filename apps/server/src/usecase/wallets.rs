@@ -135,7 +135,8 @@ pub(crate) async fn set_tag(
 }
 
 /// Indexes wallet `id` in `asset` from `start` (`None`: the chain's tip),
-/// at once (its target, [`WalletIndexTarget`], kept by the store); and
+/// at once (its target, [`WalletIndexTarget`], made an index and kept by
+/// the store); and
 /// whether it was created: an asset already indexed answers its index as
 /// is. A start the node no longer serves moves forward; on a chain that
 /// reads balances the index starts below the chain's line instead, its
@@ -174,7 +175,7 @@ pub(crate) async fn create_index(
     service
         .storage
         .indexes
-        .insert(&target.with_birthday(start))
+        .insert(&target.with_birthday(start).index().await?)
         .await?;
     let created = dsql::with_conn(db, async |c| {
         wallet_index::db::get_at_tip(c, &index).await.optional()

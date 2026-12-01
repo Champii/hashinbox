@@ -1,9 +1,10 @@
 //! `TransactionIndexStore` on the `transaction_index` model. Giving one up
-//! forgets its transaction ([`indexes::forget`]); the sends in flight
-//! are the `transaction` model's pending rows.
+//! forgets its transaction ([`indexes::forget`]); the sends in flight are
+//! the `transaction` model's pending rows. A payment's own index is written
+//! and deleted with its rows, by its broadcast job.
 
 use base::{
-    Address, Confirmed, IndexState, IntoIndex, Network, Networked as _, TransactionIndex,
+    Address, Confirmed, IndexState, Network, Networked as _, TransactionIndex,
     TransactionIndexStore,
 };
 
@@ -22,15 +23,6 @@ fn id(index: &TransactionIndex) -> error::Result<TransactionId> {
 
 #[async_trait::async_trait]
 impl TransactionIndexStore for Stores {
-    /// The index first (the chain's reads), then its write.
-    async fn insert(&self, index: &dyn IntoIndex<TransactionIndex>) -> ::error::Result<()> {
-        let index = index.index().await?;
-        dsql::with_conn(&self.db, async |c| {
-            transaction_index::db::insert(c, &index).await
-        })
-        .await
-    }
-
     async fn find_all(&self, network: &Network) -> ::error::Result<Vec<TransactionIndex>> {
         dsql::with_conn(&self.db, async |c| {
             transaction_index::db::find_all(c, network).await
@@ -87,15 +79,6 @@ impl TransactionIndexStore for Stores {
             Ok::<_, error::Error>(())
         })
         .await
-    }
-
-    async fn delete(&self, index: &TransactionIndex) -> ::error::Result<()> {
-        let id = id(index)?;
-        dsql::with_conn(&self.db, async |c| {
-            transaction_index::db::delete(c, &id).await
-        })
-        .await?;
-        Ok(())
     }
 
     async fn find_sent(&self, sender: &Address) -> ::error::Result<Vec<base::Transaction>> {

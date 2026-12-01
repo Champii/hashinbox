@@ -9,8 +9,8 @@ use error::Result;
 
 use crate::{
     Address, Addressed, BlockHeader, BlockStore, Blocks, Confirmed, Holding, Holdings, IndexState,
-    Indexed, InputStore, Inputs, IntoIndex, Kept, Leg, Network, Storage, Transaction,
-    TransactionIndex, TransactionIndexStore, TransactionState, WalletIndex, WalletIndexStore,
+    Indexed, InputStore, Inputs, Kept, Leg, Network, Storage, Transaction, TransactionIndex,
+    TransactionIndexStore, TransactionState, WalletIndex, WalletIndexStore,
 };
 
 /// The base stores in memory, on one state: kept blocks, the indexes of
@@ -58,6 +58,28 @@ impl Memory {
     /// Keeps `transaction` in flight ([`TransactionIndexStore::find_sent`]).
     pub fn sent(&self, transaction: Transaction) {
         self.state().sent.push(transaction);
+    }
+
+    /// Watches `index`, as a sender records it with its payment (the
+    /// [`TransactionIndexStore`] leaves that to the sender); one already
+    /// watched stays as it is.
+    pub fn watch(&self, index: TransactionIndex) {
+        let mut state = self.state();
+        let indexes = &mut state.transaction_indexes;
+        if !indexes
+            .iter()
+            .any(|kept| kept.transaction == index.transaction)
+        {
+            indexes.push(index);
+        }
+    }
+
+    /// Stops watching `transaction`, as a sender deletes its index once
+    /// done with its payment.
+    pub fn unwatch(&self, transaction: &crate::TransactionId) {
+        let mut state = self.state();
+        let indexes = &mut state.transaction_indexes;
+        indexes.retain(|kept| kept.transaction != *transaction);
     }
 
     /// The kept wallet index of the address whose text is `address`.
@@ -198,15 +220,14 @@ impl BlockStore for Memory {
 
 #[async_trait::async_trait]
 impl WalletIndexStore for Memory {
-    async fn insert(&self, index: &dyn IntoIndex<WalletIndex>) -> Result<()> {
-        let index = index.index().await?;
+    async fn insert(&self, index: &WalletIndex) -> Result<()> {
         let mut state = self.state();
         let indexes = &mut state.wallet_indexes;
         let kept = indexes
             .iter()
             .any(|kept| kept.address == index.address && kept.asset == index.asset);
         if !kept {
-            indexes.push(index);
+            indexes.push(index.clone());
         }
         Ok(())
     }
@@ -259,19 +280,6 @@ impl WalletIndexStore for Memory {
 
 #[async_trait::async_trait]
 impl TransactionIndexStore for Memory {
-    async fn insert(&self, index: &dyn IntoIndex<TransactionIndex>) -> Result<()> {
-        let index = index.index().await?;
-        let mut state = self.state();
-        let indexes = &mut state.transaction_indexes;
-        if !indexes
-            .iter()
-            .any(|kept| kept.transaction == index.transaction)
-        {
-            indexes.push(index);
-        }
-        Ok(())
-    }
-
     async fn find_all(&self, network: &Network) -> Result<Vec<TransactionIndex>> {
         let state = self.state();
         let all = state.transaction_indexes.iter();
@@ -318,15 +326,6 @@ impl TransactionIndexStore for Memory {
         Ok(())
     }
 
-    async fn delete(&self, index: &TransactionIndex) -> Result<()> {
-        let id = &index.transaction;
-        let mut state = self.state();
-        state
-            .transaction_indexes
-            .retain(|kept| kept.transaction != *id);
-        Ok(())
-    }
-
     async fn find_sent(&self, sender: &Address) -> Result<Vec<Transaction>> {
         let pays = |leg: &Leg| {
             matches!(
@@ -370,7 +369,8 @@ mod tests {
             Asset::native(network.clone()),
         )
         .with_birthday(Birthday::At(2));
-        WalletIndexStore::insert(&memory, &target).await.unwrap();
+        let index = target.index().await.unwrap();
+        WalletIndexStore::insert(&memory, &index).await.unwrap();
         (memory, network)
     }
 
@@ -440,5 +440,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(memory.wallet_index("a").progress.indexed_at, Some(8));
+    }
+
+    #[tokio::test]
+    async fn a_watched_transaction_is_found_in_the_block_that_mines_it() {
+        let network = Network::new(Chain::from_static("test"), "memory");
+        let memory = Memory::new();
+        memory.watch(TransactionIndex {
+            transaction: crate::TransactionId::new(network.clone(), "s"),
+            broadcasted_at: 2,
+            expires_height: None,
+            found: None,
+            reverted: false,
+            progress: crate::Progress::default(),
+            confirmed: None,
+        });
+        let mut kept: Vec<_> = (0..=3)
+            .map(|p| fixtures::block(&network, p, 0, vec![]))
+            .collect();
+        let mined = fixtures::payment(&network, "s", "b", 1, None);
+        kept.push(fixtures::block(&network, 4, 0, vec![mined]));
+        BlockStore::insert(&memory, &fixtures::run(&network, kept))
+            .await
+            .unwrap();
+        let all = TransactionIndexStore::find_all(&memory, &network).await;
+        let index = &all.unwrap()[0];
+        assert_eq!((index.found, index.progress.indexed_at), (Some(4), Some(4)));
+        memory.unwatch(&index.transaction);
+        let all = TransactionIndexStore::find_all(&memory, &network).await;
+        assert!(all.unwrap().is_empty(), "unwatched");
     }
 }

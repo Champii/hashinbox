@@ -9,7 +9,7 @@ use tracing::Instrument as _;
 
 use error::{Result, ensure};
 
-use super::{CLOSES, IndexState, Indexed, IntoIndex, Progress, Skipped, behind, lowest_next};
+use super::{CLOSES, IndexState, Indexed, Progress, Skipped, behind, lowest_next};
 use crate::{
     Address, Addressed, Asset, Balances, Chained, Holding, Indexes, Line, Network, Networked,
     NotServed,
@@ -54,15 +54,6 @@ impl Indexed for WalletIndex {
     }
 }
 
-/// A finished index is its own target.
-#[async_trait::async_trait]
-impl IntoIndex<Self> for WalletIndex {
-    async fn index(&self) -> Result<Self> {
-        let index = self.clone();
-        Ok(index)
-    }
-}
-
 impl Addressed for WalletIndex {
     fn address(&self) -> &Address {
         &self.address
@@ -76,7 +67,7 @@ impl Networked for WalletIndex {
 }
 
 /// An asset of an address a caller wants indexed, from a start; the chain
-/// fills in the rest ([`IntoIndex`]).
+/// fills in the rest ([`Self::index`]).
 pub struct WalletIndexTarget {
     chain: Arc<dyn Chained>,
     address: Address,
@@ -112,16 +103,18 @@ impl WalletIndexTarget {
         self.start = start;
         self
     }
-}
 
-/// The tips; `requested_from` the start (the produced tip when fresh),
-/// refused above the produced tip; the birthday: on a chain that settles or whose line is [`Line::Final`], the
-/// block below the line, whatever the start (the next step settles it; the
-/// confirmed block on [`Line::Final`]); else ([`Line::Depth`]) the start,
-/// refused when older than the tip less the depth.
-#[async_trait::async_trait]
-impl IntoIndex<WalletIndex> for WalletIndexTarget {
-    async fn index(&self) -> Result<WalletIndex> {
+    /// The index, from the tips: `requested_from` the start (the produced
+    /// tip when fresh), refused above the produced tip; the birthday: on a
+    /// chain that settles or whose line is [`Line::Final`], the block below
+    /// the line, whatever the start (the next step settles it; the
+    /// confirmed block on [`Line::Final`]); else ([`Line::Depth`]) the
+    /// start, refused when older than the tip less the depth.
+    ///
+    /// # Errors
+    ///
+    /// When the chain cannot answer, or refuses the start.
+    pub async fn index(&self) -> Result<WalletIndex> {
         let network = self.chain.network();
         ensure!(
             self.address.network == *network && self.asset.network() == network,
@@ -171,13 +164,12 @@ impl IntoIndex<WalletIndex> for WalletIndexTarget {
 /// Where wallet indexes are kept.
 #[async_trait::async_trait]
 pub trait WalletIndexStore: Send + Sync {
-    /// Keeps the index `index` becomes; one already kept keeps its birthday
-    /// and progress.
+    /// Keeps `index`; one already kept keeps its birthday and progress.
     ///
     /// # Errors
     ///
-    /// When the chain refuses the target, or the store cannot write.
-    async fn insert(&self, index: &dyn IntoIndex<WalletIndex>) -> Result<()>;
+    /// When the store cannot write.
+    async fn insert(&self, index: &WalletIndex) -> Result<()>;
 
     /// Every index of `network`, whatever its state.
     ///

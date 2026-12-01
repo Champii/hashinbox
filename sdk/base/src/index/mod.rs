@@ -1,7 +1,7 @@
 //! What the [`Indexer`](crate::Indexer) moves over a network's blocks: one
 //! kind of index each, a wallet's ([`WalletIndex`]) and a sent
 //! transaction's ([`TransactionIndex`]), with what both share:
-//! [`Progress`], [`Indexed`], [`IntoIndex`].
+//! [`Progress`], [`Indexed`].
 
 mod transaction;
 mod wallet;
@@ -66,18 +66,6 @@ pub trait Indexed {
             (Some(next), Some(last)) => next > last.position,
         }
     }
-}
-
-/// Something that becomes an index of kind `I`: a target, which the chain
-/// fills in, or a finished index, its own target.
-#[async_trait::async_trait]
-pub trait IntoIndex<I>: Send + Sync {
-    /// The index.
-    ///
-    /// # Errors
-    ///
-    /// When the chain cannot answer, or refuses the target.
-    async fn index(&self) -> error::Result<I>;
 }
 
 /// What one kind's `skip` did ([`crate::Indexes::skip`]).

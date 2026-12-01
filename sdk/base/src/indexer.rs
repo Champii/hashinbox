@@ -467,7 +467,8 @@ mod tests {
         let address = Address::new(network, address);
         let target = WalletIndexTarget::new(Arc::new(chain.clone()), address, asset)
             .with_birthday(Birthday::At(from));
-        WalletIndexStore::insert(memory, &target).await.unwrap();
+        let index = target.index().await.unwrap();
+        WalletIndexStore::insert(memory, &index).await.unwrap();
     }
 
     const fn at(index: &WalletIndex) -> Option<u64> {

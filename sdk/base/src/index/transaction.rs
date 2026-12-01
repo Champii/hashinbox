@@ -11,7 +11,7 @@ use tracing::Instrument as _;
 
 use error::{Result, ensure};
 
-use super::{CLOSES, IndexState, Indexed, IntoIndex, Progress, Skipped, behind, lowest_next};
+use super::{CLOSES, IndexState, Indexed, Progress, Skipped, behind, lowest_next};
 use crate::{Address, Chained, Indexes, Network, Networked, NotServed, Transaction, TransactionId};
 
 /// How far the blocks after a transaction's broadcast have been read for it.
@@ -132,15 +132,6 @@ impl Indexed for TransactionIndex {
     }
 }
 
-/// A finished index is its own target.
-#[async_trait::async_trait]
-impl IntoIndex<Self> for TransactionIndex {
-    async fn index(&self) -> Result<Self> {
-        let index = self.clone();
-        Ok(index)
-    }
-}
-
 impl Networked for TransactionIndex {
     fn network(&self) -> &Network {
         &self.transaction.network
@@ -148,7 +139,7 @@ impl Networked for TransactionIndex {
 }
 
 /// A transaction about to be broadcast, to be looked for in the blocks
-/// after; the chain fills in the rest ([`IntoIndex`]).
+/// after; the chain fills in the rest ([`Self::index`]).
 pub struct TransactionIndexTarget {
     chain: Arc<dyn Chained>,
     transaction: TransactionId,
@@ -172,13 +163,15 @@ impl TransactionIndexTarget {
         self.expires_height = Some(height);
         self
     }
-}
 
-/// `broadcasted_at` is the produced tip now: it is made just before the
-/// broadcast.
-#[async_trait::async_trait]
-impl IntoIndex<TransactionIndex> for TransactionIndexTarget {
-    async fn index(&self) -> Result<TransactionIndex> {
+    /// The index, `broadcasted_at` the produced tip now: it is made just
+    /// before the broadcast.
+    ///
+    /// # Errors
+    ///
+    /// When the chain cannot answer, or the transaction is of another
+    /// network.
+    pub async fn index(&self) -> Result<TransactionIndex> {
         let network = self.chain.network();
         ensure!(
             self.transaction.network == *network,
@@ -225,16 +218,11 @@ pub trait Confirmer: Networked + Send + Sync {
     async fn confirm(&self, id: &TransactionId, at: u64) -> Result<Option<Confirmed>>;
 }
 
-/// Where transaction indexes are kept.
+/// Where transaction indexes are kept, as the [`TransactionIndexer`] moves
+/// them, and the sends in flight. A sender writes and deletes its own
+/// indexes with its payment's rows, in its own write: not here.
 #[async_trait::async_trait]
 pub trait TransactionIndexStore: Send + Sync {
-    /// Keeps the index `index` becomes; one already kept stays as it is.
-    ///
-    /// # Errors
-    ///
-    /// When the chain cannot answer, or the store cannot write.
-    async fn insert(&self, index: &dyn IntoIndex<TransactionIndex>) -> Result<()>;
-
     /// Every index of `network`, whatever its state.
     ///
     /// # Errors
@@ -313,13 +301,6 @@ pub trait TransactionIndexStore: Send + Sync {
     /// When the store cannot write.
     async fn give_up(&self, index: &TransactionIndex) -> Result<()>;
 
-    /// Forgets `index`: its sender is done with it.
-    ///
-    /// # Errors
-    ///
-    /// When the store cannot write.
-    async fn delete(&self, index: &TransactionIndex) -> Result<()>;
-
     /// The transactions in flight that `sender` pays (a spent, burned or
     /// fee leg), as signed: an Ethereum sender's next nonce follows them,
     /// whatever a node's mempool shows.
@@ -337,10 +318,6 @@ pub struct NoTransactionIndexes;
 
 #[async_trait::async_trait]
 impl TransactionIndexStore for NoTransactionIndexes {
-    async fn insert(&self, _: &dyn IntoIndex<TransactionIndex>) -> Result<()> {
-        Ok(())
-    }
-
     async fn find_all(&self, _: &Network) -> Result<Vec<TransactionIndex>> {
         Ok(Vec::new())
     }
@@ -358,10 +335,6 @@ impl TransactionIndexStore for NoTransactionIndexes {
     }
 
     async fn give_up(&self, _: &TransactionIndex) -> Result<()> {
-        Ok(())
-    }
-
-    async fn delete(&self, _: &TransactionIndex) -> Result<()> {
         Ok(())
     }
 

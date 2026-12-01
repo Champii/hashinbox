@@ -66,8 +66,8 @@ use error::Wrap as _;
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use base::{
-    Address, Asset, Chain, Decimal, Fee, FeeLevel, IntoIndex as _, Network, Reason, Signer,
-    Tracking, TransactionError, TransactionErrorKind, TransactionIndex, TransactionIndexTarget,
+    Address, Asset, Chain, Decimal, Fee, FeeLevel, Network, Reason, Signer, Tracking,
+    TransactionError, TransactionErrorKind, TransactionIndex, TransactionIndexTarget,
     TransactionStatus, Transfer, WalletFactory,
 };
 use dsql::Conn;

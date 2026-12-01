@@ -2332,8 +2332,12 @@ async fn a_watched_address_opens_at_its_balance_and_a_new_one_at_zero() {
 pub(super) async fn watch_at(storage: &Stores, indexer: &Indexer, name: &str, from: u64) {
     let network = network();
     let target = WalletIndexTarget::new(indexer.chain(), address(&network, name), native(&network));
-    let target = target.with_birthday(Birthday::At(from));
-    WalletIndexStore::insert(storage, &target).await.unwrap();
+    let index = target
+        .with_birthday(Birthday::At(from))
+        .index()
+        .await
+        .unwrap();
+    WalletIndexStore::insert(storage, &index).await.unwrap();
 }
 
 /// alice, watched from 2 on a chain with balances at 20, final through 15:
@@ -2405,7 +2409,8 @@ async fn a_depth_line_with_final_at_the_tip_reads_blocks_and_settles_only_far_be
         native(&network),
     );
     let target = target.with_birthday(Birthday::At(2)).with_settle(true);
-    WalletIndexStore::insert(&storage, &target).await.unwrap();
+    let index = target.index().await.unwrap();
+    WalletIndexStore::insert(&storage, &index).await.unwrap();
     assert_eq!(
         progress(&storage).await,
         [("alice".to_owned(), 2, 19, None)]
@@ -3364,7 +3369,7 @@ async fn paused_send(storage: &Stores, db: &Db) -> Vec<Block> {
     sent.state = TransactionState::Pending;
     sent.order = None;
     record(db, &sent).await;
-    look_for(storage, "s", 900, None).await;
+    look_for(db, "s", 900, None).await;
     idle(&jumping(
         storage,
         Served::new(chain[..=1_000].to_vec(), FINALITY),
@@ -3530,8 +3535,9 @@ async fn a_prune_after_a_jump_keeps_the_archived_coins_and_a_later_spend_of_one_
 }
 
 /// `txid` of the test network looked for from `from` (design 085),
-/// expiring past height `expires` (none: never).
-pub(super) async fn look_for(storage: &Stores, txid: &str, from: u64, expires: Option<u64>) {
+/// expiring past height `expires` (none: never), written as its broadcast
+/// job writes it.
+pub(super) async fn look_for(db: &Db, txid: &str, from: u64, expires: Option<u64>) {
     let index = base::TransactionIndex {
         transaction: TransactionId::new(network(), txid),
         broadcasted_at: from,
@@ -3541,9 +3547,11 @@ pub(super) async fn look_for(storage: &Stores, txid: &str, from: u64, expires: O
         progress: Progress::default(),
         confirmed: None,
     };
-    base::TransactionIndexStore::insert(storage, &index)
-        .await
-        .unwrap();
+    dsql::with_conn(db, async |c| {
+        crate::models::transaction_index::db::insert(c, &index).await
+    })
+    .await
+    .unwrap();
 }
 
 /// Each transaction index of the test network: its txid, the position it
@@ -3575,10 +3583,10 @@ pub(super) async fn looked_for(
 #[tokio::test]
 async fn a_transaction_index_reads_on_finds_its_transaction_and_a_reorg_clears_it() {
     use IndexState::Indexing;
-    let (storage, _db, directory) = seeded().await;
+    let (storage, db, directory) = seeded().await;
     let network = network();
-    look_for(&storage, "s", 2, None).await;
-    look_for(&storage, "t", 2, None).await;
+    look_for(&db, "s", 2, None).await;
+    look_for(&db, "t", 2, None).await;
     let paid = || payment(&network, "s", "dave", 1, None);
     let mut chain = quiet(&network, 6);
     chain[4] = block(&network, 4, 0, vec![paid()]);
@@ -3654,7 +3662,7 @@ async fn our_send_in_a_reorged_block_goes_back_to_pending_and_is_found_again() {
         coin: Some(coin(&network, "f", 0)),
     });
     record(&db, &spend).await;
-    look_for(&storage, "s", 2, None).await;
+    look_for(&db, "s", 2, None).await;
     let mut mined = spend.clone();
     mined.state = TransactionState::Succeeded;
     mined.order = Some(0);
@@ -3774,8 +3782,8 @@ async fn an_index_capped_on_a_skipped_slot_reads_on() {
 async fn a_transaction_index_is_found_or_reverted_by_its_outcome() {
     let (storage, db, _directory) = seeded().await;
     let network = network();
-    look_for(&storage, "s", 2, None).await;
-    look_for(&storage, "t", 2, None).await;
+    look_for(&db, "s", 2, None).await;
+    look_for(&db, "t", 2, None).await;
     let mut reverted = payment(&network, "s", "dave", 1, None);
     reverted.state = TransactionState::Reverted(None);
     let mut chain = quiet(&network, 6);
@@ -3855,8 +3863,8 @@ async fn the_indexer_reads_a_transaction_index_on_past_its_expiry() {
     use IndexState::Indexing;
     let (storage, db, _directory) = seeded().await;
     let network = network();
-    look_for(&storage, "s", 2, Some(4)).await;
-    look_for(&storage, "t", 2, None).await;
+    look_for(&db, "s", 2, Some(4)).await;
+    look_for(&db, "t", 2, None).await;
     index(&storage, &quiet(&network, 7)).await;
     assert_eq!(
         looked_for(&storage).await,
@@ -3894,7 +3902,7 @@ async fn pruning_deletes_the_blocks_a_settled_transaction_index_reached() {
     BlockStore::insert(&storage, &empty(&network, 0, 20, 0))
         .await
         .unwrap();
-    look_for(&storage, "s", 2, None).await;
+    look_for(&db, "s", 2, None).await;
     let s = base::TransactionIndexStore::find_all(&storage, &network)
         .await
         .unwrap()
@@ -3931,10 +3939,10 @@ async fn pruning_deletes_the_blocks_a_settled_transaction_index_reached() {
 #[tokio::test]
 async fn a_transaction_index_behind_the_final_block_settles_at_what_the_chain_confirms() {
     use IndexState::Indexing;
-    let (storage, _db, directory) = seeded().await;
+    let (storage, db, directory) = seeded().await;
     let network = network();
     for txid in ["s", "t", "u"] {
-        look_for(&storage, txid, 2, None).await;
+        look_for(&db, txid, 2, None).await;
     }
     let confirms = Arc::new(Confirms::new(network.clone()));
     confirms.set("s", Some((15, Some(12), false)));
@@ -3968,7 +3976,7 @@ async fn a_transaction_index_behind_the_depth_line_is_given_up_and_its_payment_f
     let (storage, db, directory) = seeded().await;
     let network = network();
     record(&db, &pending(&network, "s", "bob", 1)).await;
-    look_for(&storage, "s", 850, None).await;
+    look_for(&db, "s", 850, None).await;
     idle(&jumping(
         &storage,
         Served::new(quiet(&network, 1_000), FINALITY),
