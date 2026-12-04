@@ -246,13 +246,17 @@ pub(crate) mod db {
 
     /// How many triggers are kept, and how many of them are enabled.
     pub(crate) async fn count(conn: &mut Conn) -> QueryResult<(i64, i64)> {
-        triggers::table
-            .select(diesel::dsl::sql::<(
-                diesel::sql_types::BigInt,
-                diesel::sql_types::BigInt,
-            )>("COUNT(*), COALESCE(SUM(enabled), 0)"))
+        use diesel::{
+            dsl::{case_when, count_star, sum},
+            sql_types::Integer,
+        };
+
+        let enabled = case_when(triggers::enabled, 1.into_sql::<Integer>());
+        let (all, enabled): (i64, Option<i64>) = triggers::table
+            .select((count_star(), sum(enabled)))
             .get_result(conn)
-            .await
+            .await?;
+        Ok((all, enabled.unwrap_or(0)))
     }
 
     /// The trigger `id`.

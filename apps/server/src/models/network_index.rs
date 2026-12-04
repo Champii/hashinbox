@@ -57,30 +57,11 @@ pub(crate) mod db {
     use super::*;
     use diesel::{
         prelude::*,
-        sql_types::{BigInt, Nullable, Text},
+        sql_types::{BigInt, Bool, Nullable},
     };
     use dsql::{Conn, prelude::RunQueryDsl};
 
     use crate::models::{int, schema::network_index};
-
-    /// The `INSERT` of one step: `?1`..`?7` its tip, confirmed, indexed,
-    /// `checked_at` and counters, `?8`, `?9` its network ([`upsert`]).
-    const SAVE: &str = "
-        INSERT INTO network_index
-            (chain, network, tip, confirmed, indexed, checked_at, blocks, reorgs, failures)
-        VALUES (?8, ?9, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
-        ON CONFLICT (chain, network) DO UPDATE
-        SET checked_at = IIF(
-                ?1 > tip OR (?6 > 0 AND ?1 IS NOT tip),
-                ?4,
-                checked_at
-            ),
-            tip = IIF(?1 > tip OR ?6 > 0, ?1, tip),
-            confirmed = IIF(?2 > confirmed OR ?6 > 0, ?2, confirmed),
-            indexed = COALESCE(?3, indexed),
-            blocks = blocks + ?5,
-            reorgs = reorgs + ?6,
-            failures = failures + ?7";
 
     /// Writes one step ([`NetworkIndex::step`]) to `network`'s row, the row
     /// made by the first. `tip` and `confirmed` only move forward, unless the
@@ -97,17 +78,50 @@ pub(crate) mod db {
         network: &base::Network,
         step: &NetworkIndex,
     ) -> error::Result<()> {
+        use diesel::dsl::case_when;
+        use network_index::{blocks, checked_at, confirmed, failures, indexed, reorgs, tip};
+
         let position = |value: Option<u64>| value.map(int).transpose();
-        diesel::sql_query(SAVE)
-            .bind::<BigInt, _>(int(step.tip)?)
-            .bind::<BigInt, _>(int(step.confirmed)?)
-            .bind::<Nullable<BigInt>, _>(position(step.indexed)?)
-            .bind::<Nullable<BigInt>, _>(position(step.checked_at)?)
-            .bind::<BigInt, _>(int(step.blocks)?)
-            .bind::<BigInt, _>(int(step.reorgs)?)
-            .bind::<BigInt, _>(int(step.failures)?)
-            .bind::<Text, _>(network.chain.as_str())
-            .bind::<Text, _>(&network.name)
+        let (new_tip, new_confirmed) = (int(step.tip)?, int(step.confirmed)?);
+        let (new_indexed, new_checked_at) = (position(step.indexed)?, position(step.checked_at)?);
+        let (new_blocks, new_reorgs, new_failures) =
+            (int(step.blocks)?, int(step.reorgs)?, int(step.failures)?);
+        let reorged = || (new_reorgs > 0).into_sql::<Bool>();
+        let known = new_indexed.into_sql::<Nullable<BigInt>>();
+        diesel::insert_into(network_index::table)
+            .values((
+                network_index::chain.eq(network.chain.as_str()),
+                network_index::network.eq(&network.name),
+                tip.eq(new_tip),
+                confirmed.eq(new_confirmed),
+                indexed.eq(new_indexed),
+                checked_at.eq(new_checked_at),
+                blocks.eq(new_blocks),
+                reorgs.eq(new_reorgs),
+                failures.eq(new_failures),
+            ))
+            .on_conflict((network_index::chain, network_index::network))
+            .do_update()
+            .set((
+                checked_at.eq(case_when(
+                    tip.lt(new_tip).or(reorged().and(tip.ne(new_tip))),
+                    new_checked_at.into_sql::<Nullable<BigInt>>(),
+                )
+                .otherwise(checked_at)),
+                tip.eq(
+                    case_when(tip.lt(new_tip).or(reorged()), new_tip.into_sql::<BigInt>())
+                        .otherwise(tip),
+                ),
+                confirmed.eq(case_when(
+                    confirmed.lt(new_confirmed).or(reorged()),
+                    new_confirmed.into_sql::<BigInt>(),
+                )
+                .otherwise(confirmed)),
+                indexed.eq(case_when(known.is_not_null(), known).otherwise(indexed)),
+                blocks.eq(blocks + new_blocks),
+                reorgs.eq(reorgs + new_reorgs),
+                failures.eq(failures + new_failures),
+            ))
             .execute(conn)
             .await?;
         Ok(())

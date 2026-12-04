@@ -9,8 +9,7 @@ use diesel::{
     deserialize::FromSqlRow,
     expression::AsExpression,
     prelude::*,
-    sql_types::{BigInt, Nullable, Text},
-    sqlite::Sqlite,
+    sql_types::{BigInt, Text},
 };
 use error::{Context as _, ensure};
 
@@ -115,21 +114,8 @@ fn shown_reason<S: serde::Serializer>(
 /// A kept transaction: its `transaction` row and its kept legs. The API
 /// shows it as is. Read in one query: its legs come as a JSON array SQLite
 /// builds (`legs`).
-#[derive(
-    Clone,
-    Debug,
-    Insertable,
-    AsChangeset,
-    Queryable,
-    QueryableByName,
-    serde::Serialize,
-    utoipa::ToSchema,
-)]
-#[diesel(
-    table_name = transactions,
-    treat_none_as_null = true,
-    check_for_backend(Sqlite)
-)]
+#[derive(Clone, Debug, Insertable, AsChangeset, Queryable, serde::Serialize, utoipa::ToSchema)]
+#[diesel(table_name = transactions, treat_none_as_null = true)]
 pub(crate) struct Transaction {
     /// `{chain}.{network}.{txid}`.
     #[schema(value_type = String)]
@@ -160,12 +146,7 @@ pub(crate) struct Transaction {
     /// Its block's position; null while pending.
     pub(crate) position: Option<i64>,
     /// Its kept legs, in order.
-    #[diesel(
-        skip_insertion,
-        skip_update,
-        sql_type = Text,
-        deserialize_as = Json<Vec<Leg>>
-    )]
+    #[diesel(skip_insertion, skip_update, deserialize_as = Json<Vec<Leg>>)]
     pub(crate) legs: Vec<Leg>,
 }
 
@@ -285,6 +266,8 @@ pub(crate) mod db {
     #[allow(clippy::wildcard_imports, reason = "the model file's own items")]
     use super::*;
     use dsql::{Conn, Page, prelude::RunQueryDsl};
+
+    use crate::db::coalesce;
 
     /// Keeps pending `transaction`, this server's send, with its legs of kept wallet indexes (the others are dropped
     /// from it); a no-op when its txid is kept, pending or mined. Its
@@ -465,15 +448,24 @@ pub(crate) mod db {
     /// Of every network: how many transactions are kept mined, how many
     /// of those reverted, and how many are pending.
     pub(crate) async fn count(conn: &mut Conn) -> QueryResult<(i64, i64, i64)> {
-        transactions::table
-            .select(diesel::dsl::sql::<(BigInt, BigInt, BigInt)>(
-                r#"
-                COUNT(block),
-                COALESCE(SUM(block IS NOT NULL AND state = 2), 0),
-                COALESCE(SUM(block IS NULL), 0)"#,
+        use diesel::{
+            dsl::{case_when, count, sum},
+            sql_types::Integer,
+        };
+
+        let one = || 1.into_sql::<Integer>();
+        let reverted = transactions::block
+            .is_not_null()
+            .and(transactions::state.eq(2));
+        let (mined, reverted, pending): (i64, Option<i64>, Option<i64>) = transactions::table
+            .select((
+                count(transactions::block),
+                sum(case_when(reverted, one())),
+                sum(case_when(transactions::block.is_null(), one())),
             ))
             .get_result(conn)
-            .await
+            .await?;
+        Ok((mined, reverted.unwrap_or(0), pending.unwrap_or(0)))
     }
 
     /// How many kept transactions of every network are mined in blocks
@@ -507,35 +499,29 @@ pub(crate) mod db {
             (0, 0, 0, None),
             |(position, order, broadcasted_at, txid)| (position, order, broadcasted_at, Some(txid)),
         );
-        diesel::sql_query(
-            r#"
-            SELECT
-                t.*
-            FROM transaction_with_legs t
-            WHERE t.chain = ?1
-              AND t.network = ?2
-              AND (?6 IS NULL OR (
-                  COALESCE(t.position, 9223372036854775807),
-                  COALESCE(t."order", 0),
-                  COALESCE(t.broadcasted_at, 0),
-                  t.txid
-              ) < (?3, ?4, ?5, ?6))
-            ORDER BY
-                COALESCE(t.position, 9223372036854775807) DESC,
-                COALESCE(t."order", 0) DESC,
-                COALESCE(t.broadcasted_at, 0) DESC,
-                t.txid DESC
-            LIMIT ?7"#,
-        )
-        .bind::<Text, _>(network.chain.as_str())
-        .bind::<Text, _>(&network.name)
-        .bind::<BigInt, _>(position)
-        .bind::<BigInt, _>(order)
-        .bind::<BigInt, _>(broadcasted_at)
-        .bind::<Nullable<Text>, _>(txid)
-        .bind::<BigInt, _>(page.limit)
-        .load(conn)
-        .await
+        use transaction_with_legs as t;
+
+        let mined = coalesce(t::position, i64::MAX);
+        let in_block = coalesce(t::order, 0_i64);
+        let broadcast = coalesce(t::broadcasted_at, 0_i64);
+        let mut query = t::table
+            .filter(t::chain.eq(network.chain.as_str()))
+            .filter(t::network.eq(&network.name))
+            .order((
+                mined.desc(),
+                in_block.desc(),
+                broadcast.desc(),
+                t::txid.desc(),
+            ))
+            .limit(page.limit)
+            .into_boxed();
+        if let Some(txid) = txid {
+            // (mined, in_block, broadcast, txid) < the key, part by part.
+            let rest = dsql::before((broadcast, t::txid), (broadcasted_at, txid));
+            let rest = in_block.lt(order).or(in_block.eq(order).and(rest));
+            query = query.filter(mined.lt(position).or(mined.eq(position).and(rest)));
+        }
+        query.load(conn).await
     }
 
     /// At most `page.limit` pending transactions of `network` (its mempool),
@@ -551,27 +537,20 @@ pub(crate) mod db {
             .map_or((0, None), |(_, _, broadcasted_at, txid)| {
                 (broadcasted_at, Some(txid))
             });
-        diesel::sql_query(
-            r#"
-            SELECT
-                t.*
-            FROM transaction_with_legs t
-            WHERE t.chain = ?1
-              AND t.network = ?2
-              AND t.block IS NULL
-              AND (?4 IS NULL OR (COALESCE(t.broadcasted_at, 0), t.txid) > (?3, ?4))
-            ORDER BY
-                COALESCE(t.broadcasted_at, 0),
-                t.txid
-            LIMIT ?5"#,
-        )
-        .bind::<Text, _>(network.chain.as_str())
-        .bind::<Text, _>(&network.name)
-        .bind::<BigInt, _>(broadcasted_at)
-        .bind::<Nullable<Text>, _>(txid)
-        .bind::<BigInt, _>(page.limit)
-        .load(conn)
-        .await
+        use transaction_with_legs as t;
+
+        let broadcast = coalesce(t::broadcasted_at, 0_i64);
+        let mut query = t::table
+            .filter(t::chain.eq(network.chain.as_str()))
+            .filter(t::network.eq(&network.name))
+            .filter(t::block.is_null())
+            .order((broadcast, t::txid))
+            .limit(page.limit)
+            .into_boxed();
+        if let Some(txid) = txid {
+            query = query.filter(dsql::after((broadcast, t::txid), (broadcasted_at, txid)));
+        }
+        query.load(conn).await
     }
 
     /// At most `page.limit` transactions of block `block` (an id), with
@@ -584,24 +563,18 @@ pub(crate) mod db {
         let (order, txid) = page
             .after
             .map_or((0, None), |(_, order, _, txid)| (order, Some(txid)));
-        diesel::sql_query(
-            r#"
-            SELECT
-                t.*
-            FROM transaction_with_legs t
-            WHERE t.block = ?1
-              AND (?3 IS NULL OR (COALESCE(t."order", 0), t.txid) > (?2, ?3))
-            ORDER BY
-                COALESCE(t."order", 0),
-                t.txid
-            LIMIT ?4"#,
-        )
-        .bind::<Text, _>(block.as_ref())
-        .bind::<BigInt, _>(order)
-        .bind::<Nullable<Text>, _>(txid)
-        .bind::<BigInt, _>(page.limit)
-        .load(conn)
-        .await
+        use transaction_with_legs as t;
+
+        let in_block = coalesce(t::order, 0_i64);
+        let mut query = t::table
+            .filter(t::block.eq(block.as_ref()))
+            .order((in_block, t::txid))
+            .limit(page.limit)
+            .into_boxed();
+        if let Some(txid) = txid {
+            query = query.filter(dsql::after((in_block, t::txid), (order, txid)));
+        }
+        query.load(conn).await
     }
 
     /// The pending transactions `sender` pays from (a leg of it spent,
@@ -610,27 +583,20 @@ pub(crate) mod db {
         conn: &mut Conn,
         sender: &base::Address,
     ) -> QueryResult<Vec<Transaction>> {
-        diesel::sql_query(
-            r#"
-            SELECT
-                t.*
-            FROM transaction_with_legs t
-            WHERE t.chain = ?1
-              AND t.network = ?2
-              AND t.block IS NULL
-              AND EXISTS (
-                  SELECT 1
-                  FROM leg l
-                  WHERE l."transaction" = t.id
-                    AND l.address = ?3
-                    AND l.kind IN (1, 2, 4)
-              )"#,
-        )
-        .bind::<Text, _>(sender.network.chain.as_str())
-        .bind::<Text, _>(&sender.network.name)
-        .bind::<Text, _>(&sender.value)
-        .load(conn)
-        .await
+        use schema::leg;
+        use transaction_with_legs as t;
+
+        let pays = leg::table
+            .filter(leg::transaction.eq(t::id.nullable()))
+            .filter(leg::address.eq(&sender.value))
+            .filter(leg::kind.eq_any([1, 2, 4]));
+        t::table
+            .filter(t::chain.eq(sender.network.chain.as_str()))
+            .filter(t::network.eq(&sender.network.name))
+            .filter(t::block.is_null())
+            .filter(diesel::dsl::exists(pays))
+            .load(conn)
+            .await
     }
 
     /// Deletes the pending transactions `ids`, their legs with them (the

@@ -540,6 +540,8 @@ fn triggers_and_their_runs_are_stored() {
     };
     insert().unwrap();
     assert!(insert().is_err());
+    let count = async |conn: &mut dsql::Conn| trigger::db::count(conn).await;
+    assert_eq!(store.run(count).unwrap(), (1, 1), "kept, enabled");
     let found = store
         .run(async |conn| trigger::db::find_enabled(conn, &network()).await)
         .unwrap();
@@ -555,6 +557,15 @@ fn triggers_and_their_runs_are_stored() {
         .unwrap();
     assert_eq!(found[0].last_run, Some(20));
     assert!(start_run(&mut store, "missing", 10).is_err());
+    let started = |after: Option<i64>, store: &mut Store| -> Vec<i64> {
+        let page = dsql::Page { after, limit: 1 };
+        let runs = store
+            .run(async |conn| trigger_run::db::find_page(conn, "sweep", page).await)
+            .unwrap();
+        runs.iter().map(|run| run.started_at).collect()
+    };
+    assert_eq!(started(None, &mut store), [20], "latest first");
+    assert_eq!(started(Some(20), &mut store), [10], "then older");
 
     // A round's last is kept only while the trigger is still enabled: a
     // round that read it before a pause keeps nothing (its save queues
@@ -572,6 +583,7 @@ fn triggers_and_their_runs_are_stored() {
         .sql(r#"UPDATE "trigger" SET enabled = 0 WHERE id = 'sweep'"#)
         .unwrap();
     assert_eq!(store.run(keep).unwrap(), 0);
+    assert_eq!(store.run(count).unwrap(), (1, 0), "kept, paused");
 
     let deleted = store
         .run(async |conn| {

@@ -224,7 +224,7 @@ pub(crate) mod db {
     use diesel::{
         dsl::sql,
         prelude::*,
-        sql_types::{BigInt, Binary, Bool, Nullable, Text},
+        sql_types::{BigInt, Bool, Nullable, Text},
         sqlite::Sqlite,
     };
     use dsql::{Conn, Page, prelude::RunQueryDsl};
@@ -440,63 +440,44 @@ pub(crate) mod db {
     pub(crate) async fn insert(conn: &mut Conn, wallet: &Wallet) -> QueryResult<bool> {
         let secret = wallet.secret.0.as_ref().map(|key| key.as_bytes());
         // A new row; nothing when its id is kept.
-        let created = diesel::sql_query(
-            "
-            INSERT INTO wallet (
-                id,
-                chain,
-                network,
-                address,
-                curve,
-                secret,
-                external_id
-            )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-            ON CONFLICT (id) DO NOTHING",
-        )
-        .bind::<Text, _>(&wallet.id)
-        .bind::<Text, _>(&wallet.chain)
-        .bind::<Text, _>(&wallet.network)
-        .bind::<Text, _>(&wallet.address)
-        .bind::<Nullable<Text>, _>(wallet.curve.as_deref())
-        .bind::<Nullable<Binary>, _>(secret)
-        .bind::<Nullable<Text>, _>(wallet.external_id.as_deref())
-        .execute(conn)
-        .await?
+        let created = diesel::insert_into(wallet::table)
+            .values((
+                wallet::id.eq(&wallet.id),
+                wallet::chain.eq(&wallet.chain),
+                wallet::network.eq(&wallet.network),
+                wallet::address.eq(&wallet.address),
+                wallet::curve.eq(wallet.curve.as_deref()),
+                wallet::secret.eq(secret),
+                wallet::external_id.eq(wallet.external_id.as_deref()),
+            ))
+            .on_conflict(wallet::id)
+            .do_nothing()
+            .execute(conn)
+            .await?
             > 0;
-        if !created {
-            // The key `?2`, `?3` (if any) of kept watch-only row `?1`; a kept key
-            // stays.
-            diesel::sql_query(
-                "
-                UPDATE wallet
-                SET curve = ?2,
-                    secret = ?3
-                WHERE id = ?1
-                  AND secret IS NULL
-                  AND ?3 IS NOT NULL",
-            )
-            .bind::<Text, _>(&wallet.id)
-            .bind::<Nullable<Text>, _>(wallet.curve.as_deref())
-            .bind::<Nullable<Binary>, _>(secret)
-            .execute(conn)
-            .await?;
-            // The external id `?2` (if any) of kept row `?1` that has none; a
-            // kept one stays.
-            diesel::sql_query(
-                "
-                UPDATE wallet
-                SET external_id = ?2
-                WHERE id = ?1
-                  AND external_id IS NULL
-                  AND ?2 IS NOT NULL",
-            )
-            .bind::<Text, _>(&wallet.id)
-            .bind::<Nullable<Text>, _>(wallet.external_id.as_deref())
-            .execute(conn)
-            .await?;
+        if created {
+            return Ok(true);
         }
-        Ok(created)
+        let kept = wallet::table.find(wallet.id.as_ref());
+        // The key (if any) of a kept watch-only row; a kept key stays.
+        if let Some(secret) = secret {
+            diesel::update(kept.filter(wallet::secret.is_null()))
+                .set((
+                    wallet::curve.eq(wallet.curve.as_deref()),
+                    wallet::secret.eq(secret),
+                ))
+                .execute(conn)
+                .await?;
+        }
+        // The external id (if any) of a kept row that has none; a kept one
+        // stays.
+        if let Some(external_id) = &wallet.external_id {
+            diesel::update(kept.filter(wallet::external_id.is_null()))
+                .set(wallet::external_id.eq(external_id))
+                .execute(conn)
+                .await?;
+        }
+        Ok(false)
     }
 
     /// The signer of wallet `id`; `None` when it is watch-only.

@@ -7,7 +7,6 @@ use ::trigger::selection::{Index, Selector};
 use base::{Address, Addressed, Asset, Chain, Decimal, Network, Networked, Progress};
 use diesel::{
     deserialize::FromSqlRow,
-    dsl::sql,
     expression::AsExpression,
     prelude::*,
     sql_types::{BigInt, Nullable, Text},
@@ -268,8 +267,8 @@ pub(crate) mod db {
     /// A [`WalletIndex`] as read: a row of [`get_at_tip`] or [`find_selected`], or
     /// one object of a wallet read's `indexes` (SQLite builds the same fields
     /// as JSON).
-    #[derive(QueryableByName, Deserialize)]
-    #[diesel(table_name = wallet_index_with_balance)]
+    #[derive(Queryable, QueryableByName, Selectable, Deserialize)]
+    #[diesel(table_name = wallet_index_with_balance, check_for_backend(Sqlite))]
     pub(crate) struct IndexRow {
         id: WalletIndexId,
         wallet_id: WalletId,
@@ -280,16 +279,12 @@ pub(crate) mod db {
         state: i32,
         reason: Option<String>,
         indexed_through: Option<i64>,
-        #[diesel(sql_type = Nullable<BigInt>)]
         behind_tip: Option<i64>,
-        #[diesel(sql_type = Nullable<BigInt>)]
         finality_at: Option<i64>,
         balance_confirmed: Option<String>,
         balance_confirmed_received: Option<String>,
         balance_confirmed_sent: Option<String>,
-        #[diesel(sql_type = Nullable<Text>)]
         balance_confirmed_received_usd: Option<String>,
-        #[diesel(sql_type = Nullable<Text>)]
         balance_confirmed_sent_usd: Option<String>,
         balance_confirmed_spendable: Option<String>,
         balance_pending: Option<String>,
@@ -338,17 +333,12 @@ pub(crate) mod db {
         conn: &mut Conn,
         id: impl AsRef<str>,
     ) -> error::Result<WalletIndex> {
-        diesel::sql_query(
-            "
-            SELECT
-                *
-            FROM wallet_index_with_balance
-            WHERE id = ?1",
-        )
-        .bind::<Text, _>(id.as_ref())
-        .get_result::<IndexRow>(conn)
-        .await?
-        .try_into()
+        wallet_index_with_balance::table
+            .find(id.as_ref())
+            .select(IndexRow::as_select())
+            .get_result(conn)
+            .await?
+            .try_into()
     }
 
     /// `state` as stored, a transaction index's too.
@@ -372,19 +362,6 @@ pub(crate) mod db {
             2 => base::IndexState::NoData,
             _ => bail!(Internal, "a stored index state {code} is unknown"),
         })
-    }
-
-    #[derive(QueryableByName)]
-    struct Next {
-        #[diesel(sql_type = Nullable<BigInt>)]
-        next: Option<i64>,
-    }
-
-    /// An index's id.
-    #[derive(QueryableByName)]
-    struct IndexId {
-        #[diesel(sql_type = Text)]
-        id: String,
     }
 
     /// Keeps `index` of its kept wallet; an index already kept keeps its
@@ -421,59 +398,34 @@ pub(crate) mod db {
         conn: &mut Conn,
         wanted: impl IntoIterator<Item = (&'a Address, &'a Asset)>,
     ) -> QueryResult<Vec<(Address, Asset)>> {
-        use diesel::sql_types::Text;
+        use wallet_index_with_balance as wi;
 
-        #[derive(QueryableByName)]
-        struct Held {
-            #[diesel(sql_type = Text)]
-            chain: String,
-            #[diesel(sql_type = Text)]
-            network: String,
-            #[diesel(sql_type = Text)]
-            address: String,
-            #[diesel(sql_type = Text)]
-            asset: String,
-        }
-
-        let wanted: Vec<[&str; 4]> = wanted
+        // A pair whose parts hold a dot has no id: it is never kept.
+        let ids: Vec<String> = wanted
             .into_iter()
-            .map(|(address, asset)| {
-                let network = &address.network;
-                [
-                    network.chain.as_str(),
-                    &network.name,
-                    &address.value,
-                    &asset.id,
-                ]
-            })
+            .filter_map(|(address, asset)| WalletIndexId::of(address, asset).ok())
+            .map(String::from)
             .collect();
-        if wanted.is_empty() {
+        if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let wanted = serde_json::to_string(&wanted)
-            .map_err(|error| diesel::result::Error::SerializationError(Box::new(error)))?;
-        let held: Vec<Held> = diesel::sql_query(
-            "SELECT chain, network, address, asset
-             FROM wallet_index_with_balance
-             WHERE (chain, network, address, asset) IN (
-                SELECT value ->> 0, value ->> 1, value ->> 2, value ->> 3
-                FROM json_each(?1)
-               )
-               AND keyed
-               AND balance_pending != '0' AND balance_pending NOT LIKE '-%'",
-        )
-        .bind::<Text, _>(wanted)
-        .load(conn)
-        .await?;
+        let held: Vec<(String, String, String, String)> = wi::table
+            .filter(wi::id.eq_any(ids))
+            .filter(wi::keyed)
+            .filter(wi::balance_pending.ne("0"))
+            .filter(wi::balance_pending.not_like("-%"))
+            .select((wi::chain, wi::network, wi::address, wi::asset))
+            .load(conn)
+            .await?;
         Ok(held
             .into_iter()
-            .map(|held| {
-                let network = Network::new(base::Chain::new(held.chain), held.network);
+            .map(|(chain, network, address, asset)| {
+                let network = Network::new(base::Chain::new(chain), network);
                 let asset = Asset {
                     network: network.clone(),
-                    id: held.asset,
+                    id: asset,
                 };
-                (Address::new(network, held.address), asset)
+                (Address::new(network, address), asset)
             })
             .collect())
     }
@@ -481,7 +433,7 @@ pub(crate) mod db {
     /// How many distinct wallets of every network are indexed.
     pub(crate) async fn count_addresses(conn: &mut Conn) -> QueryResult<i64> {
         wallet_index::table
-            .select(sql::<BigInt>("COUNT(DISTINCT wallet_id)"))
+            .select(diesel::dsl::count(wallet_index::wallet_id).aggregate_distinct())
             .get_result(conn)
             .await
     }
@@ -508,7 +460,11 @@ pub(crate) mod db {
 
     /// An index's next position: the one after the position it is indexed
     /// through, or its birthday while it has not started.
-    const NEXT: &str = "COALESCE(wallet_index.indexed_at + 1, wallet_index.birthday)";
+    macro_rules! next {
+        () => {
+            crate::db::coalesce(wallet_index::indexed_at + 1, wallet_index::birthday)
+        };
+    }
 
     /// `network`'s indexing indexes whose next position is below `below`,
     /// furthest behind first, at most `limit`.
@@ -527,9 +483,9 @@ pub(crate) mod db {
             .filter(wallet::chain.eq(network.chain.as_str()))
             .filter(wallet::network.eq(&network.name))
             .filter(wallet_index::state.eq(code(base::IndexState::Indexing)))
-            .filter(sql::<BigInt>(NEXT).lt(below))
+            .filter(next!().lt(below))
             .select(Row::as_select())
-            .order((sql::<BigInt>(NEXT), wallet::address, wallet_index::asset))
+            .order((next!(), wallet::address, wallet_index::asset))
             .limit(limit)
             .load(conn)
             .await?;
@@ -544,31 +500,18 @@ pub(crate) mod db {
         from: i64,
         through: Option<i64>,
     ) -> QueryResult<Option<i64>> {
-        // The lowest next position of a network's indexing (state 0)
-        // indexes, at or above a bound and at or below another (NULL: none).
-        let row: Next = diesel::sql_query(
-            "
-            SELECT
-                MIN(n) AS next
-            FROM (
-                SELECT
-                    COALESCE(wi.indexed_at + 1, wi.birthday) AS n
-                FROM wallet_index wi
-                JOIN wallet w ON w.id = wi.wallet_id
-                WHERE w.chain = ?1
-                  AND w.network = ?2
-                  AND wi.state = 0
-            )
-            WHERE n >= ?3
-              AND (?4 IS NULL OR n <= ?4)",
-        )
-        .bind::<Text, _>(network.chain.as_str())
-        .bind::<Text, _>(&network.name)
-        .bind::<BigInt, _>(from)
-        .bind::<Nullable<BigInt>, _>(through)
-        .get_result(conn)
-        .await?;
-        Ok(row.next)
+        let mut query = wallet_index::table
+            .inner_join(wallet::table)
+            .filter(wallet::chain.eq(network.chain.as_str()))
+            .filter(wallet::network.eq(&network.name))
+            .filter(wallet_index::state.eq(code(base::IndexState::Indexing)))
+            .filter(next!().ge(from))
+            .select(diesel::dsl::min(next!()))
+            .into_boxed();
+        if let Some(through) = through {
+            query = query.filter(next!().le(through));
+        }
+        query.get_result(conn).await
     }
 
     /// Moves every index `block` (kept) applies to onto its position;
@@ -583,31 +526,29 @@ pub(crate) mod db {
         // unset with its parent below the birthday (none: the chain's
         // first). By the chain's links, not the kept blocks: an index never
         // skips a block nobody kept.
-        let rows: Vec<IndexId> = diesel::sql_query(
-            "
-            UPDATE wallet_index
-            SET indexed_at = ?3
-            WHERE state = 0
-              AND birthday <= ?3
-              AND wallet_id IN (
-                  SELECT id
-                  FROM wallet
-                  WHERE chain = ?1
-                    AND network = ?2
-              )
-              AND (
-                  (indexed_at >= ?4 AND indexed_at < ?3)
-                  OR (indexed_at IS NULL AND (?4 IS NULL OR ?4 < birthday))
-              )
-            RETURNING id",
+        use wallet_index::{birthday, indexed_at};
+
+        let wallets = wallet::table
+            .filter(wallet::chain.eq(&block.chain))
+            .filter(wallet::network.eq(&block.network))
+            .select(wallet::id);
+        let parent = block.parent_position.into_sql::<Nullable<BigInt>>();
+        let from_parent = indexed_at.ge(parent).and(indexed_at.lt(block.position));
+        let unstarted = indexed_at
+            .is_null()
+            .and(parent.is_null().or(birthday.nullable().gt(parent)));
+        let ids: Vec<String> = diesel::update(
+            wallet_index::table
+                .filter(wallet_index::state.eq(code(base::IndexState::Indexing)))
+                .filter(birthday.le(block.position))
+                .filter(wallet_index::wallet_id.eq_any(wallets))
+                .filter(from_parent.or(unstarted)),
         )
-        .bind::<Text, _>(&block.chain)
-        .bind::<Text, _>(&block.network)
-        .bind::<BigInt, _>(block.position)
-        .bind::<Nullable<BigInt>, _>(block.parent_position)
+        .set(indexed_at.eq(block.position))
+        .returning(wallet_index::id)
         .load(conn)
         .await?;
-        Ok(rows.into_iter().map(|row| row.id).collect())
+        Ok(ids.into_iter().collect())
     }
 
     /// Of `ids`, the indexes behind `mined`: indexed through a position
@@ -714,9 +655,12 @@ pub(crate) mod db {
         )
         .set((
             wallet_index::indexed_at.eq(None::<i64>),
-            wallet_index::birthday.eq(diesel::dsl::sql::<BigInt>("MIN(birthday, ")
-                .bind::<BigInt, _>(below)
-                .sql(")")),
+            // MIN(birthday, below).
+            wallet_index::birthday.eq(diesel::dsl::case_when(
+                wallet_index::birthday.gt(below),
+                below.into_sql::<BigInt>(),
+            )
+            .otherwise(wallet_index::birthday)),
         ))
         .execute(conn)
         .await
@@ -776,21 +720,20 @@ pub(crate) mod db {
         network: &Network,
         to: i64,
     ) -> QueryResult<usize> {
-        diesel::sql_query(
-            "
-            UPDATE wallet_index
-            SET indexed_at = IIF(?3 >= birthday, ?3, NULL)
-            WHERE indexed_at > ?3
-              AND wallet_id IN (
-                  SELECT id
-                  FROM wallet
-                  WHERE chain = ?1
-                    AND network = ?2
-              )",
+        let wallets = wallet::table
+            .filter(wallet::chain.eq(network.chain.as_str()))
+            .filter(wallet::network.eq(&network.name))
+            .select(wallet::id);
+        diesel::update(
+            wallet_index::table
+                .filter(wallet_index::indexed_at.gt(to))
+                .filter(wallet_index::wallet_id.eq_any(wallets)),
         )
-        .bind::<Text, _>(network.chain.as_str())
-        .bind::<Text, _>(&network.name)
-        .bind::<BigInt, _>(to)
+        // `to`, or NULL when it is below the birthday.
+        .set(wallet_index::indexed_at.eq(diesel::dsl::case_when(
+            wallet_index::birthday.le(to),
+            to.into_sql::<BigInt>(),
+        )))
         .execute(conn)
         .await
     }

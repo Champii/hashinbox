@@ -149,9 +149,7 @@ diesel::table! {
 
 diesel::table! {
     /// Read-only view `wallet_index_with_balance`: a `wallet_index` row with
-    /// its wallet's address, progress and balances. Its `chain`,
-    /// `network`, `behind_tip` and `finality_at` are left out: diesel's
-    /// 16-column limit (`IndexRow` reads them by name).
+    /// its wallet's chain, network, address and tags, progress and balances.
     wallet_index_with_balance (id) {
         id -> Text,
         wallet_id -> Text,
@@ -161,12 +159,19 @@ diesel::table! {
         indexed_at -> Nullable<BigInt>,
         state -> Integer,
         reason -> Nullable<Text>,
+        chain -> Text,
+        network -> Text,
         address -> Text,
+        tags -> Text,
         keyed -> Bool,
         indexed_through -> Nullable<BigInt>,
+        behind_tip -> Nullable<BigInt>,
+        finality_at -> Nullable<BigInt>,
         balance_confirmed -> Nullable<Text>,
         balance_confirmed_received -> Nullable<Text>,
         balance_confirmed_sent -> Nullable<Text>,
+        balance_confirmed_received_usd -> Nullable<Text>,
+        balance_confirmed_sent_usd -> Nullable<Text>,
         balance_confirmed_spendable -> Nullable<Text>,
         balance_pending -> Nullable<Text>,
     }
@@ -310,6 +315,23 @@ diesel::table! {
 }
 
 diesel::table! {
+    /// Read-only view `trigger_run_with_jobs`: each run with each send job it
+    /// queued (`position` in the order queued), the job as it is now; NULL
+    /// job parts when no longer kept, one row of NULLs for a run that queued
+    /// none.
+    trigger_run_with_jobs (run, position) {
+        run -> Text,
+        trigger -> Text,
+        started_at -> BigInt,
+        stats -> Text,
+        position -> Nullable<BigInt>,
+        job -> Nullable<BigInt>,
+        status -> Nullable<Integer>,
+        reason -> Nullable<Text>,
+    }
+}
+
+diesel::table! {
     market (name) {
         name -> Text,
         feed -> Bool,
@@ -404,6 +426,12 @@ diesel::allow_tables_to_appear_in_same_query!(
     network_endpoint_failure,
     network_endpoint_stats,
     log,
+    market,
+    market_candle_1h,
+    q,
+    wallet_index_with_balance,
+    transaction_with_legs,
+    trigger_run_with_jobs,
     user_key,
     users
 );

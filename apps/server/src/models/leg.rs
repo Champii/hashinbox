@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use base::{Address, Addressed as _, Asset, Coin, Decimal, Input, Network, Networked, Reward};
 use diesel::{
     prelude::*,
-    sql_types::{BigInt, Integer, Nullable, Text},
+    sql_types::{BigInt, Text},
     sqlite::Sqlite,
 };
 use error::Context as _;
@@ -68,7 +68,6 @@ pub(crate) const ADJUSTMENT: i32 = 6;
     Queryable,
     Selectable,
     Insertable,
-    QueryableByName,
     serde::Serialize,
     serde::Deserialize,
     utoipa::ToSchema,
@@ -480,18 +479,14 @@ impl dsql::Keyed for Leg {
 
 /// A mined leg with its transaction's txid and state (null for a reward or
 /// an adjustment) and its block's time: a row of [`db::find_page`].
-#[derive(QueryableByName, serde::Serialize, utoipa::ToSchema)]
+#[derive(Queryable, serde::Serialize, utoipa::ToSchema)]
 pub(crate) struct Movement {
-    #[diesel(embed)]
     #[serde(flatten)]
     pub(crate) leg: Leg,
-    #[diesel(sql_type = Nullable<Text>)]
     pub(crate) txid: Option<String>,
     /// 0 pending, 1 succeeded, 2 reverted.
-    #[diesel(sql_type = Nullable<Integer>)]
     pub(crate) state: Option<i32>,
     /// Its block's time, Unix seconds, when the node reported one.
-    #[diesel(sql_type = Nullable<BigInt>)]
     #[schema(required)]
     pub(crate) timestamp: Option<i64>,
 }
@@ -525,15 +520,6 @@ pub(crate) mod db {
         }};
     }
 
-    /// A coin with its creating block's height.
-    #[derive(QueryableByName)]
-    struct Unspent {
-        #[diesel(embed)]
-        leg: Leg,
-        #[diesel(sql_type = BigInt)]
-        height: i64,
-    }
-
     /// At most `page.limit` mined legs of wallet index `index` below
     /// (position, seq) `page.after` when given, latest first, each with its
     /// transaction's txid and state.
@@ -547,28 +533,28 @@ pub(crate) mod db {
         // (position, seq), the legs' order, as an adjustment takes the next
         // seq at a lower position; a reward or an adjustment has no
         // transaction, an adjustment no block.
-        diesel::sql_query(
-            r#"
-            SELECT
-                l.*,
-                t.txid,
-                t.state,
-                b.timestamp
-            FROM leg l
-            LEFT JOIN block b ON b.id = l.block
-            LEFT JOIN "transaction" t ON t.id = l."transaction"
-            WHERE l.wallet_index_id = ?1
-              AND l.position IS NOT NULL
-              AND (?2 IS NULL OR (l.position, l.seq) < (?2, ?3))
-            ORDER BY l.position DESC, l.seq DESC
-            LIMIT ?4"#,
-        )
-        .bind::<Text, _>(index.as_ref())
-        .bind::<Nullable<BigInt>, _>(page.after.map(|(position, _)| position))
-        .bind::<BigInt, _>(page.after.map_or(0, |(_, seq)| seq))
-        .bind::<BigInt, _>(page.limit)
-        .load(conn)
-        .await
+        use crate::models::schema::{block, transactions};
+
+        let mut query = leg::table
+            .left_join(block::table.on(block::id.nullable().eq(leg::block)))
+            .left_join(transactions::table.on(transactions::id.nullable().eq(leg::transaction)))
+            .filter(leg::wallet_index_id.eq(index.as_ref()))
+            .filter(leg::position.is_not_null())
+            .order((leg::position.desc(), leg::seq.desc()))
+            .limit(page.limit)
+            .select((
+                Leg::as_select(),
+                transactions::txid.nullable(),
+                transactions::state.nullable(),
+                block::timestamp.nullable(),
+            ))
+            .into_boxed();
+        if let Some((position, seq)) = page.after {
+            // (position, seq) < the key; both columns nullable.
+            let below = leg::position.eq(position).and(leg::seq.lt(seq));
+            query = query.filter(leg::position.lt(position).or(below));
+        }
+        query.load(conn).await
     }
 
     /// Where each of wallet indexes `indexes` continues from at
@@ -749,44 +735,31 @@ pub(crate) mod db {
         index: impl AsRef<str>,
         at: i64,
     ) -> error::Result<Option<Decimal>> {
-        #[derive(QueryableByName)]
-        struct Archived {
-            #[diesel(sql_type = Text)]
-            amount: String,
-        }
-        // Archives at `?2` the unspent coins of wallet index `?1`.
-        let rows: Vec<Archived> = diesel::sql_query(
-            "
-            UPDATE leg
-            SET archived_at = ?2
-            WHERE wallet_index_id = ?1
-              AND kind = 0
-              AND coin_txid IS NOT NULL
-              AND archived_at IS NULL
-              AND block IS NOT NULL
-              AND position < ?2
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM leg s
-                  WHERE s.wallet_index_id = leg.wallet_index_id
-                    AND s.kind = 1
-                    AND s.coin_txid = leg.coin_txid
-                    AND s.coin_index = leg.coin_index
-                    AND s.block IS NOT NULL
-              )
-            RETURNING amount",
+        // A mined spent leg of the same index naming the coin.
+        let s = diesel::alias!(leg as s);
+        let spent = s
+            .filter(s.field(leg::wallet_index_id).eq(leg::wallet_index_id))
+            .filter(s.field(leg::kind).eq(1))
+            .filter(s.field(leg::coin_txid).eq(leg::coin_txid))
+            .filter(s.field(leg::coin_index).eq(leg::coin_index))
+            .filter(s.field(leg::block).is_not_null());
+        let rows: Vec<String> = diesel::update(
+            leg::table
+                .filter(leg::wallet_index_id.eq(index.as_ref()))
+                .filter(leg::kind.eq(0))
+                .filter(leg::coin_txid.is_not_null())
+                .filter(leg::archived_at.is_null())
+                .filter(leg::block.is_not_null())
+                .filter(leg::position.lt(at))
+                .filter(diesel::dsl::not(diesel::dsl::exists(spent))),
         )
-        .bind::<Text, _>(index.as_ref())
-        .bind::<BigInt, _>(at)
+        .set(leg::archived_at.eq(at))
+        .returning(leg::amount)
         .load(conn)
         .await?;
         let amounts = rows
             .into_iter()
-            .map(|row| {
-                row.amount
-                    .parse()
-                    .context("a stored amount does not decode")
-            })
+            .map(|amount| amount.parse().context("a stored amount does not decode"))
             .collect::<error::Result<Vec<Decimal>>>()?;
         Ok((!amounts.is_empty()).then(|| Decimal::total(&amounts)))
     }
@@ -890,53 +863,51 @@ pub(crate) mod db {
         // The `Received` legs of an address with a coin, in blocks, not
         // archived, that no `Spent` leg of the same network consumes, in a
         // block or in a pending transaction (spent from broadcast on).
-        let rows: Vec<Unspent> = diesel::sql_query(
-            r#"
-            SELECT
-                l.*,
-                b.height AS height
-            FROM leg l
-            JOIN block b ON b.id = l.block
-            JOIN "transaction" t ON t.id = l."transaction"
-            WHERE b.chain = ?1
-              AND b.network = ?2
-              AND l.address IN (SELECT value FROM json_each(?3))
-              AND l.kind = 0
-              AND l.coin_txid IS NOT NULL
-              AND l.archived_at IS NULL
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM leg s
-                  JOIN block sb ON sb.id = s.block
-                  WHERE s.kind = 1
-                    AND s.coin_txid = l.coin_txid
-                    AND s.coin_index = l.coin_index
-                    AND sb.chain = b.chain
-                    AND sb.network = b.network
-              )
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM leg s
-                  JOIN "transaction" st ON st.id = s."transaction"
-                  WHERE s.kind = 1
-                    AND s.coin_txid = l.coin_txid
-                    AND s.coin_index = l.coin_index
-                    AND s.block IS NULL
-                    AND st.block IS NULL
-                    AND st.chain = b.chain
-                    AND st.network = b.network
-              )
-            ORDER BY b.position, t."order", l.leg_index"#,
-        )
-        .bind::<Text, _>(network.chain.as_str())
-        .bind::<Text, _>(&network.name)
-        .bind::<Text, _>(serde_json::to_string(addresses).wrap(error::Kind::Internal)?)
-        .load(conn)
-        .await?;
+        use crate::models::schema::{block, transactions};
+
+        let (s, sb, st) = diesel::alias!(leg as s, block as sb, transactions as st);
+        // A spend of the coin in a block of the network.
+        let mined = s
+            .inner_join(sb.on(sb.field(block::id).nullable().eq(s.field(leg::block))))
+            .filter(s.field(leg::kind).eq(1))
+            .filter(s.field(leg::coin_txid).eq(leg::coin_txid))
+            .filter(s.field(leg::coin_index).eq(leg::coin_index))
+            .filter(sb.field(block::chain).eq(block::chain))
+            .filter(sb.field(block::network).eq(block::network));
+        // A spend of the coin in a pending transaction of the network.
+        let pending = s
+            .inner_join(
+                st.on(st
+                    .field(transactions::id)
+                    .nullable()
+                    .eq(s.field(leg::transaction))),
+            )
+            .filter(s.field(leg::kind).eq(1))
+            .filter(s.field(leg::coin_txid).eq(leg::coin_txid))
+            .filter(s.field(leg::coin_index).eq(leg::coin_index))
+            .filter(s.field(leg::block).is_null())
+            .filter(st.field(transactions::block).is_null())
+            .filter(st.field(transactions::chain).eq(block::chain))
+            .filter(st.field(transactions::network).eq(block::network));
+        let rows: Vec<(Leg, i64)> = leg::table
+            .inner_join(block::table.on(block::id.nullable().eq(leg::block)))
+            .inner_join(transactions::table.on(transactions::id.nullable().eq(leg::transaction)))
+            .filter(block::chain.eq(network.chain.as_str()))
+            .filter(block::network.eq(&network.name))
+            .filter(leg::address.eq_any(addresses))
+            .filter(leg::kind.eq(0))
+            .filter(leg::coin_txid.is_not_null())
+            .filter(leg::archived_at.is_null())
+            .filter(diesel::dsl::not(diesel::dsl::exists(mined)))
+            .filter(diesel::dsl::not(diesel::dsl::exists(pending)))
+            .order((block::position, transactions::order, leg::leg_index))
+            .select((Leg::as_select(), block::height))
+            .load(conn)
+            .await?;
         rows.into_iter()
-            .map(|row| {
-                let height = uint(row.height)?;
-                match row.leg.leg()? {
+            .map(|(leg, height)| {
+                let height = uint(height)?;
+                match leg.leg()? {
                     base::Leg::Received {
                         address,
                         asset,

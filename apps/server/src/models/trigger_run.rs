@@ -152,39 +152,36 @@ pub(crate) mod db {
         trigger: &str,
         page: Page<i64>,
     ) -> QueryResult<Vec<Run>> {
-        use diesel::sql_types::{BigInt, Integer, Nullable, Text};
+        use crate::models::schema::trigger_run_with_jobs as row;
 
         /// A run and one of its jobs (none: it queued none still kept).
-        #[derive(QueryableByName)]
+        #[derive(Queryable)]
         struct Row {
-            #[diesel(sql_type = BigInt)]
             started_at: i64,
-            #[diesel(sql_type = Text)]
             stats: String,
-            #[diesel(sql_type = Nullable<BigInt>)]
             job: Option<i64>,
-            #[diesel(sql_type = Nullable<Integer>)]
             status: Option<i32>,
-            #[diesel(sql_type = Nullable<Text>)]
             reason: Option<String>,
         }
 
-        let rows: Vec<Row> = diesel::sql_query(
-            r#"SELECT started_at, stats, job, status, reason
-               FROM trigger_run_with_jobs
-               WHERE run IN (
-                SELECT id FROM trigger_run
-                WHERE "trigger" = ?1 AND started_at < ?2
-                ORDER BY started_at DESC
-                LIMIT ?3
-               )
-               ORDER BY started_at DESC, position"#,
-        )
-        .bind::<Text, _>(trigger)
-        .bind::<BigInt, _>(page.after.unwrap_or(i64::MAX))
-        .bind::<BigInt, _>(page.limit)
-        .load(conn)
-        .await?;
+        let runs = trigger_run::table
+            .filter(trigger_run::trigger.eq(trigger))
+            .filter(trigger_run::started_at.lt(page.after.unwrap_or(i64::MAX)))
+            .order(trigger_run::started_at.desc())
+            .limit(page.limit)
+            .select(trigger_run::id);
+        let rows: Vec<Row> = row::table
+            .filter(row::run.eq_any(runs))
+            .order((row::started_at.desc(), row::position))
+            .select((
+                row::started_at,
+                row::stats,
+                row::job,
+                row::status,
+                row::reason,
+            ))
+            .load(conn)
+            .await?;
         let mut runs: Vec<Run> = Vec::new();
         for row in rows {
             if runs

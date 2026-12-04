@@ -467,27 +467,24 @@ pub(crate) mod db {
         network: &Network,
         below: i64,
     ) -> QueryResult<usize> {
-        diesel::sql_query(PRUNE)
-            .bind::<Text, _>(network.chain.as_str())
-            .bind::<Text, _>(&network.name)
-            .bind::<BigInt, _>(below)
-            .execute(conn)
-            .await
-    }
+        use crate::models::schema::{leg, transactions};
 
-    /// Deletes the blocks of a network (`?1`, `?2`) below position `?3` that
-    /// nothing needs, the newest kept ([`delete_unused_below`]).
-    const PRUNE: &str = r#"
-        DELETE FROM block
-        WHERE chain = ?1
-          AND network = ?2
-          AND position < ?3
-          AND position < (
-              SELECT MAX(newest.position)
-              FROM block AS newest
-              WHERE newest.chain = ?1
-                AND newest.network = ?2
-          )
-          AND NOT EXISTS (SELECT 1 FROM leg WHERE leg.block = block.id)
-          AND NOT EXISTS (SELECT 1 FROM "transaction" AS t WHERE t.block = block.id)"#;
+        let newest = diesel::alias!(block as newest);
+        let top = newest
+            .filter(newest.field(block::chain).eq(network.chain.as_str()))
+            .filter(newest.field(block::network).eq(network.name.as_str()))
+            .select(diesel::dsl::max(newest.field(block::position)))
+            .single_value();
+        let legs = leg::table.filter(leg::block.eq(block::id.nullable()));
+        let transactions = transactions::table.filter(transactions::block.eq(block::id.nullable()));
+        diesel::delete(
+            of!(network)
+                .filter(block::position.lt(below))
+                .filter(block::position.nullable().lt(top))
+                .filter(diesel::dsl::not(diesel::dsl::exists(legs)))
+                .filter(diesel::dsl::not(diesel::dsl::exists(transactions))),
+        )
+        .execute(conn)
+        .await
+    }
 }

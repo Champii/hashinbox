@@ -29,6 +29,13 @@ diesel::define_sql_function! {
 }
 
 diesel::define_sql_function! {
+    /// `COALESCE(a, b)`: `a`, or `b` when `a` is NULL. Built in on every
+    /// backend; nothing registers it.
+    #[sql_name = "COALESCE"]
+    fn coalesce<T: diesel::sql_types::SingleValue>(a: diesel::sql_types::Nullable<T>, b: T) -> T;
+}
+
+diesel::define_sql_function! {
     /// Whether two job topics may not run at once ([`tasks::Topic::conflicts`]);
     /// false when either is not a topic.
     #[sql_name = "CONFLICTS"]

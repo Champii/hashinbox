@@ -507,6 +507,17 @@ async fn pending_transactions_are_kept_until_mined() {
     record(&db, &pending).await;
     assert_eq!(history(&directory, &alice).await, ["p"]);
     assert_eq!(rows(&directory, "p").await.0, [None]);
+    let counts = async || {
+        let mut conn = db.conn().await.unwrap();
+        let transactions = crate::models::transaction::db::count(&mut conn)
+            .await
+            .unwrap();
+        let addresses = crate::models::wallet_index::db::count_addresses(&mut conn)
+            .await
+            .unwrap();
+        (transactions, addresses)
+    };
+    assert_eq!(counts().await, ((0, 0, 1), 1), "one pending");
     let mined = payment(&network, "p", "alice", 3, None);
     BlockStore::insert(
         &storage,
@@ -519,12 +530,17 @@ async fn pending_transactions_are_kept_until_mined() {
         rows(&directory, "p").await.0,
         [Some("bitcoin.regtest.0000".to_owned())]
     );
+    assert_eq!(counts().await, ((1, 0, 0), 1), "one mined");
 }
 
 /// Each view reads through its `table!`: the declarations match its columns.
 #[tokio::test]
 async fn the_views_read_through_their_tables() {
-    use crate::models::{schema::transaction_with_legs, wallet_index::db::IndexRow};
+    use crate::models::{
+        schema::{transaction_with_legs, trigger_run_with_jobs, wallet_index_with_balance},
+        wallet_index::db::IndexRow,
+    };
+    use diesel::{QueryDsl as _, SelectableHelper as _};
     use dsql::prelude::RunQueryDsl as _;
     let (storage, db, directory) = seeded().await;
     let network = network();
@@ -539,6 +555,18 @@ async fn the_views_read_through_their_tables() {
         .await
         .unwrap();
     assert_eq!(indexes.len(), 1);
+    let indexes: Vec<IndexRow> = wallet_index_with_balance::table
+        .select(IndexRow::as_select())
+        .load(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(indexes.len(), 1);
+    let runs: Vec<(String, Option<i64>)> = trigger_run_with_jobs::table
+        .select((trigger_run_with_jobs::run, trigger_run_with_jobs::job))
+        .load(&mut connection)
+        .await
+        .unwrap();
+    assert!(runs.is_empty());
     let transactions: Vec<crate::models::transaction::Transaction> = transaction_with_legs::table
         .load(&mut connection)
         .await

@@ -355,13 +355,7 @@ pub(crate) mod db {
             None => query.filter(q::status.ne(super::status(tasks::Status::Idle))),
         };
         if let Some((updated_at, id)) = page.after {
-            query = query.filter(
-                sql::<Bool>("(updated_at, id) < (")
-                    .bind::<BigInt, _>(updated_at)
-                    .sql(", ")
-                    .bind::<BigInt, _>(id)
-                    .sql(")"),
-            );
+            query = query.filter(dsql::before((q::updated_at, q::id), (updated_at, id)));
         }
         query
             .order((q::updated_at.desc(), q::id.desc()))
