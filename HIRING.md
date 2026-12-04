@@ -18,6 +18,13 @@ We are looking for competent people all the time, and I want to know if that is 
 - **Do not give us a PR summary written by AI, nobody wants to read that!!!**
 - If you are not sure, open an issue: just tell us what you think is wrong, why, and what you propose. No AI in issues either.
 - AI can help with writing code, it can do plenty, but you must have a clear objective in mind; do not let AI figure out what needs to be done. You have to be in control.
+- And no making constructor, extracting function into seprate body, formatting or making change that has no impact while you add more code and make things less obvious is not considerred improvement. 
+- Make me meningful change doing something concrete you consider being step forward because x and y and becuase that allows z.
+- It must have strong purpose and rationale.
+
+*Verify your-self, open diff and ask your self, if somone will read this and put effort into understanding what i did, would it be worth of his time?*
+
+**I'll go trough your changes and every line, and I will question it. I promise.**
 
 ## Why?
 
