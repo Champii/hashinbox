@@ -43,3 +43,6 @@ logs/
 
 # Frontend toolchain
 node_modules/
+
+# Triage rubric: kept private, given to CI as the TRIAGE secret
+.github/triage/rubric.md
