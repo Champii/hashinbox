@@ -162,6 +162,18 @@ def without_assets(diff: str) -> str:
     return "".join(out)
 
 
+def maintainer(repo: str, item: dict) -> bool:
+    """Whether the author can write to the repository. The event's author_association
+    says CONTRIBUTOR for a member whose org membership is private, so ask for the permission."""
+    if item["author_association"] in MAINTAINERS:
+        return True
+    try:
+        permission = gh("api", f"repos/{repo}/collaborators/{item['user']['login']}/permission", "-q", ".permission")
+    except subprocess.CalledProcessError:
+        return False
+    return permission.strip() in ("admin", "maintain", "write")
+
+
 def judge_one(model: str, rubric: str, judged: list[str], submission: str) -> dict:
     verdict = ask(
         model,
@@ -195,7 +207,7 @@ def agree(verdicts: dict[str, dict]) -> dict:
     return out
 
 
-def judge(submission: str, body: str) -> tuple[dict, dict]:
+def judge(submission: str, body: str, code: bool = True) -> tuple[dict, dict]:
     """The agreed verdict, with the AI score, the summarizer's comment, and each model's own."""
     # The rubric is not in the repository: CI reads the TRIAGE secret, --dry a local rubric.md.
     rubric = os.environ.get("TRIAGE") or (Path(__file__).parent / "rubric.md").read_text()
@@ -211,6 +223,8 @@ def judge(submission: str, body: str) -> tuple[dict, dict]:
     if len(verdicts) < AGREE:
         sys.exit(f"only {len(verdicts)} of {len(MODELS)} models answered; nothing done")
     agreed = agree(verdicts)
+    if not code:  # an issue has no code: only its text is judged, never by N or G
+        agreed["donts"], agreed["goods"] = [], []
     agreed["signs"].update({k: v for k, v in counted_signs(body).items() if k in counted})
     agreed["score"] = f"{len(agreed['signs'])}/{len(judged) + len(counted)}"
     agreed["ai_text"] = "yes" if len(agreed["signs"]) >= AI_SCORE else "no"
@@ -316,13 +330,13 @@ def main() -> None:
             text = submission("pull request", item["title"], item.get("body") or "", stats, diff)
         else:
             text = submission("issue", item["title"], item.get("body") or "")
-        verdict, verdicts = judge(text, item.get("body") or "")
+        verdict, verdicts = judge(text, item.get("body") or "", code=is_pr)
 
     close, comment = decide(verdict, lines)
     current = {label["name"] for label in item.get("labels", [])}
     # Never close a maintainer's, nor one a maintainer reopened after the bot closed it.
     reopened = "closed-by-triage" in current
-    if item["author_association"] in MAINTAINERS or reopened:
+    if maintainer(repo, item) or reopened:
         close = False
 
     wanted = set()
