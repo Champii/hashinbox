@@ -316,6 +316,8 @@ def main() -> None:
     item = event.get("pull_request") or event["issue"]
     is_pr = "pull_request" in event
     number = item["number"]
+    # Read it fresh: a re-run replays the old event, whose state and labels may be stale.
+    item = json.loads(gh("api", f"repos/{repo}/{'pulls' if is_pr else 'issues'}/{number}"))
     if item["user"]["type"] == "Bot" or item["state"] != "open":
         print(f"#{number}: bot author or not open, skipped")
         return
