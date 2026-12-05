@@ -355,14 +355,15 @@ def main() -> None:
     for name in (current & LABELS.keys()) - wanted:
         gh("api", "-X", "DELETE", f"repos/{repo}/issues/{number}/labels/{name}")
 
-    if comment:
-        body = f"{MARKER}\n{comment}"
-        comments = json.loads(gh("api", "--paginate", "--slurp", f"repos/{repo}/issues/{number}/comments"))
-        mine = [c for page in comments for c in page if c["body"].startswith(MARKER)]
-        if mine:
-            gh("api", "-X", "PATCH", f"repos/{repo}/issues/comments/{mine[-1]['id']}", "-f", f"body={body}")
-        else:
-            gh("api", "-X", "POST", f"repos/{repo}/issues/{number}/comments", "-f", f"body={body}")
+    # One bot comment: updated, posted, or deleted once nothing goes against the rules.
+    comments = json.loads(gh("api", "--paginate", "--slurp", f"repos/{repo}/issues/{number}/comments"))
+    mine = [c for page in comments for c in page if c["body"].startswith(MARKER)]
+    if comment and mine:
+        gh("api", "-X", "PATCH", f"repos/{repo}/issues/comments/{mine[-1]['id']}", "-f", f"body={MARKER}\n{comment}")
+    elif comment:
+        gh("api", "-X", "POST", f"repos/{repo}/issues/{number}/comments", "-f", f"body={MARKER}\n{comment}")
+    elif mine:
+        gh("api", "-X", "DELETE", f"repos/{repo}/issues/comments/{mine[-1]['id']}")
     if close:
         fields = ["-f", "state=closed"] + ([] if is_pr else ["-f", "state_reason=not_planned"])
         gh("api", "-X", "PATCH", f"repos/{repo}/{'pulls' if is_pr else 'issues'}/{number}", *fields)
