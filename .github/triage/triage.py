@@ -16,6 +16,7 @@ script decides, by the rules in decide():
 
 Maintainers (owner, members, collaborators) are never closed, nor is a PR or issue
 reopened after the bot closed it (it keeps the closed-by-triage label).
+A PR or issue labeled no-triage is skipped.
 
 Assets and lockfiles are left out of the diff the models see: one line says the file
 changed and how many lines.
@@ -320,6 +321,10 @@ def main() -> None:
     item = json.loads(gh("api", f"repos/{repo}/{'pulls' if is_pr else 'issues'}/{number}"))
     if item["user"]["type"] == "Bot" or item["state"] != "open":
         print(f"#{number}: bot author or not open, skipped")
+        return
+    # Only people with triage access can label, so outsiders cannot use it.
+    if any(label["name"] == "no-triage" for label in item.get("labels", [])):
+        print(f"#{number}: no-triage, skipped")
         return
 
     lines = item["additions"] + item["deletions"] if is_pr else 0
