@@ -273,7 +273,7 @@ def decide(verdict: dict, lines: int) -> tuple[bool, str]:
         or len({f["rule"] for f in verdict["donts"]}) >= 2
     )
     if close and not comment:
-        comment = "Closed: this goes against the contribution rules in HIRING.md."
+        comment = "Closed: this goes against the rules in CONTRIBUTING.md."
     return close, comment
 
 
