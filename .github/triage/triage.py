@@ -245,7 +245,7 @@ def summarize(rubric: str, agreed: dict, verdicts: dict[str, dict]) -> str:
         rubric,
         "Several reviewers judged one submission; each wrote a comment. Merge their comments "
         "into the one final comment the rubric asks for. Keep only points backed by the "
-        "findings that counted, below; drop the rest.\n\n"
+        "findings that counted, below; drop the rest. Plain words only: no rule ids.\n\n"
         + json.dumps({
             "comments": comments,
             "counted": {k: agreed[k] for k in ("ai_text", "score", "signs", "hard_no", "donts", "goods")},
@@ -255,6 +255,9 @@ def summarize(rubric: str, agreed: dict, verdicts: dict[str, dict]) -> str:
 
 
 def three_sentences(text: str) -> str:
+    """At most 3 sentences, with any rule ids taken out: "(N1, N2)", "H3:"."""
+    text = re.sub(r"\s*\((?:[GHN]\d+[,\s]*)+\)", "", text)
+    text = re.sub(r"\b[GHN]\d+:\s*", "", text)
     sentences = re.split(r"(?<=[.!?])\s+", text.strip())
     return " ".join(sentences[:3])[:600]
 
@@ -270,10 +273,7 @@ def decide(verdict: dict, lines: int) -> tuple[bool, str]:
         or len({f["rule"] for f in verdict["donts"]}) >= 2
     )
     if close and not comment:
-        rules = {f["rule"] for f in verdict["hard_no"] + verdict["donts"]}
-        if verdict["ai_text"] == "yes":
-            rules.add("H3")
-        comment = f"Closed for {', '.join(sorted(rules))}; see HIRING.md."
+        comment = "Closed: this goes against the contribution rules in HIRING.md."
     return close, comment
 
 
